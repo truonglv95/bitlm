@@ -1,19 +1,20 @@
-//! Zero-dependency binary checkpoint format (`.bitlm` v3).
+//! Zero-dependency binary checkpoint format (`.bitlm` v4).
 //!
-//! Serializes ternary bit-planes (`pos`/`neg`) for embeddings, 2D Matrix State Q/K/V,
-//! sparse experts (including direct `ExpertLogitHead`), output head, 64-byte aligned
-//! `SparseLogitBank`, router homeostatic biases, and optional `i8` accumulators.
+//! Serializes ternary bit-planes (`pos`/`neg`) for embeddings, Delta-Rule Matrix State Q/K/V,
+//! sparse experts (including direct `ExpertLogitHead`), sharded output head, 4-way
+//! Heavy-Hitter `SparseLogitBank`, router homeostatic biases, and optional `i8` accumulators.
 
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::atomic::Ordering;
 
 use crate::model::{BitLm, BitLmConfig, EXPERT_DIM};
 use crate::readout::SparseLogitBank;
 use crate::state::HeadTernaryProj;
 
-const MAGIC: &[u8; 8] = b"BITLM003";
-const VERSION: u32 = 3;
+const MAGIC: &[u8; 8] = b"BITLM004";
+const VERSION: u32 = 4;
 
 fn write_u32<W: Write>(w: &mut W, v: u32) -> io::Result<()> {
     w.write_all(&v.to_le_bytes())
@@ -123,7 +124,8 @@ pub fn save_checkpoint<P: AsRef<Path>>(
     let file = File::create(path)?;
     let mut w = BufWriter::new(file);
 
-    let has_acc = include_accumulators && model.cfg.trainable && !model.out_head.acc.is_empty();
+    let first_shard_has_acc = !model.out_shards[0].read().unwrap().acc.is_empty();
+    let has_acc = include_accumulators && model.cfg.trainable && first_shard_has_acc;
 
     w.write_all(MAGIC)?;
     write_u32(&mut w, VERSION)?;
@@ -132,10 +134,10 @@ pub fn save_checkpoint<P: AsRef<Path>>(
     write_u32(&mut w, model.cfg.num_experts as u32)?;
     write_u32(&mut w, model.cfg.top_k as u32)?;
     write_u32(&mut w, model.cfg.scratchpad_slots as u32)?;
-    write_u32(&mut w, model.cfg.readout_size_shift)?;
+    write_i32(&mut w, model.cfg.readout_scale_exp as i32)?;
     write_f32(&mut w, model.cfg.surprise_threshold_bits)?;
     write_u64(&mut w, model.cfg.seed)?;
-    write_u64(&mut w, model.total_steps)?;
+    write_u64(&mut w, model.total_steps.load(Ordering::Relaxed))?;
 
     let flags: u32 = (model.cfg.use_dfa as u32)
         | ((model.cfg.use_scratchpad as u32) << 1)
@@ -153,14 +155,17 @@ pub fn save_checkpoint<P: AsRef<Path>>(
         write_u64_slice(&mut w, emb.neg_words())?;
     }
 
-    // Output head
-    write_u64_slice(&mut w, &model.out_head.pos)?;
-    write_u64_slice(&mut w, &model.out_head.neg)?;
-    for &b in &model.out_bias {
-        write_i32(&mut w, b)?;
+    // Sharded output head + atomic biases
+    for shard_lock in &model.out_shards {
+        let shard = shard_lock.read().unwrap();
+        write_u64_slice(&mut w, &shard.pos)?;
+        write_u64_slice(&mut w, &shard.neg)?;
+        if has_acc {
+            write_i8_slice(&mut w, &shard.acc)?;
+        }
     }
-    if has_acc {
-        write_i8_slice(&mut w, &model.out_head.acc)?;
+    for b in &model.out_bias {
+        write_i32(&mut w, b.load(Ordering::Relaxed))?;
     }
 
     // SparseLogitBank
@@ -170,16 +175,20 @@ pub fn save_checkpoint<P: AsRef<Path>>(
 
     // Layers
     for layer in &model.layers {
-        write_head_proj(&mut w, &layer.state.w_q, has_acc)?;
-        write_head_proj(&mut w, &layer.state.w_k, has_acc)?;
-        write_head_proj(&mut w, &layer.state.w_v, has_acc)?;
-        for &hb in &layer.router.homeo_bias {
-            write_i32(&mut w, hb)?;
+        {
+            let sw = layer.state_w.read().unwrap();
+            write_head_proj(&mut w, &sw.w_q, has_acc)?;
+            write_head_proj(&mut w, &sw.w_k, has_acc)?;
+            write_head_proj(&mut w, &sw.w_v, has_acc)?;
         }
-        for &ue in &layer.router.usage_ema {
-            write_i32(&mut w, ue)?;
+        for hb in &layer.router.homeo_bias {
+            write_i32(&mut w, hb.load(Ordering::Relaxed))?;
         }
-        for exp in &layer.experts {
+        for ue in &layer.router.usage_ema {
+            write_i32(&mut w, ue.load(Ordering::Relaxed))?;
+        }
+        for exp_lock in &layer.experts {
+            let exp = exp_lock.lock().unwrap();
             write_u64_slice(&mut w, &exp.w_up.pos)?;
             write_u64_slice(&mut w, &exp.w_up.neg)?;
             write_u64_slice(&mut w, &exp.w_down_pos)?;
@@ -215,7 +224,7 @@ pub fn load_checkpoint<P: AsRef<Path>>(path: P, for_training: bool) -> io::Resul
     if &magic != MAGIC {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "Invalid .bitlm v3 checkpoint magic header",
+            "Invalid .bitlm v4 checkpoint magic header",
         ));
     }
     let version = read_u32(&mut r)?;
@@ -231,7 +240,7 @@ pub fn load_checkpoint<P: AsRef<Path>>(path: P, for_training: bool) -> io::Resul
     let num_experts = read_u32(&mut r)? as usize;
     let top_k = read_u32(&mut r)? as usize;
     let scratchpad_slots = read_u32(&mut r)? as usize;
-    let readout_size_shift = read_u32(&mut r)?;
+    let readout_scale_exp = read_i32(&mut r)? as i8;
     let surprise_threshold_bits = read_f32(&mut r)?;
     let seed = read_u64(&mut r)?;
     let total_steps = read_u64(&mut r)?;
@@ -255,7 +264,7 @@ pub fn load_checkpoint<P: AsRef<Path>>(path: P, for_training: bool) -> io::Resul
         flip_threshold_max,
         scratchpad_slots,
         surprise_threshold_bits,
-        readout_size_shift,
+        readout_scale_exp,
         seed,
         use_dfa,
         use_local_pc,
@@ -266,25 +275,32 @@ pub fn load_checkpoint<P: AsRef<Path>>(path: P, for_training: bool) -> io::Resul
     };
 
     let mut model = BitLm::new(cfg);
-    model.total_steps = total_steps;
+    model.total_steps.store(total_steps, Ordering::Relaxed);
 
     for emb in &mut model.byte_emb {
         read_u64_slice(&mut r, emb.pos_words_mut())?;
         read_u64_slice(&mut r, emb.neg_words_mut())?;
     }
 
-    read_u64_slice(&mut r, &mut model.out_head.pos)?;
-    read_u64_slice(&mut r, &mut model.out_head.neg)?;
-    for b in &mut model.out_bias {
-        *b = read_i32(&mut r)?;
-    }
-    if file_has_acc {
-        if for_training {
-            read_i8_slice(&mut r, &mut model.out_head.acc)?;
-        } else {
-            let mut skip = vec![0i8; 256 * d_bits];
-            read_i8_slice(&mut r, &mut skip)?;
+    let mut skip_shard_acc = if file_has_acc && !for_training {
+        vec![0i8; 32 * d_bits]
+    } else {
+        Vec::new()
+    };
+    for shard_lock in &model.out_shards {
+        let mut shard = shard_lock.write().unwrap();
+        read_u64_slice(&mut r, &mut shard.pos)?;
+        read_u64_slice(&mut r, &mut shard.neg)?;
+        if file_has_acc {
+            if for_training {
+                read_i8_slice(&mut r, &mut shard.acc)?;
+            } else {
+                read_i8_slice(&mut r, &mut skip_shard_acc)?;
+            }
         }
+    }
+    for b in &model.out_bias {
+        b.store(read_i32(&mut r)?, Ordering::Relaxed);
     }
 
     if use_sparse_readout {
@@ -298,17 +314,21 @@ pub fn load_checkpoint<P: AsRef<Path>>(path: P, for_training: bool) -> io::Resul
     };
     let mut skip_64 = [0i8; EXPERT_DIM];
 
-    for layer in &mut model.layers {
-        read_head_proj(&mut r, &mut layer.state.w_q, file_has_acc, for_training)?;
-        read_head_proj(&mut r, &mut layer.state.w_k, file_has_acc, for_training)?;
-        read_head_proj(&mut r, &mut layer.state.w_v, file_has_acc, for_training)?;
-        for hb in &mut layer.router.homeo_bias {
-            *hb = read_i32(&mut r)?;
+    for layer in &model.layers {
+        {
+            let mut sw = layer.state_w.write().unwrap();
+            read_head_proj(&mut r, &mut sw.w_q, file_has_acc, for_training)?;
+            read_head_proj(&mut r, &mut sw.w_k, file_has_acc, for_training)?;
+            read_head_proj(&mut r, &mut sw.w_v, file_has_acc, for_training)?;
         }
-        for ue in &mut layer.router.usage_ema {
-            *ue = read_i32(&mut r)?;
+        for hb in &layer.router.homeo_bias {
+            hb.store(read_i32(&mut r)?, Ordering::Relaxed);
         }
-        for exp in &mut layer.experts {
+        for ue in &layer.router.usage_ema {
+            ue.store(read_i32(&mut r)?, Ordering::Relaxed);
+        }
+        for exp_lock in &layer.experts {
+            let mut exp = exp_lock.lock().unwrap();
             read_u64_slice(&mut r, &mut exp.w_up.pos)?;
             read_u64_slice(&mut r, &mut exp.w_up.neg)?;
             read_u64_slice(&mut r, &mut exp.w_down_pos)?;

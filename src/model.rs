@@ -1,31 +1,34 @@
-//! Core BitLM v3 Architecture — Full `bitlm.md` Equations + Sparse-to-Logit Readout.
+//! Core BitLM v4 Architecture — Scaling-Ready Single-Copy Shared-Memory Engine.
 //!
-//! Breaks the single linear `out_head` capacity bottleneck with a two-part Sparse-to-Logit
-//! readout that keeps every operation multiplication-free, O(1) memory, and zero-Backprop:
-//! 1. **Direct Sparse Expert Logit Heads (`w_logit`)**: Each active expert in the final layer
-//!    projects its 64-bit ternary hidden state `(u_pos, u_neg)` straight to 256 byte logits
-//!    via single-word `AND` + `POPCNT` (~250 ns total for `top_k = 2`).
-//! 2. **Hash-Routed Sparse Logit Bank (`SparseLogitBank`)**: 8 cache-line-aligned (64B)
-//!    multi-scale + neural-state LSH tables activating `< 0.01%` of parameters per byte.
+//! Combines all 4 Mathematical Pillars + 3 Compensating Mechanisms from `bitlm.md` with
+//! scaling upgrades for 100M–10B+ token streaming on consumer CPU + RAM:
+//! 1. **Gated Delta-Rule 2D Matrix State `S_t`** (multiplication-free erase-before-write)
+//! 2. **4-Way Set-Associative Heavy-Hitter Protected `SparseLogitBank`** + Direct Expert Logit Heads
+//! 3. **Single-Copy Lock-Free / Fine-Grained Shared Memory (`&BitLm` is `Sync`)**:
+//!    `N` CPU cores train & evaluate concurrently against ONE shared model copy in RAM,
+//!    using only a tiny private `ThreadContext` (~250 KB/thread) — **0 model clones!**
+
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
 
 use crate::bitvec::{TernaryMatrix, TernaryVec, ternary_dot_u64, update_ternary_u64_sparse};
-use crate::dfa::{SparseError, project_dfa_64, project_residual_dfa};
-use crate::readout::SparseLogitBank;
+use crate::dfa::{SparseError, project_dfa_64, project_residual_dfa_sharded};
+use crate::readout::{ReadoutThreadState, SparseLogitBank};
 use crate::rng::XorShift64;
 use crate::router::LshRouter;
 use crate::scratchpad::SurpriseScratchpad;
-use crate::state::MatrixRecurrenceState;
+use crate::state::{MatrixStateWeights, MatrixThreadState};
 
-/// Fixed hidden dimension per sparse expert = 64 bits = exactly 1 `u64` word.
 pub const EXPERT_DIM: usize = 64;
+pub const OUT_SHARDS: usize = 8; // 8 shards x 32 byte classes = 256
 
 #[derive(Clone, Debug)]
 pub struct BitLmConfig {
-    /// Width of residual & bit-plane vectors (multiple of 64; 512 = 1 cache line).
+    /// Width of residual & bit-plane vectors (multiple of 64: 512, 1024, 2048).
     pub d_bits: usize,
-    /// Number of sparse bitwise matrix-recurrent layers.
+    /// Number of sparse bitwise Delta-Rule matrix layers.
     pub num_layers: usize,
-    /// Total experts per layer (default 128; with top_k=2 => 1.56% active, top_k=1 => 0.78%).
+    /// Total experts per layer (default 128; top_k=2 => 1.56% active, top_k=1 => 0.78%).
     pub num_experts: usize,
     /// Active experts per byte.
     pub top_k: usize,
@@ -35,10 +38,11 @@ pub struct BitLmConfig {
     pub flip_threshold_max: i8,
     /// Scratchpad slots per hash table (power of 2).
     pub scratchpad_slots: usize,
-    /// Minimum main-model surprise (bits) to latch an event into the scratchpad.
+    /// Minimum main-model surprise (bits) to write into the scratchpad.
     pub surprise_threshold_bits: f32,
-    /// Right-shift applied to default `SparseLogitBank` table sizes (0 = full 9.27 MB, 2 = compact).
-    pub readout_size_shift: u32,
+    /// Signed capacity exponent for `SparseLogitBank`:
+    /// `0` => 9.27 MB, `+1` => 18.5 MB, `+2` => 37.1 MB, `+3` => 74.1 MB, `-4` => compact test.
+    pub readout_scale_exp: i8,
     /// Deterministic initialization seed.
     pub seed: u64,
     /// Ablation flags.
@@ -62,7 +66,7 @@ impl Default for BitLmConfig {
             flip_threshold_max: 112,
             scratchpad_slots: 4096,
             surprise_threshold_bits: 2.5,
-            readout_size_shift: 0,
+            readout_scale_exp: 0,
             seed: 42,
             use_dfa: true,
             use_local_pc: true,
@@ -97,13 +101,12 @@ impl BitLmConfig {
     }
 }
 
-/// Direct ternary logit readout head attached to each sparse expert in the final layer
-/// (`256` rows x `64` ternary weights = 4 KB weights per expert, pure single-word `AND`+`POPCNT`).
+/// Direct ternary logit readout head attached to each final-layer sparse expert (`256 x 64`).
 #[derive(Clone, Debug)]
 pub struct ExpertLogitHead {
     pub pos: [u64; 256],
     pub neg: [u64; 256],
-    pub acc: Vec<[i8; EXPERT_DIM]>, // length 256 when trainable, else 0
+    pub acc: Vec<[i8; EXPERT_DIM]>,
 }
 
 impl ExpertLogitHead {
@@ -119,7 +122,6 @@ impl ExpertLogitHead {
         }
     }
 
-    /// Adds this active expert's ternary logit contributions directly into `logits[0..256]`.
     #[inline]
     pub fn add_logits(&self, u_pos: u64, u_neg: u64, scale: f32, logits: &mut [f32; 256]) {
         if (u_pos | u_neg) == 0 {
@@ -169,14 +171,13 @@ impl ExpertLogitHead {
     }
 }
 
-/// Single sparse bitwise expert (`D_BITS -> 64 -> D_BITS`, plus optional direct `256 x 64` logit head).
+/// Single sparse bitwise expert (`D_BITS -> 64 -> D_BITS` + optional `256 x 64` logit head).
 #[derive(Clone, Debug)]
 pub struct SparseExpert {
     pub w_up: TernaryMatrix,
     pub w_down_pos: Vec<u64>,
     pub w_down_neg: Vec<u64>,
     pub w_down_acc: Vec<[i8; EXPERT_DIM]>,
-    /// Present on the final layer's experts for direct Sparse-to-Logit readout.
     pub w_logit: Option<ExpertLogitHead>,
 }
 
@@ -264,8 +265,70 @@ impl SparseExpert {
     }
 }
 
+/// Shared layer weights (all `Sync` with fine-grained per-expert locks & `RwLock` for Q/K/V).
+#[derive(Debug)]
+pub struct BitLmLayer {
+    pub state_w: RwLock<MatrixStateWeights>,
+    pub router: LshRouter,
+    pub experts: Vec<Mutex<SparseExpert>>,
+}
+
+impl BitLmLayer {
+    pub fn new(cfg: &BitLmConfig, layer_idx: usize, is_last: bool, rng: &mut XorShift64) -> Self {
+        let state_w = MatrixStateWeights::new(cfg.d_bits, layer_idx, cfg.trainable, rng);
+        let router_seed = cfg.seed ^ ((layer_idx as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let router = LshRouter::new(cfg.d_bits, cfg.num_experts, cfg.top_k, router_seed);
+        let with_logit = is_last && cfg.use_sparse_readout;
+        let mut experts = Vec::with_capacity(cfg.num_experts);
+        for _ in 0..cfg.num_experts {
+            experts.push(Mutex::new(SparseExpert::random_balanced(
+                cfg.d_bits,
+                cfg.trainable,
+                with_logit,
+                rng,
+            )));
+        }
+        Self {
+            state_w: RwLock::new(state_w),
+            router,
+            experts,
+        }
+    }
+
+    pub fn param_count(&self) -> usize {
+        let sp = self.state_w.read().unwrap().param_count();
+        let ep: usize = self
+            .experts
+            .iter()
+            .map(|e| e.lock().unwrap().param_count())
+            .sum();
+        sp + ep
+    }
+
+    pub fn weight_bytes(&self) -> usize {
+        let sw = self.state_w.read().unwrap().weight_bytes();
+        let ew: usize = self
+            .experts
+            .iter()
+            .map(|e| e.lock().unwrap().weight_bytes())
+            .sum();
+        sw + ew
+    }
+
+    pub fn acc_bytes(&self) -> usize {
+        let sa = self.state_w.read().unwrap().acc_bytes();
+        let ea: usize = self
+            .experts
+            .iter()
+            .map(|e| e.lock().unwrap().acc_bytes())
+            .sum();
+        sa + ea
+    }
+}
+
+/// Per-layer private transient cache (~10 KB/layer).
 #[derive(Clone, Debug)]
-struct LayerCache {
+struct LayerThreadCache {
     a_pre: TernaryVec,
     a_in: TernaryVec,
     h_out: Vec<i32>,
@@ -276,7 +339,7 @@ struct LayerCache {
     u_pre: Vec<[i32; EXPERT_DIM]>,
 }
 
-impl LayerCache {
+impl LayerThreadCache {
     fn new(d_bits: usize, top_k: usize) -> Self {
         Self {
             a_pre: TernaryVec::zeros(d_bits),
@@ -291,48 +354,76 @@ impl LayerCache {
     }
 }
 
+/// Lightweight per-thread execution context (~250 KB total for `D=512`, ~320 KB for `D=1024`).
+/// Enables 8–64 CPU cores to run against ONE single shared `BitLm` in RAM with 0 weight clones!
 #[derive(Clone, Debug)]
-pub struct BitLmLayer {
-    pub state: MatrixRecurrenceState,
-    pub router: LshRouter,
-    pub experts: Vec<SparseExpert>,
-    cache: LayerCache,
+pub struct ThreadContext {
+    layer_states: Vec<MatrixThreadState>,
+    layer_caches: Vec<LayerThreadCache>,
+    readout_state: ReadoutThreadState,
+    pub scratchpad: SurpriseScratchpad,
+    prev_bytes: [u8; 3],
+    has_prev: usize,
+    hdc_bi: TernaryVec,
+    hdc_tri: TernaryVec,
+    hdc_quad: TernaryVec,
+    x_buf: Vec<i32>,
+    y_state_buf: Vec<i32>,
+    mix_buf: Vec<i32>,
+    a_out: TernaryVec,
+    delta_buf: Vec<i32>,
+    last_semantic_q_hash: u64,
+    last_semantic_k_hash: u64,
 }
 
-impl BitLmLayer {
-    pub fn new(cfg: &BitLmConfig, layer_idx: usize, is_last: bool, rng: &mut XorShift64) -> Self {
-        let state = MatrixRecurrenceState::new(cfg.d_bits, layer_idx, cfg.trainable, rng);
-        let router_seed = cfg.seed ^ ((layer_idx as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let router = LshRouter::new(cfg.d_bits, cfg.num_experts, cfg.top_k, router_seed);
-        let with_logit = is_last && cfg.use_sparse_readout;
-        let mut experts = Vec::with_capacity(cfg.num_experts);
-        for _ in 0..cfg.num_experts {
-            experts.push(SparseExpert::random_balanced(
-                cfg.d_bits,
-                cfg.trainable,
-                with_logit,
-                rng,
-            ));
-        }
-        let cache = LayerCache::new(cfg.d_bits, cfg.top_k);
+impl ThreadContext {
+    pub fn new(cfg: &BitLmConfig) -> Self {
+        let d = cfg.d_bits;
+        let layer_states = (0..cfg.num_layers)
+            .map(|_| MatrixThreadState::new(d))
+            .collect();
+        let layer_caches = (0..cfg.num_layers)
+            .map(|_| LayerThreadCache::new(d, cfg.top_k))
+            .collect();
         Self {
-            state,
-            router,
-            experts,
-            cache,
+            layer_states,
+            layer_caches,
+            readout_state: ReadoutThreadState::new(),
+            scratchpad: SurpriseScratchpad::new(cfg.scratchpad_slots, cfg.surprise_threshold_bits),
+            prev_bytes: [0u8; 3],
+            has_prev: 0,
+            hdc_bi: TernaryVec::zeros(d),
+            hdc_tri: TernaryVec::zeros(d),
+            hdc_quad: TernaryVec::zeros(d),
+            x_buf: vec![0i32; d],
+            y_state_buf: vec![0i32; d],
+            mix_buf: vec![0i32; d],
+            a_out: TernaryVec::zeros(d),
+            delta_buf: vec![0i32; d],
+            last_semantic_q_hash: 0,
+            last_semantic_k_hash: 0,
         }
     }
 
-    pub fn param_count(&self) -> usize {
-        self.state.param_count() + self.experts.iter().map(|e| e.param_count()).sum::<usize>()
+    pub fn reset(&mut self) {
+        for st in &mut self.layer_states {
+            st.reset();
+        }
+        self.readout_state.reset();
+        self.scratchpad.reset();
+        self.prev_bytes = [0u8; 3];
+        self.has_prev = 0;
+        self.last_semantic_q_hash = 0;
+        self.last_semantic_k_hash = 0;
     }
 
-    pub fn weight_bytes(&self) -> usize {
-        self.state.weight_bytes() + self.experts.iter().map(|e| e.weight_bytes()).sum::<usize>()
+    pub fn last_semantic_key_hash(&self) -> u64 {
+        self.last_semantic_k_hash
     }
 
-    pub fn acc_bytes(&self) -> usize {
-        self.state.acc_bytes() + self.experts.iter().map(|e| e.acc_bytes()).sum::<usize>()
+    pub fn memory_bytes(&self) -> usize {
+        let st_bytes: usize = self.layer_states.iter().map(|s| s.memory_bytes()).sum();
+        st_bytes + self.scratchpad.memory_bytes() + self.x_buf.len() * 20
     }
 }
 
@@ -343,16 +434,13 @@ pub struct MemoryReport {
     pub weight_bytes: usize,
     pub acc_bytes: usize,
     pub readout_bank_bytes: usize,
-    pub state_and_router_bytes: usize,
-    pub scratchpad_bytes: usize,
+    pub router_bytes: usize,
+    pub per_thread_ctx_bytes: usize,
 }
 
 impl MemoryReport {
     pub fn inference_bytes(&self) -> usize {
-        self.weight_bytes
-            + self.readout_bank_bytes
-            + self.state_and_router_bytes
-            + self.scratchpad_bytes
+        self.weight_bytes + self.readout_bank_bytes + self.router_bytes + self.per_thread_ctx_bytes
     }
 
     pub fn training_bytes(&self) -> usize {
@@ -367,39 +455,24 @@ pub struct StepMetrics {
     pub pred_byte: u8,
 }
 
-/// Complete BitLM v3 Language Model.
-#[derive(Clone, Debug)]
+/// Complete BitLM v4 Single-Copy Shared-Memory Language Model (`Send + Sync`).
+#[derive(Debug)]
 pub struct BitLm {
     pub cfg: BitLmConfig,
-    /// Byte embeddings (`256 x D_BITS` ternary vectors).
+    /// Immutable byte embeddings (`256 x D_BITS` ternary vectors).
     pub byte_emb: Vec<TernaryVec>,
-    /// Stack of O(1) Matrix-Recurrent Sparse Bitwise layers.
+    /// Stack of O(1) Delta-Rule Matrix + LSH Sparse Bitwise layers.
     pub layers: Vec<BitLmLayer>,
-    /// Backbone output head (`256 x D_BITS` ternary matrix + calibrated `i32` byte bias).
-    pub out_head: TernaryMatrix,
-    pub out_bias: [i32; 256],
-    /// 64-byte cache-line-aligned Hash-Routed Sparse Logit Bank (`< 0.01%` active sparsity).
+    /// Sharded Output Head (`8` shards x `32` rows x `D_BITS` ternary).
+    pub out_shards: Vec<RwLock<TernaryMatrix>>,
+    /// Lock-free atomic output byte biases (`256` entries).
+    pub out_bias: Vec<AtomicI32>,
+    /// 4-way set-associative Heavy-Hitter Protected Sparse-to-Logit Readout Bank.
     pub readout_bank: SparseLogitBank,
-    /// Dual-Path Surprise-Gated Scratchpad (exact byte-grams + semantic `(q_t, k_t)` LSH).
-    pub scratchpad: SurpriseScratchpad,
-
-    // --- Fixed O(1) working buffers ---
-    prev_bytes: [u8; 3],
-    has_prev: usize,
-    hdc_bi: TernaryVec,
-    hdc_tri: TernaryVec,
-    hdc_quad: TernaryVec,
-    x_buf: Vec<i32>,
-    y_state_buf: Vec<i32>,
-    mix_buf: Vec<i32>,
-    a_out: TernaryVec,
-    delta_buf: Vec<i32>,
-    last_semantic_q_hash: u64,
-    last_semantic_k_hash: u64,
     logit_scale_inv: f32,
     expert_logit_scale: f32,
-    pub total_steps: u64,
-    pub anneal_horizon_steps: u64,
+    pub total_steps: AtomicU64,
+    pub anneal_horizon_steps: AtomicU64,
 }
 
 impl BitLm {
@@ -418,257 +491,177 @@ impl BitLm {
             layers.push(BitLmLayer::new(&cfg, l, is_last, &mut rng));
         }
 
-        let out_head = TernaryMatrix::zeros(256, cfg.d_bits, cfg.trainable);
+        let mut out_shards = Vec::with_capacity(OUT_SHARDS);
+        for _ in 0..OUT_SHARDS {
+            out_shards.push(RwLock::new(TernaryMatrix::zeros(32, cfg.d_bits, cfg.trainable)));
+        }
+        let out_bias: Vec<AtomicI32> = (0..256).map(|_| AtomicI32::new(0)).collect();
+
         let readout_bank = if cfg.use_sparse_readout {
-            SparseLogitBank::new(cfg.readout_size_shift)
+            SparseLogitBank::new(cfg.readout_scale_exp)
         } else {
-            SparseLogitBank::new(8) // tiny unused placeholder
+            SparseLogitBank::new(-6)
         };
-        let scratchpad = SurpriseScratchpad::new(cfg.scratchpad_slots, cfg.surprise_threshold_bits);
 
         let logit_scale_inv = 1.0 / ((cfg.d_bits as f32).sqrt() * 1.1);
-        // Each active expert contributes a 64-bit ternary dot product (std ~ 4), scaled gently
         let expert_logit_scale = 1.0 / (14.0 * (cfg.top_k as f32).sqrt());
 
-        let d = cfg.d_bits;
         Self {
             cfg,
             byte_emb,
             layers,
-            out_head,
-            out_bias: [0i32; 256],
+            out_shards,
+            out_bias,
             readout_bank,
-            scratchpad,
-            prev_bytes: [0u8; 3],
-            has_prev: 0,
-            hdc_bi: TernaryVec::zeros(d),
-            hdc_tri: TernaryVec::zeros(d),
-            hdc_quad: TernaryVec::zeros(d),
-            x_buf: vec![0i32; d],
-            y_state_buf: vec![0i32; d],
-            mix_buf: vec![0i32; d],
-            a_out: TernaryVec::zeros(d),
-            delta_buf: vec![0i32; d],
-            last_semantic_q_hash: 0,
-            last_semantic_k_hash: 0,
             logit_scale_inv,
             expert_logit_scale,
-            total_steps: 0,
-            anneal_horizon_steps: 1_000_000,
+            total_steps: AtomicU64::new(0),
+            anneal_horizon_steps: AtomicU64::new(1_000_000),
         }
     }
 
-    pub fn set_anneal_horizon(&mut self, total_train_steps: u64) {
-        self.anneal_horizon_steps = total_train_steps.max(10_000);
+    pub fn new_context(&self) -> ThreadContext {
+        ThreadContext::new(&self.cfg)
+    }
+
+    pub fn set_anneal_horizon(&self, total_train_steps: u64) {
+        self.anneal_horizon_steps
+            .store(total_train_steps.max(10_000), Ordering::Relaxed);
     }
 
     #[inline(always)]
     pub fn current_flip_threshold(&self) -> i8 {
         let t_min = self.cfg.flip_threshold as i64;
         let t_max = self.cfg.flip_threshold_max as i64;
-        if t_max <= t_min || self.anneal_horizon_steps == 0 {
+        let horizon = self.anneal_horizon_steps.load(Ordering::Relaxed);
+        if t_max <= t_min || horizon == 0 {
             return self.cfg.flip_threshold;
         }
-        let prog = self.total_steps.min(self.anneal_horizon_steps) as i64;
+        let steps = self.total_steps.load(Ordering::Relaxed);
+        let prog = steps.min(horizon) as i64;
         let span = t_max - t_min;
-        let cur = t_min + (span * prog) / (self.anneal_horizon_steps as i64);
+        let cur = t_min + (span * prog) / (horizon as i64);
         cur.clamp(8, 124) as i8
     }
 
-    pub fn reset_state(&mut self) {
-        for layer in &mut self.layers {
-            layer.state.reset();
-        }
-        self.readout_bank.reset_sequence();
-        self.scratchpad.reset();
-        self.prev_bytes = [0u8; 3];
-        self.has_prev = 0;
-        self.last_semantic_q_hash = 0;
-        self.last_semantic_k_hash = 0;
-    }
-
-    pub fn reset_diagnostics(&mut self) {
-        for layer in &mut self.layers {
+    pub fn reset_diagnostics(&self) {
+        for layer in &self.layers {
             layer.router.reset_stats();
         }
-        self.scratchpad.reset_stats();
     }
 
-    /// Creates a lightweight inference-only clone (strips all `i8` plasticity accumulators)
-    /// for fast zero-contention multi-threaded evaluation.
-    pub fn clone_for_eval(&self) -> Self {
-        let mut cfg = self.cfg.clone();
-        cfg.trainable = false;
-
-        let mut out_head = self.out_head.clone();
-        out_head.acc.clear();
-        out_head.acc.shrink_to_fit();
-
-        let mut layers = Vec::with_capacity(self.layers.len());
-        for l in &self.layers {
-            let mut st = l.state.clone();
-            st.w_q.acc.clear();
-            st.w_k.acc.clear();
-            st.w_v.acc.clear();
-            st.reset();
-
-            let mut experts = Vec::with_capacity(l.experts.len());
-            for e in &l.experts {
-                let mut w_up = e.w_up.clone();
-                w_up.acc.clear();
-                let w_logit = e.w_logit.as_ref().map(|wl| ExpertLogitHead {
-                    pos: wl.pos,
-                    neg: wl.neg,
-                    acc: Vec::new(),
-                });
-                experts.push(SparseExpert {
-                    w_up,
-                    w_down_pos: e.w_down_pos.clone(),
-                    w_down_neg: e.w_down_neg.clone(),
-                    w_down_acc: Vec::new(),
-                    w_logit,
-                });
-            }
-
-            layers.push(BitLmLayer {
-                state: st,
-                router: l.router.clone(),
-                experts,
-                cache: LayerCache::new(self.cfg.d_bits, self.cfg.top_k),
-            });
-        }
-
-        let d = self.cfg.d_bits;
-        let mut readout_bank = self.readout_bank.clone();
-        readout_bank.reset_sequence();
-        let mut scratchpad = self.scratchpad.clone();
-        scratchpad.reset();
-
-        Self {
-            cfg,
-            byte_emb: self.byte_emb.clone(),
-            layers,
-            out_head,
-            out_bias: self.out_bias,
-            readout_bank,
-            scratchpad,
-            prev_bytes: [0u8; 3],
-            has_prev: 0,
-            hdc_bi: TernaryVec::zeros(d),
-            hdc_tri: TernaryVec::zeros(d),
-            hdc_quad: TernaryVec::zeros(d),
-            x_buf: vec![0i32; d],
-            y_state_buf: vec![0i32; d],
-            mix_buf: vec![0i32; d],
-            a_out: TernaryVec::zeros(d),
-            delta_buf: vec![0i32; d],
-            last_semantic_q_hash: 0,
-            last_semantic_k_hash: 0,
-            logit_scale_inv: self.logit_scale_inv,
-            expert_logit_scale: self.expert_logit_scale,
-            total_steps: self.total_steps,
-            anneal_horizon_steps: self.anneal_horizon_steps,
-        }
-    }
-
-    /// Multiplication-free forward pass for one byte, returning `(main_logits, fused_logits)`.
-    pub fn forward_byte(
-        &mut self,
+    /// Concurrent, multiplication-free forward pass on `&self` using caller's private `ctx`.
+    pub fn forward_byte_with_ctx(
+        &self,
+        ctx: &mut ThreadContext,
         input_byte: u8,
         update_router_stats: bool,
     ) -> ([f32; 256], [f32; 256]) {
         let d = self.cfg.d_bits;
-        self.x_buf.fill(0);
+        ctx.x_buf.fill(0);
 
         // 1. Order-sensitive HDC n-gram binding (pure AND/OR/rotate/add)
         let e0 = &self.byte_emb[input_byte as usize];
-        e0.add_to_i32(&mut self.x_buf, 4);
-        if self.has_prev >= 1 {
-            let e1 = &self.byte_emb[self.prev_bytes[0] as usize];
-            e0.bind_rotated_into(e1, 17, &mut self.hdc_bi);
-            self.hdc_bi.add_to_i32(&mut self.x_buf, 4);
+        e0.add_to_i32(&mut ctx.x_buf, 4);
+        if ctx.has_prev >= 1 {
+            let e1 = &self.byte_emb[ctx.prev_bytes[0] as usize];
+            e0.bind_rotated_into(e1, 17, &mut ctx.hdc_bi);
+            ctx.hdc_bi.add_to_i32(&mut ctx.x_buf, 4);
         }
-        if self.has_prev >= 2 {
-            let e2 = &self.byte_emb[self.prev_bytes[1] as usize];
-            self.hdc_bi.bind_rotated_into(e2, 43, &mut self.hdc_tri);
-            self.hdc_tri.add_to_i32(&mut self.x_buf, 4);
+        if ctx.has_prev >= 2 {
+            let e2 = &self.byte_emb[ctx.prev_bytes[1] as usize];
+            ctx.hdc_bi.bind_rotated_into(e2, 43, &mut ctx.hdc_tri);
+            ctx.hdc_tri.add_to_i32(&mut ctx.x_buf, 4);
         }
-        if self.has_prev >= 3 {
-            let e3 = &self.byte_emb[self.prev_bytes[2] as usize];
-            self.hdc_tri.bind_rotated_into(e3, 89, &mut self.hdc_quad);
-            self.hdc_quad.add_to_i32(&mut self.x_buf, 3);
+        if ctx.has_prev >= 3 {
+            let e3 = &self.byte_emb[ctx.prev_bytes[2] as usize];
+            ctx.hdc_tri.bind_rotated_into(e3, 89, &mut ctx.hdc_quad);
+            ctx.hdc_quad.add_to_i32(&mut ctx.x_buf, 3);
         }
 
-        self.prev_bytes[2] = self.prev_bytes[1];
-        self.prev_bytes[1] = self.prev_bytes[0];
-        self.prev_bytes[0] = input_byte;
-        self.has_prev = (self.has_prev + 1).min(3);
+        ctx.prev_bytes[2] = ctx.prev_bytes[1];
+        ctx.prev_bytes[1] = ctx.prev_bytes[0];
+        ctx.prev_bytes[0] = input_byte;
+        ctx.has_prev = (ctx.has_prev + 1).min(3);
 
-        // 2. Stack of O(1) 2D Matrix-State + 64-bit LSH Sparse Bitwise Expert layers
+        // 2. Stack of O(1) Delta-Rule Matrix State + 64-bit LSH Sparse Bitwise Expert layers
         let use_homeo = self.cfg.use_homeostasis;
         let mut combined_q_hash = 0u64;
         let mut combined_k_hash = 0u64;
 
-        for layer in &mut self.layers {
-            layer.cache.a_pre.quantize_from_i32(&self.x_buf, 2);
-            layer.state.step(&layer.cache.a_pre, &mut self.y_state_buf);
-            let (kh, qh) = layer.state.latest_kq_hashes();
+        for (l, layer) in self.layers.iter().enumerate() {
+            let lcache = &mut ctx.layer_caches[l];
+            let lstate = &mut ctx.layer_states[l];
+
+            lcache.a_pre.quantize_from_i32(&ctx.x_buf, 2);
+            {
+                let sw = layer.state_w.read().unwrap();
+                lstate.step_delta(&sw, &lcache.a_pre, &mut ctx.y_state_buf);
+            }
+            let (kh, qh) = lstate.latest_kq_hashes();
             combined_k_hash ^= kh.rotate_left(7);
             combined_q_hash ^= qh.rotate_left(11);
 
             for j in 0..d {
-                self.mix_buf[j] = self.x_buf[j] + (self.y_state_buf[j] << 1);
+                ctx.mix_buf[j] = ctx.x_buf[j] + (ctx.y_state_buf[j] << 1);
             }
-            layer.cache.a_in.quantize_from_i32(&self.mix_buf, 2);
+            lcache.a_in.quantize_from_i32(&ctx.mix_buf, 2);
 
             let lsh_code = layer.router.route(
-                &layer.cache.a_in,
+                &lcache.a_in,
                 qh,
                 use_homeo,
                 update_router_stats,
-                &mut layer.cache.selected_experts,
+                &mut lcache.selected_experts,
             );
             combined_q_hash ^= lsh_code;
 
-            layer.cache.ffn_pred.fill(0);
-            for (slot_i, &exp_id) in layer.cache.selected_experts.iter().enumerate() {
-                let (up, un) = layer.experts[exp_id].forward(
-                    &layer.cache.a_in,
-                    &mut layer.cache.ffn_pred,
-                    &mut layer.cache.u_pre[slot_i],
+            lcache.ffn_pred.fill(0);
+            for (slot_i, &exp_id) in lcache.selected_experts.iter().enumerate() {
+                let exp = layer.experts[exp_id].lock().unwrap();
+                let (up, un) = exp.forward(
+                    &lcache.a_in,
+                    &mut lcache.ffn_pred,
+                    &mut lcache.u_pre[slot_i],
                 );
-                layer.cache.u_pos[slot_i] = up;
-                layer.cache.u_neg[slot_i] = un;
+                lcache.u_pos[slot_i] = up;
+                lcache.u_neg[slot_i] = un;
             }
 
             for j in 0..d {
-                let next_x = self.mix_buf[j] + layer.cache.ffn_pred[j];
-                self.x_buf[j] = next_x;
-                layer.cache.h_out[j] = next_x;
+                let next_x = ctx.mix_buf[j] + lcache.ffn_pred[j];
+                ctx.x_buf[j] = next_x;
+                lcache.h_out[j] = next_x;
             }
         }
 
-        self.last_semantic_q_hash = combined_q_hash;
-        self.last_semantic_k_hash = combined_k_hash;
+        ctx.last_semantic_q_hash = combined_q_hash;
+        ctx.last_semantic_k_hash = combined_k_hash;
 
-        // 3. Backbone Output Head (`256 x D_BITS` ternary + calibrated byte bias)
-        self.a_out.quantize_from_i32(&self.x_buf, 2);
+        // 3. Backbone Output Head (`8` sharded RwLocks x `32` rows + lock-free atomic bias)
+        ctx.a_out.quantize_from_i32(&ctx.x_buf, 2);
         let mut main_logits = [0.0f32; 256];
-        for c in 0..256 {
-            let dot = self.out_head.row_dot(c, &self.a_out) as f32;
-            let bias = (self.out_bias[c] as f32) * (1.0 / 2048.0);
-            main_logits[c] = dot * self.logit_scale_inv + bias;
+        for (s_idx, shard_lock) in self.out_shards.iter().enumerate() {
+            let shard = shard_lock.read().unwrap();
+            let base_c = s_idx * 32;
+            for local_c in 0..32 {
+                let c = base_c + local_c;
+                let dot = shard.row_dot(local_c, &ctx.a_out) as f32;
+                let bias = (self.out_bias[c].load(Ordering::Relaxed) as f32) * (1.0 / 2048.0);
+                main_logits[c] = dot * self.logit_scale_inv + bias;
+            }
         }
 
-        // 4. Sparse-to-Logit Readout (Part A: Direct Active Expert Heads + Part B: Hash-Routed Bank)
+        // 4. Sparse-to-Logit Readout (Direct Active Expert Heads + 4-Way Heavy-Hitter Bank)
         if self.cfg.use_sparse_readout {
-            // Part A: Active experts in the final layer contribute directly to 256 logits
             if let Some(last_layer) = self.layers.last() {
-                for (slot_i, &exp_id) in last_layer.cache.selected_experts.iter().enumerate() {
-                    if let Some(ref w_logit) = last_layer.experts[exp_id].w_logit {
+                let lcache = ctx.layer_caches.last().unwrap();
+                for (slot_i, &exp_id) in lcache.selected_experts.iter().enumerate() {
+                    let exp = last_layer.experts[exp_id].lock().unwrap();
+                    if let Some(ref w_logit) = exp.w_logit {
                         w_logit.add_logits(
-                            last_layer.cache.u_pos[slot_i],
-                            last_layer.cache.u_neg[slot_i],
+                            lcache.u_pos[slot_i],
+                            lcache.u_neg[slot_i],
                             self.expert_logit_scale,
                             &mut main_logits,
                         );
@@ -676,17 +669,20 @@ impl BitLm {
                 }
             }
 
-            // Part B: 64-byte cache-line-aligned Multi-Scale + Neural LSH Sparse Logit Bank
-            self.readout_bank
-                .forward_add(input_byte, combined_q_hash, &mut main_logits);
+            self.readout_bank.forward_add(
+                &mut ctx.readout_state,
+                input_byte,
+                combined_q_hash,
+                &mut main_logits,
+            );
         }
 
-        // 5. Dual-Path Surprise-Gated Episodic Scratchpad (on top of learned model)
-        self.scratchpad.push_input(input_byte);
+        // 5. Dual-Path Surprise-Gated Episodic Scratchpad
+        ctx.scratchpad.push_input(input_byte);
         let mut fused_logits = main_logits;
         if self.cfg.use_scratchpad {
-            self.scratchpad
-                .apply_to_logits(self.last_semantic_q_hash, &mut fused_logits);
+            ctx.scratchpad
+                .apply_to_logits(ctx.last_semantic_q_hash, &mut fused_logits);
         }
 
         (main_logits, fused_logits)
@@ -716,13 +712,15 @@ impl BitLm {
         (probs, argmax)
     }
 
-    /// Online training step (`input_byte -> target_byte`) with joint local plasticity across:
-    /// - `SparseLogitBank` (8 active cache lines)
-    /// - Active final-layer `ExpertLogitHead` (`w_logit`)
-    /// - Backbone `out_head` + `out_bias`
-    /// - Hidden layers via exact `bitlm.md` rule: `DFA + Local Predictive Coding`
-    pub fn train_step(&mut self, input_byte: u8, target_byte: u8) -> StepMetrics {
-        let (main_logits, fused_logits) = self.forward_byte(input_byte, true);
+    /// Concurrent online training step (`&self`) — multiple CPU cores call this simultaneously
+    /// against ONE shared `BitLm` in RAM using private `ThreadContext`s!
+    pub fn train_step_with_ctx(
+        &self,
+        ctx: &mut ThreadContext,
+        input_byte: u8,
+        target_byte: u8,
+    ) -> StepMetrics {
+        let (main_logits, fused_logits) = self.forward_byte_with_ctx(ctx, input_byte, true);
         let (main_probs, _) = Self::softmax_256(&main_logits);
         let (fused_probs, pred_byte) = Self::softmax_256(&fused_logits);
 
@@ -731,17 +729,17 @@ impl BitLm {
         let main_bpb = -(p_main_t.log2()) as f64;
         let bpb = -(p_fused_t.log2()) as f64;
 
-        // Episodic Scratchpad latches ONLY genuinely high-surprise events
         if self.cfg.use_scratchpad {
-            self.scratchpad
-                .observe_target(self.last_semantic_k_hash, target_byte, main_bpb as f32);
+            ctx.scratchpad
+                .observe_target(ctx.last_semantic_k_hash, target_byte, main_bpb as f32);
         }
 
-        // Joint convex local plasticity on the 8 active Sparse-to-Logit Hash Bank buckets
         if self.cfg.use_sparse_readout {
-            self.readout_bank.update_local(&main_probs, target_byte);
+            self.readout_bank
+                .update_local(&ctx.readout_state, &main_probs, target_byte);
         }
 
+        let step_num = self.total_steps.fetch_add(1, Ordering::Relaxed);
         let flip_thr = self.current_flip_threshold();
         let t_idx = target_byte as usize;
         let bias_scale = if flip_thr > 80 {
@@ -752,7 +750,7 @@ impl BitLm {
             16.0
         };
 
-        // 1. Calibrated byte bias update & collect top-8 competing wrong classes
+        // 1. Lock-free atomic byte bias update & collect top-8 competing wrong classes
         const TOP_NEG: usize = 8;
         let mut top_neg: [(f32, u8); TOP_NEG] = [(0.0, 0); TOP_NEG];
         for c in 0..256usize {
@@ -760,7 +758,9 @@ impl BitLm {
             let target_ind = if c == t_idx { 1.0 } else { 0.0 };
             let g_bias = ((target_ind - p) * bias_scale).round() as i32;
             if g_bias != 0 {
-                self.out_bias[c] = (self.out_bias[c] + g_bias).clamp(-12_288, 12_288);
+                let prev = self.out_bias[c].load(Ordering::Relaxed);
+                self.out_bias[c]
+                    .store((prev + g_bias).clamp(-12_288, 12_288), Ordering::Relaxed);
             }
             if c != t_idx && p > top_neg[TOP_NEG - 1].0 {
                 let mut pos = TOP_NEG - 1;
@@ -772,7 +772,7 @@ impl BitLm {
             }
         }
 
-        // 2. Balanced zero-DC contrast for `out_head` & active final-layer `ExpertLogitHead`
+        // 2. Balanced zero-DC contrast for sharded `out_head` & active final-layer `ExpertLogitHead`
         let mut sparse_errors: [SparseError; TOP_NEG + 1] = [SparseError {
             class_id: 0,
             grad: 0,
@@ -784,8 +784,10 @@ impl BitLm {
             let pos_step = ((pos_err * 10.0).round() as i32).clamp(1, 10) as i8;
             let pos_grad = ((pos_err * 127.0).round() as i32).clamp(1, 127) as i16;
 
-            self.out_head
-                .update_row(t_idx, &self.a_out, pos_step, flip_thr);
+            {
+                let mut shard = self.out_shards[t_idx >> 5].write().unwrap();
+                shard.update_row(t_idx & 31, &ctx.a_out, pos_step, flip_thr);
+            }
             sparse_errors[num_err] = SparseError {
                 class_id: target_byte,
                 grad: pos_grad,
@@ -800,8 +802,11 @@ impl BitLm {
                 let raw = ((p * 10.0).round() as i32).clamp(1, neg_budget);
                 neg_budget -= raw;
                 let neg_grad = ((p * 127.0).round() as i32).clamp(1, 127) as i16;
-                self.out_head
-                    .update_row(c_u8 as usize, &self.a_out, -(raw as i8), flip_thr);
+                let ci = c_u8 as usize;
+                {
+                    let mut shard = self.out_shards[ci >> 5].write().unwrap();
+                    shard.update_row(ci & 31, &ctx.a_out, -(raw as i8), flip_thr);
+                }
                 sparse_errors[num_err] = SparseError {
                     class_id: c_u8,
                     grad: -neg_grad,
@@ -809,15 +814,14 @@ impl BitLm {
                 num_err += 1;
             }
 
-            // Update active final-layer experts' direct `w_logit` heads from exact sparse_errors
             if self.cfg.use_sparse_readout {
-                if let Some(last_layer) = self.layers.last_mut() {
-                    let num_sel = last_layer.cache.selected_experts.len();
-                    for slot_i in 0..num_sel {
-                        let exp_id = last_layer.cache.selected_experts[slot_i];
-                        let u_pos = last_layer.cache.u_pos[slot_i];
-                        let u_neg = last_layer.cache.u_neg[slot_i];
-                        if let Some(ref mut w_logit) = last_layer.experts[exp_id].w_logit {
+                if let Some(last_layer) = self.layers.last() {
+                    let lcache = ctx.layer_caches.last().unwrap();
+                    for (slot_i, &exp_id) in lcache.selected_experts.iter().enumerate() {
+                        let u_pos = lcache.u_pos[slot_i];
+                        let u_neg = lcache.u_neg[slot_i];
+                        let mut exp = last_layer.experts[exp_id].lock().unwrap();
+                        if let Some(ref mut w_logit) = exp.w_logit {
                             for e_idx in 0..num_err {
                                 let err = sparse_errors[e_idx];
                                 let st = (err.grad >> 4).clamp(-8, 8) as i8;
@@ -842,21 +846,21 @@ impl BitLm {
             let errs = &sparse_errors[..num_err];
             let d = self.cfg.d_bits;
             let num_layers = self.layers.len();
-            let l = (self.total_steps as usize) % num_layers;
+            let l = (step_num as usize) % num_layers;
 
             if self.cfg.use_dfa {
-                project_residual_dfa(l, &self.out_head, errs, &mut self.delta_buf);
+                project_residual_dfa_sharded(l, &self.out_shards, errs, &mut ctx.delta_buf);
             } else {
-                self.delta_buf.fill(0);
+                ctx.delta_buf.fill(0);
             }
 
             if self.cfg.use_local_pc {
                 if l + 1 < num_layers {
                     for j in 0..d {
-                        let target_h = self.layers[l + 1].cache.h_out[j];
-                        let pred_h = self.layers[l].cache.h_out[j];
+                        let target_h = ctx.layer_caches[l + 1].h_out[j];
+                        let pred_h = ctx.layer_caches[l].h_out[j];
                         let e_local = (target_h - pred_h).clamp(-64, 64);
-                        self.delta_buf[j] += e_local >> 1;
+                        ctx.delta_buf[j] += e_local >> 1;
                     }
                 } else {
                     let target_emb = &self.byte_emb[t_idx];
@@ -872,40 +876,45 @@ impl BitLm {
                         } else {
                             0
                         };
-                        let pred = self.layers[l].cache.h_out[j].clamp(-64, 64);
+                        let pred = ctx.layer_caches[l].h_out[j].clamp(-64, 64);
                         let e_local = (tgt - pred).clamp(-64, 64);
-                        self.delta_buf[j] += e_local >> 1;
+                        ctx.delta_buf[j] += e_local >> 1;
                     }
                 }
             }
 
             let mut abs_sum: u32 = 0;
             for j in 0..d {
-                abs_sum += self.delta_buf[j].unsigned_abs();
+                abs_sum += ctx.delta_buf[j].unsigned_abs();
             }
             let mean_d = (abs_sum / (d as u32)) as i32;
             let d_thresh = (mean_d + (mean_d >> 1)).max(24);
 
-            let layer = &mut self.layers[l];
-            layer.state.update_projections(
-                &layer.cache.a_pre,
-                &self.delta_buf,
-                d_thresh + (d_thresh >> 1),
-                flip_thr,
-            );
+            let layer = &self.layers[l];
+            let lcache = &ctx.layer_caches[l];
 
-            let num_sel = layer.cache.selected_experts.len();
+            // 3a. Update Delta-Rule Matrix State Q/V projections locally
+            {
+                let mut sw = layer.state_w.write().unwrap();
+                sw.update_projections(
+                    &lcache.a_pre,
+                    &ctx.delta_buf,
+                    d_thresh + (d_thresh >> 1),
+                    flip_thr,
+                );
+            }
+
+            // 3b. Update Active Sparse Experts (`w_down` & `w_up`)
             let mut delta_u = [0i32; EXPERT_DIM];
-
-            for slot_i in 0..num_sel {
-                let exp_id = layer.cache.selected_experts[slot_i];
-                let u_pos = layer.cache.u_pos[slot_i];
-                let u_neg = layer.cache.u_neg[slot_i];
-                let expert = &mut layer.experts[exp_id];
+            for (slot_i, &exp_id) in lcache.selected_experts.iter().enumerate() {
+                let u_pos = lcache.u_pos[slot_i];
+                let u_neg = lcache.u_neg[slot_i];
+                let mut expert_guard = layer.experts[exp_id].lock().unwrap();
+                let expert = &mut *expert_guard;
 
                 if !expert.w_down_acc.is_empty() && (u_pos | u_neg) != 0 {
                     for j in 0..d {
-                        let dj = self.delta_buf[j];
+                        let dj = ctx.delta_buf[j];
                         if dj.abs() >= d_thresh {
                             let step = (dj >> 5).clamp(-5, 5) as i8;
                             if step != 0 {
@@ -932,7 +941,7 @@ impl BitLm {
                     let u_mean = (u_abs_sum >> 6) as i32;
                     let u_thresh = (u_mean + (u_mean >> 1)).max(28);
 
-                    let u_pre = &layer.cache.u_pre[slot_i];
+                    let u_pre = &lcache.u_pre[slot_i];
                     for r in 0..EXPERT_DIM {
                         if u_pre[r].abs() > 96 {
                             continue;
@@ -941,9 +950,7 @@ impl BitLm {
                         if dr.abs() >= u_thresh {
                             let step = (dr >> 5).clamp(-5, 5) as i8;
                             if step != 0 {
-                                expert
-                                    .w_up
-                                    .update_row(r, &layer.cache.a_in, step, flip_thr);
+                                expert.w_up.update_row(r, &lcache.a_in, step, flip_thr);
                             }
                         }
                     }
@@ -951,7 +958,6 @@ impl BitLm {
             }
         }
 
-        self.total_steps += 1;
         StepMetrics {
             bpb,
             main_bpb,
@@ -959,8 +965,13 @@ impl BitLm {
         }
     }
 
-    pub fn eval_step(&mut self, input_byte: u8, target_byte: u8) -> StepMetrics {
-        let (main_logits, fused_logits) = self.forward_byte(input_byte, false);
+    pub fn eval_step_with_ctx(
+        &self,
+        ctx: &mut ThreadContext,
+        input_byte: u8,
+        target_byte: u8,
+    ) -> StepMetrics {
+        let (main_logits, fused_logits) = self.forward_byte_with_ctx(ctx, input_byte, false);
         let (main_probs, _) = Self::softmax_256(&main_logits);
         let (fused_probs, pred_byte) = Self::softmax_256(&fused_logits);
 
@@ -970,8 +981,8 @@ impl BitLm {
         let bpb = -(p_fused_t.log2()) as f64;
 
         if self.cfg.use_scratchpad {
-            self.scratchpad
-                .observe_target(self.last_semantic_k_hash, target_byte, main_bpb as f32);
+            ctx.scratchpad
+                .observe_target(ctx.last_semantic_k_hash, target_byte, main_bpb as f32);
         }
 
         StepMetrics {
@@ -981,18 +992,19 @@ impl BitLm {
         }
     }
 
-    pub fn evaluate_bytes(&mut self, data: &[u8]) -> (f64, f64, f64) {
+    /// Convenience single-threaded evaluation over a byte slice.
+    pub fn evaluate_bytes(&self, data: &[u8]) -> (f64, f64, f64) {
         if data.len() < 2 {
             return (8.0, 8.0, 0.0);
         }
-        self.reset_state();
+        let mut ctx = self.new_context();
         let mut total_bpb = 0.0f64;
         let mut total_main_bpb = 0.0f64;
         let mut correct = 0u64;
         let steps = data.len() - 1;
 
         for i in 0..steps {
-            let m = self.eval_step(data[i], data[i + 1]);
+            let m = self.eval_step_with_ctx(&mut ctx, data[i], data[i + 1]);
             total_bpb += m.bpb;
             total_main_bpb += m.main_bpb;
             if m.pred_byte == data[i + 1] {
@@ -1006,13 +1018,13 @@ impl BitLm {
         )
     }
 
-    pub fn last_semantic_key_hash(&self) -> u64 {
-        self.last_semantic_k_hash
-    }
-
     pub fn memory_report(&self) -> MemoryReport {
         let emb_params = 256 * self.cfg.d_bits;
-        let out_params = self.out_head.param_count();
+        let out_params: usize = self
+            .out_shards
+            .iter()
+            .map(|s| s.read().unwrap().param_count())
+            .sum();
         let layer_params: usize = self.layers.iter().map(|l| l.param_count()).sum();
         let readout_params = if self.cfg.use_sparse_readout {
             self.readout_bank.param_count()
@@ -1033,13 +1045,22 @@ impl BitLm {
             self.cfg.d_bits + out_params + active_qkv_params + active_expert_params + active_readout_params;
 
         let emb_bytes: usize = self.byte_emb.iter().map(|v| v.memory_bytes()).sum();
+        let out_w_bytes: usize = self
+            .out_shards
+            .iter()
+            .map(|s| s.read().unwrap().weight_bytes())
+            .sum();
         let weight_bytes = emb_bytes
-            + self.out_head.weight_bytes()
+            + out_w_bytes
             + 256 * 4
             + self.layers.iter().map(|l| l.weight_bytes()).sum::<usize>();
 
-        let acc_bytes = self.out_head.acc_bytes()
-            + self.layers.iter().map(|l| l.acc_bytes()).sum::<usize>();
+        let out_acc_bytes: usize = self
+            .out_shards
+            .iter()
+            .map(|s| s.read().unwrap().acc_bytes())
+            .sum();
+        let acc_bytes = out_acc_bytes + self.layers.iter().map(|l| l.acc_bytes()).sum::<usize>();
 
         let readout_bank_bytes = if self.cfg.use_sparse_readout {
             self.readout_bank.memory_bytes()
@@ -1047,14 +1068,8 @@ impl BitLm {
             0
         };
 
-        let state_and_router_bytes: usize = self
-            .layers
-            .iter()
-            .map(|l| l.state.state_bytes() + l.router.memory_bytes())
-            .sum::<usize>()
-            + self.cfg.d_bits * 4 * 5;
-
-        let scratchpad_bytes = self.scratchpad.memory_bytes();
+        let router_bytes: usize = self.layers.iter().map(|l| l.router.memory_bytes()).sum();
+        let per_thread_ctx_bytes = self.new_context().memory_bytes();
 
         MemoryReport {
             total_params,
@@ -1062,8 +1077,8 @@ impl BitLm {
             weight_bytes,
             acc_bytes,
             readout_bank_bytes,
-            state_and_router_bytes,
-            scratchpad_bytes,
+            router_bytes,
+            per_thread_ctx_bytes,
         }
     }
 

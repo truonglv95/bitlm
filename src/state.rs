@@ -1,48 +1,37 @@
-//! Pillar 2 (Exact `bitlm.md` Formulation): O(1) Multi-Head Bitwise Matrix State.
+//! Pillar 2 (BitLM v4): Multiplication-Free Gated Delta-Rule 2D Matrix State.
 //!
-//! Replaces O(N^2) Attention & KV-cache with a multiplication-free discrete linear
-//! dynamical system using a 2D associative state matrix per head:
+//! Upgrades the additive outer-product recurrence to the exact **Delta-Rule** associative
+//! memory update (erasing stale associations before writing new ones — zero multiplications!):
 //!
-//!   `S_t = (gamma ⊙ S_{t-1}) + (k_t ⊗ v_t)`
-//!   `y_t = S_t · q_t`
+//!   `S'   = gamma ⊙ S_{t-1}`                               (symmetric bit-shift decay)
+//!   `p_k  = (S' · k_t) >> delta_shift`                     (read current value bound to k_t)
+//!   `dv   = clamp(v_t - p_k, -128, 128)`                   (delta correction!)
+//!   `S_t  = S' + (k_t ⊗ dv)`                               (zero-multiply outer product)
+//!   `y_t  = (S_t · q_t) >> norm_shift`                     (associative query readout)
 //!
-//! Hardware & algorithmic properties:
-//! - `q_t, k_t, v_t in {-1, 0, +1}^D` are ternary vectors produced by lightweight
-//!   head-local ternary projections (`AND` + `POPCNT`, zero multiplications).
-//! - Because `k_t, v_t, q_t` are ternary and `gamma = 1 - 2^{-shift}`, BOTH the outer
-//!   product `k_t ⊗ v_t` AND the query `S_t · q_t` execute strictly with integer
-//!   add/sub and bit-shifts — **zero multiplications**.
-//! - Each head stores a compact `16 x 16` matrix of `i16` values (512 bytes/head;
-//!   for `D=512`, 32 heads = 16 KB/layer — 100% resident in L1D cache!).
-//! - Heads span 8 multi-timescale decay bands (`shift in {1, 1, 2, 2, 3, 4, 5, 6}`).
+//! Cleanly separates **shared learned weights** (`MatrixStateWeights`: `W_q, W_k, W_v`)
+//! from **per-thread transient state** (`MatrixThreadState`: `s_mat` ~16 KB/layer) so
+//! 8–64 CPU cores can train/evaluate against ONE single shared model copy in RAM!
 
 use crate::bitvec::{TernaryVec, ternary_dot_u64, update_ternary_u64_sparse};
 use crate::rng::XorShift64;
 
-/// Dimension of each associative head (`16 x 16` matrix = 256 `i16` cells = 512 bytes).
-/// Aligns cleanly with two 128-bit SIMD vectors (`int16x8_t`) per row.
 pub const HEAD_DIM: usize = 16;
-
-/// Fixed-point value unit stored on outer-product writes (`+64 / -64`).
-/// Large enough to decay smoothly even at `shift = 6` (`1 - 1/64`) without underflowing,
-/// while staying safely within `i16` range (`max steady-state ≈ 64 * 64 = 4096 << 32767`).
 const VAL_UNIT: i16 = 64;
+const DELTA_CLAMP: i16 = 128;
 
 /// 8 multi-timescale decay shifts across heads (half-lives from ~1 byte to ~45 bytes).
 pub const TIMESCALE_SHIFTS: [u32; 8] = [1, 1, 2, 2, 3, 4, 5, 6];
 
-/// Symmetric, branchless, multiplication-free exponential decay via bit-shift on `i16`:
-/// `sign(v) * (|v| - (|v| >> shift))`.
 #[inline(always)]
 pub fn decay_shift_i16(v: i16, shift: u32) -> i16 {
-    let sign = v >> 15; // 0 if >= 0, -1 if < 0
+    let sign = v >> 15;
     let mag = (v ^ sign).wrapping_sub(sign);
     let dec = mag >> shift;
     let new_mag = mag - dec;
     (new_mag ^ sign).wrapping_sub(sign)
 }
 
-/// Symmetric shift decay on `i32` (retained for utility/tests).
 #[inline(always)]
 pub fn decay_shift(v: i32, shift: u32) -> i32 {
     let sign = v >> 31;
@@ -52,8 +41,7 @@ pub fn decay_shift(v: i32, shift: u32) -> i32 {
     (new_mag ^ sign).wrapping_sub(sign)
 }
 
-/// Lightweight head-local ternary projection (`D_BITS` rows, each reading 1 `u64` = 64-bit
-/// window of the layer's ternary input `a_in` -> single-instruction `AND` + `POPCNT`).
+/// Lightweight head-local ternary projection (`D_BITS` rows x 64 bits = 1 `u64` per row).
 #[derive(Clone, Debug)]
 pub struct HeadTernaryProj {
     pub pos: Vec<u64>,
@@ -78,8 +66,6 @@ impl HeadTernaryProj {
         Self { pos, neg, acc }
     }
 
-    /// Projects `input` into a ternary vector `(out_pos, out_neg)` per head (16 bits per head).
-    /// Each output channel `j` reads word `((j / 64) + word_offset) % num_words` of `input`.
     #[inline]
     pub fn project_heads(
         &self,
@@ -106,7 +92,6 @@ impl HeadTernaryProj {
                 dots[r] = d;
                 abs_sum += d.unsigned_abs();
             }
-            // Adaptive threshold: mean(|dot|) >> 1 (div by 16 = >> 4)
             let tau = ((abs_sum >> 5) as i32).max(1);
             let mut p_mask: u16 = 0;
             let mut n_mask: u16 = 0;
@@ -122,7 +107,6 @@ impl HeadTernaryProj {
         }
     }
 
-    /// Applies local `i8` plasticity update to rows where `delta[j]` exceeds `thresh`.
     #[inline]
     pub fn update_from_delta(
         &mut self,
@@ -174,29 +158,18 @@ impl HeadTernaryProj {
     }
 }
 
-/// Multi-Head O(1) Bitwise Associative Matrix State (`S_t = gamma ⊙ S_{t-1} + k_t ⊗ v_t`, `y_t = S_t · q_t`).
+/// Shared learned weights & timescale configuration for one layer's Delta-Rule Matrix State.
 #[derive(Clone, Debug)]
-pub struct MatrixRecurrenceState {
+pub struct MatrixStateWeights {
     pub d_bits: usize,
     pub num_heads: usize,
-    /// Persistent O(1) associative matrices: `num_heads * 16 * 16` `i16` entries (16 KB for D=512).
-    pub s_mat: Vec<i16>,
-    /// Per-head timescale decay shifts.
-    shifts: Vec<u32>,
-    /// Learnable multiplication-free ternary Q, K, V projections.
+    pub shifts: Vec<u32>,
     pub w_q: HeadTernaryProj,
     pub w_k: HeadTernaryProj,
     pub w_v: HeadTernaryProj,
-    /// Scratch buffers for last step's ternary `(q, k, v)` (reused, zero heap allocs).
-    pub last_q_pos: Vec<u16>,
-    pub last_q_neg: Vec<u16>,
-    pub last_k_pos: Vec<u16>,
-    pub last_k_neg: Vec<u16>,
-    pub last_v_pos: Vec<u16>,
-    pub last_v_neg: Vec<u16>,
 }
 
-impl MatrixRecurrenceState {
+impl MatrixStateWeights {
     pub fn new(d_bits: usize, layer_idx: usize, trainable: bool, rng: &mut XorShift64) -> Self {
         assert!(d_bits >= 64 && d_bits % HEAD_DIM == 0);
         let num_heads = d_bits / HEAD_DIM;
@@ -207,141 +180,16 @@ impl MatrixRecurrenceState {
             shifts[h] = (base + bonus).min(6);
         }
 
-        let w_q = HeadTernaryProj::random_balanced(d_bits, trainable, rng);
-        let w_k = HeadTernaryProj::random_balanced(d_bits, trainable, rng);
-        let w_v = HeadTernaryProj::random_balanced(d_bits, trainable, rng);
-
         Self {
             d_bits,
             num_heads,
-            s_mat: vec![0i16; num_heads * HEAD_DIM * HEAD_DIM],
             shifts,
-            w_q,
-            w_k,
-            w_v,
-            last_q_pos: vec![0u16; num_heads],
-            last_q_neg: vec![0u16; num_heads],
-            last_k_pos: vec![0u16; num_heads],
-            last_k_neg: vec![0u16; num_heads],
-            last_v_pos: vec![0u16; num_heads],
-            last_v_neg: vec![0u16; num_heads],
+            w_q: HeadTernaryProj::random_balanced(d_bits, trainable, rng),
+            w_k: HeadTernaryProj::random_balanced(d_bits, trainable, rng),
+            w_v: HeadTernaryProj::random_balanced(d_bits, trainable, rng),
         }
     }
 
-    #[inline]
-    pub fn reset(&mut self) {
-        self.s_mat.fill(0);
-    }
-
-    /// Advances all `H` associative matrices by one step with zero multiplications:
-    /// 1. Project ternary `a_in` -> ternary `(q_t, k_t, v_t)` via `AND`+`POPCNT`
-    /// 2. `S_t = decay_shift(S_{t-1}, shift_h) + (k_t ⊗ v_t)`
-    /// 3. `y_t = (S_t · q_t) >> norm_shift`
-    #[inline]
-    pub fn step(&mut self, a_in: &TernaryVec, y_out: &mut [i32]) {
-        debug_assert_eq!(y_out.len(), self.d_bits);
-
-        // 1. Cross-window ternary projections for Q, K, V
-        self.w_q.project_heads(a_in, 0, &mut self.last_q_pos, &mut self.last_q_neg);
-        self.w_k.project_heads(a_in, 1, &mut self.last_k_pos, &mut self.last_k_neg);
-        self.w_v.project_heads(a_in, 2, &mut self.last_v_pos, &mut self.last_v_neg);
-
-        // 2 & 3. Update S_t = (gamma ⊙ S_{t-1}) + (k_t ⊗ v_t), then read y_t = S_t · q_t
-        for h in 0..self.num_heads {
-            let shift = self.shifts[h];
-            let qp = self.last_q_pos[h];
-            let qn = self.last_q_neg[h];
-            let kp = self.last_k_pos[h];
-            let kn = self.last_k_neg[h];
-            let vp = self.last_v_pos[h];
-            let vn = self.last_v_neg[h];
-
-            // Expand 16-bit ternary v_t into [i16; 16] in {-VAL_UNIT, 0, +VAL_UNIT}
-            let mut v_row = [0i16; HEAD_DIM];
-            for c in 0..HEAD_DIM {
-                let bit = 1u16 << c;
-                if (vp & bit) != 0 {
-                    v_row[c] = VAL_UNIT;
-                } else if (vn & bit) != 0 {
-                    v_row[c] = -VAL_UNIT;
-                }
-            }
-
-            let mat_base = h * (HEAD_DIM * HEAD_DIM);
-            let mut y_acc = [0i32; HEAD_DIM];
-
-            for r in 0..HEAD_DIM {
-                let row_off = mat_base + r * HEAD_DIM;
-                let row = &mut self.s_mat[row_off..row_off + HEAD_DIM];
-                let r_bit = 1u16 << r;
-
-                let k_is_pos = (kp & r_bit) != 0;
-                let k_is_neg = (kn & r_bit) != 0;
-
-                // Decay + sparse outer-product write (zero multiplications, NEON-vectorizable!)
-                // Since VAL_UNIT=64 and shift<=6, steady-state magnitude <= 4096 << i16::MAX (32767),
-                // so wrapping/plain add cannot overflow and compiles cleanly to 2x int16x8_t NEON ops.
-                if k_is_pos {
-                    for c in 0..HEAD_DIM {
-                        let d = decay_shift_i16(row[c], shift);
-                        row[c] = d.wrapping_add(v_row[c]);
-                    }
-                } else if k_is_neg {
-                    for c in 0..HEAD_DIM {
-                        let d = decay_shift_i16(row[c], shift);
-                        row[c] = d.wrapping_sub(v_row[c]);
-                    }
-                } else {
-                    for c in 0..HEAD_DIM {
-                        row[c] = decay_shift_i16(row[c], shift);
-                    }
-                }
-
-                // Associative query read: y_t += q_t[r] * S_t[r, :]
-                if (qp & r_bit) != 0 {
-                    for c in 0..HEAD_DIM {
-                        y_acc[c] += row[c] as i32;
-                    }
-                } else if (qn & r_bit) != 0 {
-                    for c in 0..HEAD_DIM {
-                        y_acc[c] -= row[c] as i32;
-                    }
-                }
-            }
-
-            // Unit-gain normalization via pure right shift:
-            // Steady-state cell magnitude ~ VAL_UNIT * 2^shift, summed over ~8 active query rows
-            let norm_shift = shift + 4;
-            let out_base = h * HEAD_DIM;
-            for c in 0..HEAD_DIM {
-                y_out[out_base + c] = y_acc[c] >> norm_shift;
-            }
-        }
-    }
-
-    /// Computes compact 64-bit semantic key/query hashes `(k_hash, q_hash)` from the
-    /// latest ternary `(k_t, q_t)` vectors for O(1) Dual-Memory Scratchpad & LSH routing.
-    #[inline]
-    pub fn latest_kq_hashes(&self) -> (u64, u64) {
-        let mut kh: u64 = 0x9E37_79B9_7F4A_7C15;
-        let mut qh: u64 = 0x9E37_79B9_7F4A_7C15;
-        // Mix first 8 heads (covering all 8 timescale bands) using pure shift-XOR
-        let limit = self.num_heads.min(8);
-        for h in 0..limit {
-            let k_pack = ((self.last_k_pos[h] as u64) << 16) | (self.last_k_neg[h] as u64);
-            let q_pack = ((self.last_q_pos[h] as u64) << 16) | (self.last_q_neg[h] as u64);
-            kh ^= k_pack.rotate_left((h * 7) as u32);
-            kh ^= kh << 13;
-            kh ^= kh >> 7;
-            qh ^= q_pack.rotate_left((h * 7) as u32);
-            qh ^= qh << 13;
-            qh ^= qh >> 7;
-        }
-        (kh, qh)
-    }
-
-    /// Updates `W_v` and `W_q` locally from layer feedback `delta`.
-    #[inline]
     pub fn update_projections(
         &mut self,
         a_in: &TernaryVec,
@@ -364,8 +212,165 @@ impl MatrixRecurrenceState {
     pub fn acc_bytes(&self) -> usize {
         self.w_q.acc_bytes() + self.w_k.acc_bytes() + self.w_v.acc_bytes()
     }
+}
 
-    pub fn state_bytes(&self) -> usize {
-        self.s_mat.len() * 2 + self.shifts.len() * 4
+/// Per-thread transient O(1) 2D associative state matrix (`16 KB` for `D = 512`, `32 KB` for `D = 1024`).
+#[derive(Clone, Debug)]
+pub struct MatrixThreadState {
+    pub num_heads: usize,
+    pub s_mat: Vec<i16>,
+    pub last_q_pos: Vec<u16>,
+    pub last_q_neg: Vec<u16>,
+    pub last_k_pos: Vec<u16>,
+    pub last_k_neg: Vec<u16>,
+    pub last_v_pos: Vec<u16>,
+    pub last_v_neg: Vec<u16>,
+}
+
+impl MatrixThreadState {
+    pub fn new(d_bits: usize) -> Self {
+        let num_heads = d_bits / HEAD_DIM;
+        Self {
+            num_heads,
+            s_mat: vec![0i16; num_heads * HEAD_DIM * HEAD_DIM],
+            last_q_pos: vec![0u16; num_heads],
+            last_q_neg: vec![0u16; num_heads],
+            last_k_pos: vec![0u16; num_heads],
+            last_k_neg: vec![0u16; num_heads],
+            last_v_pos: vec![0u16; num_heads],
+            last_v_neg: vec![0u16; num_heads],
+        }
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.s_mat.fill(0);
+    }
+
+    /// Advances all `H` associative matrices using the multiplication-free **Gated Delta Rule**:
+    /// 1. Project `a_in` -> ternary `(q_t, k_t, v_t)`
+    /// 2. Decay `S' = gamma ⊙ S_{t-1}` AND simultaneously read `pred_k = S' · k_t`
+    /// 3. Compute delta correction `dv = clamp(v_t - (pred_k >> (shift + 3)), -128, 128)`
+    /// 4. Write `S_t = S' + (k_t ⊗ dv)` AND simultaneously read `y_t = S_t · q_t`
+    #[inline]
+    pub fn step_delta(&mut self, weights: &MatrixStateWeights, a_in: &TernaryVec, y_out: &mut [i32]) {
+        debug_assert_eq!(y_out.len(), weights.d_bits);
+
+        weights.w_q.project_heads(a_in, 0, &mut self.last_q_pos, &mut self.last_q_neg);
+        weights.w_k.project_heads(a_in, 1, &mut self.last_k_pos, &mut self.last_k_neg);
+        weights.w_v.project_heads(a_in, 2, &mut self.last_v_pos, &mut self.last_v_neg);
+
+        for h in 0..self.num_heads {
+            let shift = weights.shifts[h];
+            let qp = self.last_q_pos[h];
+            let qn = self.last_q_neg[h];
+            let kp = self.last_k_pos[h];
+            let kn = self.last_k_neg[h];
+            let vp = self.last_v_pos[h];
+            let vn = self.last_v_neg[h];
+
+            let mat_base = h * (HEAD_DIM * HEAD_DIM);
+
+            // Pass 1: Decay all rows + read current associative prediction `pred_k = S' · k_t`
+            let mut pred_k = [0i32; HEAD_DIM];
+            for r in 0..HEAD_DIM {
+                let row_off = mat_base + r * HEAD_DIM;
+                let row = &mut self.s_mat[row_off..row_off + HEAD_DIM];
+                for c in 0..HEAD_DIM {
+                    row[c] = decay_shift_i16(row[c], shift);
+                }
+                let r_bit = 1u16 << r;
+                if (kp & r_bit) != 0 {
+                    for c in 0..HEAD_DIM {
+                        pred_k[c] += row[c] as i32;
+                    }
+                } else if (kn & r_bit) != 0 {
+                    for c in 0..HEAD_DIM {
+                        pred_k[c] -= row[c] as i32;
+                    }
+                }
+            }
+
+            // Compute Delta-Rule error vector `dv = v_t - (pred_k >> (shift + 3))` (zero multiply!)
+            let erase_shift = shift + 3;
+            let mut dv = [0i16; HEAD_DIM];
+            for c in 0..HEAD_DIM {
+                let bit = 1u16 << c;
+                let target_v: i32 = if (vp & bit) != 0 {
+                    VAL_UNIT as i32
+                } else if (vn & bit) != 0 {
+                    -(VAL_UNIT as i32)
+                } else {
+                    0
+                };
+                let old_v = pred_k[c] >> erase_shift;
+                dv[c] = (target_v - old_v).clamp(-(DELTA_CLAMP as i32), DELTA_CLAMP as i32) as i16;
+            }
+
+            // Pass 2: Outer-product delta write `S_t = S' + (k_t ⊗ dv)` + query readout `y_t = S_t · q_t`
+            let mut y_acc = [0i32; HEAD_DIM];
+            for r in 0..HEAD_DIM {
+                let r_bit = 1u16 << r;
+                let k_pos = (kp & r_bit) != 0;
+                let k_neg = (kn & r_bit) != 0;
+                let q_pos = (qp & r_bit) != 0;
+                let q_neg = (qn & r_bit) != 0;
+
+                if !(k_pos || k_neg || q_pos || q_neg) {
+                    continue;
+                }
+
+                let row_off = mat_base + r * HEAD_DIM;
+                let row = &mut self.s_mat[row_off..row_off + HEAD_DIM];
+
+                if k_pos {
+                    for c in 0..HEAD_DIM {
+                        row[c] = row[c].wrapping_add(dv[c]);
+                    }
+                } else if k_neg {
+                    for c in 0..HEAD_DIM {
+                        row[c] = row[c].wrapping_sub(dv[c]);
+                    }
+                }
+
+                if q_pos {
+                    for c in 0..HEAD_DIM {
+                        y_acc[c] += row[c] as i32;
+                    }
+                } else if q_neg {
+                    for c in 0..HEAD_DIM {
+                        y_acc[c] -= row[c] as i32;
+                    }
+                }
+            }
+
+            let norm_shift = shift + 4;
+            let out_base = h * HEAD_DIM;
+            for c in 0..HEAD_DIM {
+                y_out[out_base + c] = y_acc[c] >> norm_shift;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn latest_kq_hashes(&self) -> (u64, u64) {
+        let mut kh: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut qh: u64 = 0x9E37_79B9_7F4A_7C15;
+        let limit = self.num_heads.min(8);
+        for h in 0..limit {
+            let k_pack = ((self.last_k_pos[h] as u64) << 16) | (self.last_k_neg[h] as u64);
+            let q_pack = ((self.last_q_pos[h] as u64) << 16) | (self.last_q_neg[h] as u64);
+            kh ^= k_pack.rotate_left((h * 7) as u32);
+            kh ^= kh << 13;
+            kh ^= kh >> 7;
+            qh ^= q_pack.rotate_left((h * 7) as u32);
+            qh ^= qh << 13;
+            qh ^= qh >> 7;
+        }
+        (kh, qh)
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.s_mat.len() * 2 + self.num_heads * 12
     }
 }
