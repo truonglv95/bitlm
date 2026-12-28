@@ -1,5 +1,6 @@
 //! BitLM v5 — Bitwise Local-learning Language Model (Unified Byte-Level & BPE-4K Edition).
 
+pub mod bitnet;
 pub mod bitvec;
 pub mod bpe;
 pub mod checkpoint;
@@ -14,6 +15,7 @@ pub mod scratchpad;
 pub mod state;
 pub mod stream;
 
+pub use bitnet::{BitNetConfig, BitNetV7};
 pub use bpe::BpeTokenizer;
 pub use model::{BitLm, BitLmConfig, MemoryReport, StepMetrics, ThreadContext};
 pub use parallel::{evaluate_bytes_parallel, train_chunk_shared, train_epoch_parallel};
@@ -280,5 +282,49 @@ mod tests {
             bpb1.unwrap(),
             bpb2.unwrap()
         );
+    }
+
+    #[test]
+    fn test_bitnet_v7_learns_qa_and_roundtrips_packed() {
+        let qa = "Hỏi: Thủ đô Việt Nam là gì?\nĐáp: Thủ đô Việt Nam là Hà Nội.\n<|endoftext|>\n\
+                  Hỏi: 2 cộng 2 bằng mấy?\nĐáp: 2 cộng 2 bằng 4.\n<|endoftext|>\n";
+        let bpe = BpeTokenizer::train(qa.as_bytes(), 320);
+        let cfg = BitNetConfig {
+            vocab_size: bpe.vocab_size,
+            d_model: 48,
+            n_layers: 2,
+            n_heads: 3,
+            ffn_dim: 96,
+            max_seq_len: 64,
+            seed: 123,
+        };
+        let mut model = BitNetV7::new(cfg, bpe);
+        let samples: Vec<(Vec<u16>, Option<Vec<bool>>)> = qa
+            .split("<|endoftext|>")
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| {
+                let full = format!("{}\n<|endoftext|>", s.trim());
+                (model.tokenizer.encode(full.as_bytes()), None)
+            })
+            .collect();
+
+        let (init_loss, _, _) = model.evaluate_sequences(&samples);
+        for _ in 0..45 {
+            model.train_batch_parallel(&samples, 1.5e-2, 0.01, 1.0);
+        }
+        let (final_loss, _, acc) = model.evaluate_sequences(&samples);
+        assert!(
+            final_loss < init_loss * 0.2 && acc > 85.0,
+            "BitNet v7 1.58-bit STE must master Q&A purely via neural weights: init={init_loss:.3}, final={final_loss:.3}, acc={acc:.1}%"
+        );
+
+        let tmp = std::env::temp_dir().join("bitlm_v7_unit_test.bitnet");
+        model.save_packed(&tmp).expect("save v7 failed");
+        let reloaded = BitNetV7::load_packed(&tmp).expect("load v7 failed");
+        let (rel_loss, _, rel_acc) = reloaded.evaluate_sequences(&samples);
+        let _ = std::fs::remove_file(&tmp);
+
+        assert!((rel_loss - final_loss).abs() < 1e-5);
+        assert!((rel_acc - acc).abs() < 1e-4);
     }
 }

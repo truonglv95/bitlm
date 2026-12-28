@@ -218,19 +218,67 @@ def fetch_enwik8(out_dir: Path) -> None:
     )
 
 
+def fetch_vi_sft(out_dir: Path, max_mb: int = 25) -> None:
+    """Downloads 5CD-AI/Vietnamese-alpaca-gpt4-gg-translated and formats as clean Hỏi/Đáp SFT."""
+    from datasets import load_dataset
+
+    target_dir = out_dir / "vi_sft"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    print(
+        f"[vi_sft] Downloading 5CD-AI/Vietnamese-alpaca-gpt4-gg-translated from Hugging Face (up to {max_mb} MB) ..."
+    )
+    ds = load_dataset("5CD-AI/Vietnamese-alpaca-gpt4-gg-translated", split="train")
+
+    limit_bytes = max_mb * 1024 * 1024
+    samples: list[bytes] = []
+    total_b = 0
+
+    for row in ds:
+        inst = (row.get("instruction_vi") or "").strip()
+        inp = (row.get("input_vi") or "").strip()
+        out = (row.get("output_vi") or "").strip()
+        if not inst or not out:
+            continue
+        q = f"{inst}\n{inp}" if inp else inst
+        block = f"Hỏi: {q}\nĐáp: {out}\n<|endoftext|>\n".encode("utf-8")
+        samples.append(block)
+        total_b += len(block)
+        if total_b >= limit_bytes:
+            break
+
+    split = int(len(samples) * 0.95)
+    train_data = b"".join(samples[:split])
+    val_data = b"".join(samples[split:])
+    (target_dir / "train.txt").write_bytes(train_data)
+    (target_dir / "val.txt").write_bytes(val_data)
+    print(
+        f"[vi_sft] Saved {len(samples):,} Q&A pairs: train.txt ({len(train_data):,} bytes, {split:,} pairs), "
+        f"val.txt ({len(val_data):,} bytes, {len(samples) - split:,} pairs) -> {target_dir}"
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Fetch datasets for BitLM")
     parser.add_argument(
         "--datasets",
         nargs="+",
         default=["tiny_shakespeare", "tinystories", "recall"],
-        choices=["tiny_shakespeare", "tinystories", "recall", "vi_wiki", "wikitext2", "enwik8"],
+        choices=[
+            "tiny_shakespeare",
+            "tinystories",
+            "recall",
+            "vi_wiki",
+            "vi_sft",
+            "wikitext2",
+            "enwik8",
+        ],
         help="Which datasets to fetch/generate",
     )
     parser.add_argument("--tinystories-train-mb", type=int, default=10)
     parser.add_argument("--tinystories-val-mb", type=int, default=1)
     parser.add_argument("--vi-train-mb", type=int, default=10)
     parser.add_argument("--vi-val-mb", type=int, default=1)
+    parser.add_argument("--vi-sft-mb", type=int, default=25)
     args = parser.parse_args()
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -242,6 +290,8 @@ def main() -> int:
         generate_recall_benchmark(DATA_DIR)
     if "vi_wiki" in args.datasets:
         fetch_vi_wiki(DATA_DIR, args.vi_train_mb, args.vi_val_mb)
+    if "vi_sft" in args.datasets:
+        fetch_vi_sft(DATA_DIR, args.vi_sft_mb)
     if "wikitext2" in args.datasets:
         fetch_wikitext2(DATA_DIR)
     if "enwik8" in args.datasets:

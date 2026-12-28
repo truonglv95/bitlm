@@ -11,8 +11,9 @@ use std::time::Instant;
 use bitlm::checkpoint::{load_checkpoint, save_checkpoint};
 use bitlm::rng::XorShift64;
 use bitlm::{
-    BitLm, BitLmConfig, BpeTokenizer, DiskChunkStreamer, SamplingConfig, chat_turn_stream,
-    evaluate_bytes_parallel, generate_text, train_chunk_shared, train_epoch_parallel,
+    BitLm, BitLmConfig, BitNetConfig, BitNetV7, BpeTokenizer, DiskChunkStreamer, SamplingConfig,
+    chat_turn_stream, evaluate_bytes_parallel, generate_text, train_chunk_shared,
+    train_epoch_parallel,
 };
 
 fn print_usage() {
@@ -30,9 +31,13 @@ USAGE:
   bitlm generate --load <FILE.bitlm> --prompt <STR> [--len 120]
                  [--temp 0.7] [--top-k 40] [--top-p 0.9] [--rep-penalty 1.08] [--seed 12345]
   bitlm chat     --load <FILE.bitlm> [--len 100] [--temp 0.7] [--top-k 40] [--top-p 0.9]
-                 [--rep-penalty 1.08] [--online-learn] [--save-on-exit <FILE.bitlm>]
+                 [--rep-penalty 1.08] [--qa] [--online-learn] [--save-on-exit <FILE.bitlm>]
   bitlm bench    --data <TRAIN_TXT> [--val <VAL_TXT>] [--vocab 4096] [--train-bytes 500000] [--val-bytes 100000]
                  [--threads 4] [--d-bits 512] [--layers 3] [--experts 128] [--top-k 2]
+  bitlm v7-train --data <QA_TXT> [--val <VAL_TXT>] [--vocab 2048] [--d-model 192] [--layers 4]
+                 [--heads 6] [--ffn 512] [--seq-len 128] [--steps 1200] [--batch 8] [--lr 0.004]
+                 [--save <FILE.bitnet>]
+  bitlm v7-chat  --load <FILE.bitnet> [--len 80] [--temp 0.3] [--top-k 20] [--top-p 0.9] [--qa]
 "#
     );
 }
@@ -481,6 +486,7 @@ fn cmd_chat(args: &[String]) {
     let mut save_on_exit: Option<PathBuf> = None;
     let mut max_len: usize = 100;
     let mut online_learn = false;
+    let mut qa_mode = false;
     let mut scfg = SamplingConfig::default();
 
     let mut i = 0;
@@ -495,6 +501,7 @@ fn cmd_chat(args: &[String]) {
                 scfg.rep_penalty = next_arg(args, &mut i, "--rep-penalty").parse().unwrap()
             }
             "--seed" => scfg.seed = next_arg(args, &mut i, "--seed").parse().unwrap(),
+            "--qa" => qa_mode = true,
             "--online-learn" => online_learn = true,
             "--save-on-exit" => {
                 save_on_exit = Some(PathBuf::from(next_arg(args, &mut i, "--save-on-exit")))
@@ -527,7 +534,8 @@ fn cmd_chat(args: &[String]) {
     );
     print_memory_report(&model, 1);
     println!(
-        "Mode: O(1) persistent Matrix State S_t + Scratchpad | online_learn={} | len={} | temp={:.2}",
+        "Mode: O(1) persistent Matrix State S_t + Scratchpad | qa_template={} | online_learn={} | len={} | temp={:.2}",
+        if qa_mode { "Hỏi/Đáp" } else { "raw" },
         if online_learn { "ON" } else { "OFF" },
         max_len,
         scfg.temperature
@@ -653,9 +661,17 @@ fn cmd_chat(args: &[String]) {
         print!("bitlm> ");
         let _ = stdout.flush();
 
-        // In GPT-2-style BPE, leading spaces belong to the NEXT token (" the", " smiled"),
-        // so pass the trimmed prompt directly without appending an orphan trailing space!
-        let prompt_bytes = trimmed.as_bytes();
+        // In `--qa` mode, wrap user input cleanly with the Vietnamese SFT template
+        // (`Hỏi: <prompt>\nĐáp:`) and reset state per independent question so answers stay crisp.
+        let formatted_prompt: String;
+        let prompt_bytes: &[u8] = if qa_mode {
+            ctx.reset();
+            recent_history.clear();
+            formatted_prompt = format!("Hỏi: {trimmed}\nĐáp:");
+            formatted_prompt.as_bytes()
+        } else {
+            trimmed.as_bytes()
+        };
 
         let t0 = Instant::now();
         let mut utf8_pending: Vec<u8> = Vec::new();
@@ -821,6 +837,377 @@ fn cmd_bench(args: &[String]) {
     }
 }
 
+/// Parses `<|endoftext|>`-separated Q&A samples into `(tokens, answer_loss_mask)` pairs.
+/// When `"Đáp:"` appears in a sample, marks answer tokens with `true` (and optionally also
+/// includes full-sequence loss for language fluency).
+fn parse_v7_qa_samples(
+    text: &str,
+    tokenizer: &BpeTokenizer,
+    max_seq_len: usize,
+    answer_only_mask: bool,
+) -> Vec<(Vec<u16>, Option<Vec<bool>>)> {
+    let mut out = Vec::new();
+    for raw_block in text.split("<|endoftext|>") {
+        let block = raw_block.trim();
+        if block.len() < 8 {
+            continue;
+        }
+        let full = format!("{block}\n<|endoftext|>");
+        let mut toks = tokenizer.encode(full.as_bytes());
+        if toks.len() < 4 {
+            continue;
+        }
+        if toks.len() > max_seq_len {
+            toks.truncate(max_seq_len);
+        }
+        let mask = if answer_only_mask {
+            if let Some(pos) = block.find("Đáp:") {
+                let prefix = &block[..pos + "Đáp:".len()];
+                let prefix_len = tokenizer.encode(prefix.as_bytes()).len();
+                let mut m = vec![false; toks.len() - 1];
+                let start = prefix_len.saturating_sub(1).min(m.len());
+                for flag in &mut m[start..] {
+                    *flag = true;
+                }
+                if m.iter().any(|&v| v) {
+                    Some(m)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        out.push((toks, mask));
+    }
+    out
+}
+
+fn cmd_v7_train(args: &[String]) {
+    let mut data_path = String::new();
+    let mut val_path: Option<String> = None;
+    let mut save_path: Option<PathBuf> = None;
+    let mut target_vocab: usize = 2048;
+    let mut steps: usize = 1200;
+    let mut batch_size: usize = 8;
+    let mut lr: f32 = 4.0e-3;
+    let mut answer_only = false;
+    let mut cfg = BitNetConfig::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data" => data_path = next_arg(args, &mut i, "--data"),
+            "--val" => val_path = Some(next_arg(args, &mut i, "--val")),
+            "--save" => save_path = Some(PathBuf::from(next_arg(args, &mut i, "--save"))),
+            "--vocab" => target_vocab = next_arg(args, &mut i, "--vocab").parse().unwrap(),
+            "--d-model" => cfg.d_model = next_arg(args, &mut i, "--d-model").parse().unwrap(),
+            "--layers" => cfg.n_layers = next_arg(args, &mut i, "--layers").parse().unwrap(),
+            "--heads" => cfg.n_heads = next_arg(args, &mut i, "--heads").parse().unwrap(),
+            "--ffn" => cfg.ffn_dim = next_arg(args, &mut i, "--ffn").parse().unwrap(),
+            "--seq-len" => cfg.max_seq_len = next_arg(args, &mut i, "--seq-len").parse().unwrap(),
+            "--steps" => steps = next_arg(args, &mut i, "--steps").parse().unwrap(),
+            "--batch" => batch_size = next_arg(args, &mut i, "--batch").parse().unwrap(),
+            "--lr" => lr = next_arg(args, &mut i, "--lr").parse().unwrap(),
+            "--answer-only" => answer_only = true,
+            other => {
+                eprintln!("Unknown flag: {other}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+
+    if data_path.is_empty() {
+        eprintln!("Error: --data is required for v7-train");
+        print_usage();
+        process::exit(1);
+    }
+
+    let train_text = fs::read_to_string(&data_path).unwrap_or_else(|e| {
+        eprintln!("Error reading {data_path}: {e}");
+        process::exit(1);
+    });
+    let val_text = val_path.as_ref().map(|p| {
+        fs::read_to_string(p).unwrap_or_else(|e| {
+            eprintln!("Error reading {p}: {e}");
+            process::exit(1);
+        })
+    });
+
+    let t_bpe = Instant::now();
+    let bpe = BpeTokenizer::train(train_text.as_bytes(), target_vocab);
+    println!(
+        "BitLM v7 (Pure 1.58-bit Neural STE) | Trained BPE vocab={} in {:.2}s",
+        bpe.vocab_size,
+        t_bpe.elapsed().as_secs_f64()
+    );
+
+    let train_samples = parse_v7_qa_samples(&train_text, &bpe, cfg.max_seq_len, answer_only);
+    let val_samples = val_text
+        .as_ref()
+        .map(|vt| parse_v7_qa_samples(vt, &bpe, cfg.max_seq_len, answer_only))
+        .unwrap_or_default();
+
+    let mut model = BitNetV7::new(cfg, bpe);
+    println!(
+        "Model: d_model={} | layers={} | heads={} | ffn={} | seq_len={} | vocab={}",
+        model.cfg.d_model,
+        model.cfg.n_layers,
+        model.cfg.n_heads,
+        model.cfg.ffn_dim,
+        model.cfg.max_seq_len,
+        model.cfg.vocab_size
+    );
+    println!(
+        "Params: {:.2}M total ({:.2}M 1.58-bit ternary, 0 n-gram LUT) | Packed Infer RAM: {:.2} MB",
+        model.total_params() as f64 / 1e6,
+        model.ternary_params() as f64 / 1e6,
+        model.packed_inference_bytes() as f64 / (1024.0 * 1024.0),
+    );
+    println!(
+        "Dataset: {} train Q&A samples, {} val samples | steps={} | batch={} | peak_lr={:.4}",
+        train_samples.len(),
+        val_samples.len(),
+        steps,
+        batch_size,
+        lr
+    );
+    println!("----------------------------------------------------------------------------------------");
+
+    if !val_samples.is_empty() {
+        let (vl, vbpb, vacc) = model.evaluate_sequences(&val_samples);
+        println!("Init      | val_loss={vl:.4} | val_bpb={vbpb:.4} | val_acc={vacc:.1}%");
+    }
+
+    let mut rng = XorShift64::new(2026);
+    let mut indices: Vec<usize> = (0..train_samples.len()).collect();
+    let mut cursor = 0usize;
+    let t0 = Instant::now();
+    let mut log_loss = 0.0f64;
+    let mut log_acc = 0.0f64;
+    let mut log_toks = 0usize;
+    let mut log_steps = 0usize;
+    let log_every = (steps / 12).max(25);
+
+    for step in 1..=steps {
+        // Warmup (5%) + cosine decay to 10% of peak lr
+        let warmup = (steps / 20).max(10);
+        let cur_lr = if step <= warmup {
+            lr * (step as f32 / warmup as f32)
+        } else {
+            let prog = (step - warmup) as f32 / (steps - warmup).max(1) as f32;
+            let cos = 0.5 * (1.0 + (std::f32::consts::PI * prog).cos());
+            lr * (0.1 + 0.9 * cos)
+        };
+
+        let mut batch = Vec::with_capacity(batch_size);
+        for _ in 0..batch_size {
+            if cursor >= indices.len() {
+                // Fisher-Yates shuffle each epoch
+                for k in (1..indices.len()).rev() {
+                    let j = (rng.next_u64() as usize) % (k + 1);
+                    indices.swap(k, j);
+                }
+                cursor = 0;
+            }
+            batch.push(train_samples[indices[cursor]].clone());
+            cursor += 1;
+        }
+
+        let (loss, acc, ntok) = model.train_batch_parallel(&batch, cur_lr, 0.01, 1.0);
+        log_loss += loss;
+        log_acc += acc;
+        log_toks += ntok;
+        log_steps += 1;
+
+        if step % log_every == 0 || step == steps {
+            let avg_l = log_loss / log_steps as f64;
+            let avg_a = log_acc / log_steps as f64;
+            let elapsed = t0.elapsed().as_secs_f64().max(1e-9);
+            let tok_s = log_toks as f64 / elapsed;
+            let mut line = format!(
+                "Step {:>4}/{steps} | lr={cur_lr:.4} | train_loss={avg_l:.4} (acc={avg_a:.1}%) | {:.0} tok/s",
+                step, tok_s
+            );
+            if !val_samples.is_empty() && (step % (log_every * 2) == 0 || step == steps) {
+                let (vl, vbpb, vacc) = model.evaluate_sequences(&val_samples);
+                line.push_str(&format!(
+                    " | val_loss={vl:.4} (bpb={vbpb:.4}, acc={vacc:.1}%)"
+                ));
+            }
+            println!("{line}");
+            log_loss = 0.0;
+            log_acc = 0.0;
+            log_steps = 0;
+        }
+    }
+
+    if let Some(ref sp) = save_path {
+        let bytes = model.save_packed(sp).unwrap_or_else(|e| {
+            eprintln!("Save failed: {e}");
+            process::exit(1);
+        });
+        println!(
+            "Saved 1.58-bit packed checkpoint -> {} ({:.2} MB, 2 bits/ternary weight!)",
+            sp.display(),
+            bytes as f64 / (1024.0 * 1024.0)
+        );
+    }
+}
+
+fn cmd_v7_chat(args: &[String]) {
+    let mut load_path = String::new();
+    let mut max_len: usize = 80;
+    let mut qa_mode = false;
+    let mut scfg = SamplingConfig {
+        temperature: 0.25,
+        top_k: 20,
+        top_p: 0.9,
+        rep_penalty: 1.05,
+        seed: 2026,
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--load" => load_path = next_arg(args, &mut i, "--load"),
+            "--len" => max_len = next_arg(args, &mut i, "--len").parse().unwrap(),
+            "--temp" => scfg.temperature = next_arg(args, &mut i, "--temp").parse().unwrap(),
+            "--top-k" => scfg.top_k = next_arg(args, &mut i, "--top-k").parse().unwrap(),
+            "--top-p" => scfg.top_p = next_arg(args, &mut i, "--top-p").parse().unwrap(),
+            "--seed" => scfg.seed = next_arg(args, &mut i, "--seed").parse().unwrap(),
+            "--qa" => qa_mode = true,
+            other => {
+                eprintln!("Unknown flag: {other}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+
+    if load_path.is_empty() {
+        eprintln!("Error: --load is required for v7-chat");
+        process::exit(1);
+    }
+
+    let t0 = Instant::now();
+    let model = BitNetV7::load_packed(&load_path).unwrap_or_else(|e| {
+        eprintln!("Failed to load v7 checkpoint {load_path}: {e}");
+        process::exit(1);
+    });
+    println!(
+        "=== BitLM v7 Pure 1.58-bit Neural Chat (loaded {} in {:.3}s) ===",
+        load_path,
+        t0.elapsed().as_secs_f64()
+    );
+    println!(
+        "Params: {:.2}M ({:.2}M 1.58-bit ternary, 0 n-gram LUT) | Packed RAM: {:.2} MB | qa={} | temp={:.2}",
+        model.total_params() as f64 / 1e6,
+        model.ternary_params() as f64 / 1e6,
+        model.packed_inference_bytes() as f64 / (1024.0 * 1024.0),
+        qa_mode,
+        scfg.temperature
+    );
+    println!("Commands: /temp <f>, /len <n>, /quit\n");
+
+    let mut rng = XorShift64::new(scfg.seed);
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+
+    loop {
+        print!("you> ");
+        let _ = stdout.flush();
+        let mut line = String::new();
+        match stdin.lock().read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('/') {
+            let parts: Vec<&str> = trimmed.split_whitespace().collect();
+            match parts[0] {
+                "/quit" | "/exit" => break,
+                "/temp" => {
+                    if let Some(Ok(v)) = parts.get(1).map(|s| s.parse::<f32>()) {
+                        scfg.temperature = v.max(0.0);
+                        println!("[Temperature = {:.2}]", scfg.temperature);
+                    }
+                }
+                "/len" => {
+                    if let Some(Ok(v)) = parts.get(1).map(|s| s.parse::<usize>()) {
+                        max_len = v.clamp(1, 256);
+                        println!("[Length = {}]", max_len);
+                    }
+                }
+                _ => println!("Commands: /temp <f>, /len <n>, /quit"),
+            }
+            continue;
+        }
+
+        let formatted = if qa_mode {
+            format!("Hỏi: {trimmed}\nĐáp:")
+        } else {
+            trimmed.to_string()
+        };
+
+        print!("bitlm-v7> ");
+        let _ = stdout.flush();
+        let tg = Instant::now();
+        let mut utf8_pending: Vec<u8> = Vec::new();
+        let (ntok, nbytes) = model.generate_stream(
+            formatted.as_bytes(),
+            max_len,
+            &scfg,
+            &mut rng,
+            |chunk| {
+                utf8_pending.extend_from_slice(chunk);
+                match std::str::from_utf8(&utf8_pending) {
+                    Ok(valid) => {
+                        print!("{valid}");
+                        let _ = stdout.flush();
+                        utf8_pending.clear();
+                    }
+                    Err(e) => {
+                        let valid_up_to = e.valid_up_to();
+                        if valid_up_to > 0 {
+                            if let Ok(valid) = std::str::from_utf8(&utf8_pending[..valid_up_to]) {
+                                print!("{valid}");
+                                let _ = stdout.flush();
+                            }
+                            utf8_pending.drain(..valid_up_to);
+                        }
+                        if e.error_len().is_some() {
+                            print!("{}", String::from_utf8_lossy(&utf8_pending));
+                            let _ = stdout.flush();
+                            utf8_pending.clear();
+                        }
+                    }
+                }
+            },
+        );
+        if !utf8_pending.is_empty() {
+            print!("{}", String::from_utf8_lossy(&utf8_pending));
+        }
+        let dt = tg.elapsed().as_secs_f64().max(1e-9);
+        println!(
+            "\n  [{} tok / {} B in {:.3}s = {:.0} tok/s ({:.0} B/s)]\n",
+            ntok,
+            nbytes,
+            dt,
+            ntok as f64 / dt,
+            nbytes as f64 / dt
+        );
+    }
+    println!("Bye!");
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -834,6 +1221,8 @@ fn main() {
         "generate" => cmd_generate(&args[2..]),
         "chat" => cmd_chat(&args[2..]),
         "bench" => cmd_bench(&args[2..]),
+        "v7-train" => cmd_v7_train(&args[2..]),
+        "v7-chat" => cmd_v7_chat(&args[2..]),
         "-h" | "--help" | "help" => print_usage(),
         cmd => {
             eprintln!("Unknown subcommand: {cmd}");
