@@ -180,13 +180,51 @@ def fetch_vi_wiki(out_dir: Path, train_mb: int = 10, val_mb: int = 1) -> None:
     )
 
 
+def fetch_wikitext2(out_dir: Path) -> None:
+    """Downloads official Salesforce/wikitext (wikitext-2-raw-v1) train/val/test splits."""
+    from datasets import load_dataset
+
+    target_dir = out_dir / "wikitext2"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    print("[wikitext2] Downloading Salesforce/wikitext (wikitext-2-raw-v1) from Hugging Face ...")
+    ds = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1")
+    for split_name, fname in [("train", "train.txt"), ("validation", "val.txt"), ("test", "test.txt")]:
+        text = "\n".join(row["text"] for row in ds[split_name] if row["text"])
+        raw = (text + "\n").encode("utf-8")
+        (target_dir / fname).write_bytes(raw)
+        print(f"[wikitext2] Saved {fname} ({len(raw):,} bytes)")
+
+
+def fetch_enwik8(out_dir: Path) -> None:
+    """Downloads the official 100,000,000-byte Hutter Prize enwik8 benchmark and splits
+    it into the standard 90M train / 5M val / 5M test splits."""
+    import io
+    import zipfile
+
+    target_dir = out_dir / "enwik8"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    url = "https://mattmahoney.net/dc/enwik8.zip"
+    print(f"[enwik8] Downloading official Hutter Prize enwik8 from {url} ...")
+    zip_bytes = download_range(url)
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        raw = zf.read("enwik8")
+    assert len(raw) == 100_000_000, f"Unexpected enwik8 size: {len(raw)}"
+    (target_dir / "train.txt").write_bytes(raw[:90_000_000])
+    (target_dir / "val.txt").write_bytes(raw[90_000_000:95_000_000])
+    (target_dir / "test.txt").write_bytes(raw[95_000_000:100_000_000])
+    print(
+        f"[enwik8] Saved official splits: train.txt (90,000,000 B), "
+        f"val.txt (5,000,000 B), test.txt (5,000,000 B) -> {target_dir}"
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Fetch datasets for BitLM")
     parser.add_argument(
         "--datasets",
         nargs="+",
         default=["tiny_shakespeare", "tinystories", "recall"],
-        choices=["tiny_shakespeare", "tinystories", "recall", "vi_wiki"],
+        choices=["tiny_shakespeare", "tinystories", "recall", "vi_wiki", "wikitext2", "enwik8"],
         help="Which datasets to fetch/generate",
     )
     parser.add_argument("--tinystories-train-mb", type=int, default=10)
@@ -204,6 +242,10 @@ def main() -> int:
         generate_recall_benchmark(DATA_DIR)
     if "vi_wiki" in args.datasets:
         fetch_vi_wiki(DATA_DIR, args.vi_train_mb, args.vi_val_mb)
+    if "wikitext2" in args.datasets:
+        fetch_wikitext2(DATA_DIR)
+    if "enwik8" in args.datasets:
+        fetch_enwik8(DATA_DIR)
     return 0
 
 

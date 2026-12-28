@@ -1,20 +1,22 @@
-//! Zero-dependency binary checkpoint format (`.bitlm` v4).
+//! Zero-dependency binary checkpoint format (`.bitlm` v5).
 //!
-//! Serializes ternary bit-planes (`pos`/`neg`) for embeddings, Delta-Rule Matrix State Q/K/V,
-//! sparse experts (including direct `ExpertLogitHead`), sharded output head, 4-way
-//! Heavy-Hitter `SparseLogitBank`, router homeostatic biases, and optional `i8` accumulators.
+//! Self-contained binary checkpoint embedding the `BpeTokenizer` merge table (~20 KB)
+//! alongside all ternary bit-planes (`pos`/`neg`), Delta-Rule Q/K/V projections,
+//! sparse experts (including dynamic-vocab `ExpertLogitHead`), sharded output head,
+//! 4-way Heavy-Hitter `SparseLogitBank`, router homeostatic biases, and optional `i8` accumulators.
 
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
+use crate::bpe::BpeTokenizer;
 use crate::model::{BitLm, BitLmConfig, EXPERT_DIM};
 use crate::readout::SparseLogitBank;
 use crate::state::HeadTernaryProj;
 
-const MAGIC: &[u8; 8] = b"BITLM004";
-const VERSION: u32 = 4;
+const MAGIC: &[u8; 8] = b"BITLM006";
+const VERSION: u32 = 6;
 
 fn write_u32<W: Write>(w: &mut W, v: u32) -> io::Result<()> {
     w.write_all(&v.to_le_bytes())
@@ -129,6 +131,7 @@ pub fn save_checkpoint<P: AsRef<Path>>(
 
     w.write_all(MAGIC)?;
     write_u32(&mut w, VERSION)?;
+    write_u32(&mut w, model.cfg.vocab_size as u32)?;
     write_u32(&mut w, model.cfg.d_bits as u32)?;
     write_u32(&mut w, model.cfg.num_layers as u32)?;
     write_u32(&mut w, model.cfg.num_experts as u32)?;
@@ -149,8 +152,11 @@ pub fn save_checkpoint<P: AsRef<Path>>(
         | (((model.cfg.flip_threshold_max as u8) as u32) << 16);
     write_u32(&mut w, flags)?;
 
-    // Byte embeddings
-    for emb in &model.byte_emb {
+    // Embedded BPE tokenizer (~20 KB for 4K vocab)
+    model.tokenizer.write_to(&mut w)?;
+
+    // Token embeddings
+    for emb in &model.tok_emb {
         write_u64_slice(&mut w, emb.pos_words())?;
         write_u64_slice(&mut w, emb.neg_words())?;
     }
@@ -224,7 +230,7 @@ pub fn load_checkpoint<P: AsRef<Path>>(path: P, for_training: bool) -> io::Resul
     if &magic != MAGIC {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "Invalid .bitlm v4 checkpoint magic header",
+            "Invalid .bitlm v5 checkpoint magic header",
         ));
     }
     let version = read_u32(&mut r)?;
@@ -235,6 +241,7 @@ pub fn load_checkpoint<P: AsRef<Path>>(path: P, for_training: bool) -> io::Resul
         ));
     }
 
+    let vocab_size = read_u32(&mut r)? as usize;
     let d_bits = read_u32(&mut r)? as usize;
     let num_layers = read_u32(&mut r)? as usize;
     let num_experts = read_u32(&mut r)? as usize;
@@ -255,7 +262,10 @@ pub fn load_checkpoint<P: AsRef<Path>>(path: P, for_training: bool) -> io::Resul
     let flip_threshold = ((flags >> 8) & 0xFF) as u8 as i8;
     let flip_threshold_max = ((flags >> 16) & 0xFF) as u8 as i8;
 
+    let tokenizer = BpeTokenizer::read_from(&mut r)?;
+
     let cfg = BitLmConfig {
+        vocab_size,
         d_bits,
         num_layers,
         num_experts,
@@ -274,28 +284,25 @@ pub fn load_checkpoint<P: AsRef<Path>>(path: P, for_training: bool) -> io::Resul
         trainable: for_training,
     };
 
-    let mut model = BitLm::new(cfg);
+    let mut model = BitLm::with_tokenizer(cfg, tokenizer);
     model.total_steps.store(total_steps, Ordering::Relaxed);
 
-    for emb in &mut model.byte_emb {
+    for emb in &mut model.tok_emb {
         read_u64_slice(&mut r, emb.pos_words_mut())?;
         read_u64_slice(&mut r, emb.neg_words_mut())?;
     }
 
-    let mut skip_shard_acc = if file_has_acc && !for_training {
-        vec![0i8; 32 * d_bits]
-    } else {
-        Vec::new()
-    };
     for shard_lock in &model.out_shards {
         let mut shard = shard_lock.write().unwrap();
+        let shard_acc_len = shard.rows * d_bits;
         read_u64_slice(&mut r, &mut shard.pos)?;
         read_u64_slice(&mut r, &mut shard.neg)?;
         if file_has_acc {
             if for_training {
                 read_i8_slice(&mut r, &mut shard.acc)?;
             } else {
-                read_i8_slice(&mut r, &mut skip_shard_acc)?;
+                let mut skip = vec![0i8; shard_acc_len];
+                read_i8_slice(&mut r, &mut skip)?;
             }
         }
     }
@@ -347,6 +354,7 @@ pub fn load_checkpoint<P: AsRef<Path>>(path: P, for_training: bool) -> io::Resul
                 }
             }
             if let Some(ref mut wl) = exp.w_logit {
+                let vlen = wl.pos.len();
                 read_u64_slice(&mut r, &mut wl.pos)?;
                 read_u64_slice(&mut r, &mut wl.neg)?;
                 if file_has_acc {
@@ -355,7 +363,7 @@ pub fn load_checkpoint<P: AsRef<Path>>(path: P, for_training: bool) -> io::Resul
                             read_i8_slice(&mut r, row)?;
                         }
                     } else {
-                        for _ in 0..256 {
+                        for _ in 0..vlen {
                             read_i8_slice(&mut r, &mut skip_64)?;
                         }
                     }

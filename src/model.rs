@@ -1,17 +1,15 @@
-//! Core BitLM v4 Architecture — Scaling-Ready Single-Copy Shared-Memory Engine.
+//! Core BitLM v5 Architecture — Unified Byte-Level (`256`) + Byte-Level BPE (`4096+`) Engine.
 //!
-//! Combines all 4 Mathematical Pillars + 3 Compensating Mechanisms from `bitlm.md` with
-//! scaling upgrades for 100M–10B+ token streaming on consumer CPU + RAM:
-//! 1. **Gated Delta-Rule 2D Matrix State `S_t`** (multiplication-free erase-before-write)
-//! 2. **4-Way Set-Associative Heavy-Hitter Protected `SparseLogitBank`** + Direct Expert Logit Heads
-//! 3. **Single-Copy Lock-Free / Fine-Grained Shared Memory (`&BitLm` is `Sync`)**:
-//!    `N` CPU cores train & evaluate concurrently against ONE shared model copy in RAM,
-//!    using only a tiny private `ThreadContext` (~250 KB/thread) — **0 model clones!**
+//! Moving from raw bytes (`V=256`) to Byte-Level BPE (`V=4096`) multiplies the effective
+//! linguistic horizon of the Gated Delta-Rule 2D Matrix State `S_t`, Sparse Experts,
+//! 64-byte Sparse-to-Logit Readout Bank, and Surprise Scratchpad by **~4x–5x**, while
+//! boosting throughput in bytes/sec on CPU and reporting exact apples-to-apples **BPB**!
 
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use crate::bitvec::{TernaryMatrix, TernaryVec, ternary_dot_u64, update_ternary_u64_sparse};
+use crate::bpe::BpeTokenizer;
 use crate::dfa::{SparseError, project_dfa_64, project_residual_dfa_sharded};
 use crate::readout::{ReadoutThreadState, SparseLogitBank};
 use crate::rng::XorShift64;
@@ -20,17 +18,19 @@ use crate::scratchpad::SurpriseScratchpad;
 use crate::state::{MatrixStateWeights, MatrixThreadState};
 
 pub const EXPERT_DIM: usize = 64;
-pub const OUT_SHARDS: usize = 8; // 8 shards x 32 byte classes = 256
+pub const OUT_SHARDS: usize = 16;
 
 #[derive(Clone, Debug)]
 pub struct BitLmConfig {
+    /// Vocabulary size (`256` = raw byte mode; `2048`/`4096`/`8192` = Byte-Level BPE).
+    pub vocab_size: usize,
     /// Width of residual & bit-plane vectors (multiple of 64: 512, 1024, 2048).
     pub d_bits: usize,
     /// Number of sparse bitwise Delta-Rule matrix layers.
     pub num_layers: usize,
     /// Total experts per layer (default 128; top_k=2 => 1.56% active, top_k=1 => 0.78%).
     pub num_experts: usize,
-    /// Active experts per byte.
+    /// Active experts per token.
     pub top_k: usize,
     /// Base plasticity flip threshold `T` for `i8` accumulators.
     pub flip_threshold: i8,
@@ -38,10 +38,9 @@ pub struct BitLmConfig {
     pub flip_threshold_max: i8,
     /// Scratchpad slots per hash table (power of 2).
     pub scratchpad_slots: usize,
-    /// Minimum main-model surprise (bits) to write into the scratchpad.
+    /// Minimum main-model surprise (bits/token) to latch an event into the scratchpad.
     pub surprise_threshold_bits: f32,
-    /// Signed capacity exponent for `SparseLogitBank`:
-    /// `0` => 9.27 MB, `+1` => 18.5 MB, `+2` => 37.1 MB, `+3` => 74.1 MB, `-4` => compact test.
+    /// Signed capacity exponent for `SparseLogitBank` (`0` => 11.25 MB, `+1` => 22.5 MB, `+2` => 45 MB).
     pub readout_scale_exp: i8,
     /// Deterministic initialization seed.
     pub seed: u64,
@@ -51,13 +50,14 @@ pub struct BitLmConfig {
     pub use_sparse_readout: bool,
     pub use_scratchpad: bool,
     pub use_homeostasis: bool,
-    /// Allocate `i8` plasticity accumulators (true for training, false for compact inference).
+    /// Allocate `i8` plasticity accumulators.
     pub trainable: bool,
 }
 
 impl Default for BitLmConfig {
     fn default() -> Self {
         Self {
+            vocab_size: 256,
             d_bits: 512,
             num_layers: 3,
             num_experts: 128,
@@ -81,6 +81,10 @@ impl Default for BitLmConfig {
 impl BitLmConfig {
     pub fn validate(&self) {
         assert!(
+            self.vocab_size >= 256 && self.vocab_size <= 32_768,
+            "vocab_size must be in 256..=32768"
+        );
+        assert!(
             self.d_bits >= 64 && self.d_bits % 64 == 0,
             "d_bits must be a positive multiple of 64"
         );
@@ -101,21 +105,21 @@ impl BitLmConfig {
     }
 }
 
-/// Direct ternary logit readout head attached to each final-layer sparse expert (`256 x 64`).
+/// Direct ternary logit readout head attached to each final-layer sparse expert (`V x 64`).
 #[derive(Clone, Debug)]
 pub struct ExpertLogitHead {
-    pub pos: [u64; 256],
-    pub neg: [u64; 256],
+    pub pos: Vec<u64>,
+    pub neg: Vec<u64>,
     pub acc: Vec<[i8; EXPERT_DIM]>,
 }
 
 impl ExpertLogitHead {
-    pub fn zeros(trainable: bool) -> Self {
+    pub fn zeros(vocab_size: usize, trainable: bool) -> Self {
         Self {
-            pos: [0u64; 256],
-            neg: [0u64; 256],
+            pos: vec![0u64; vocab_size],
+            neg: vec![0u64; vocab_size],
             acc: if trainable {
-                vec![[0i8; EXPERT_DIM]; 256]
+                vec![[0i8; EXPERT_DIM]; vocab_size]
             } else {
                 Vec::new()
             },
@@ -123,11 +127,12 @@ impl ExpertLogitHead {
     }
 
     #[inline]
-    pub fn add_logits(&self, u_pos: u64, u_neg: u64, scale: f32, logits: &mut [f32; 256]) {
+    pub fn add_logits(&self, u_pos: u64, u_neg: u64, scale: f32, logits: &mut [f32]) {
         if (u_pos | u_neg) == 0 {
             return;
         }
-        for c in 0..256 {
+        let vlen = logits.len().min(self.pos.len());
+        for c in 0..vlen {
             let dot = ternary_dot_u64(self.pos[c], self.neg[c], u_pos, u_neg);
             if dot != 0 {
                 logits[c] += (dot as f32) * scale;
@@ -144,7 +149,7 @@ impl ExpertLogitHead {
         step: i8,
         flip_threshold: i8,
     ) {
-        if step == 0 || self.acc.is_empty() || (u_pos | u_neg) == 0 {
+        if step == 0 || self.acc.is_empty() || (u_pos | u_neg) == 0 || class_id >= self.pos.len() {
             return;
         }
         update_ternary_u64_sparse(
@@ -159,7 +164,7 @@ impl ExpertLogitHead {
     }
 
     pub fn weight_bytes(&self) -> usize {
-        256 * 16
+        self.pos.len() * 16
     }
 
     pub fn acc_bytes(&self) -> usize {
@@ -167,11 +172,10 @@ impl ExpertLogitHead {
     }
 
     pub fn param_count(&self) -> usize {
-        256 * EXPERT_DIM
+        self.pos.len() * EXPERT_DIM
     }
 }
 
-/// Single sparse bitwise expert (`D_BITS -> 64 -> D_BITS` + optional `256 x 64` logit head).
 #[derive(Clone, Debug)]
 pub struct SparseExpert {
     pub w_up: TernaryMatrix,
@@ -184,6 +188,7 @@ pub struct SparseExpert {
 impl SparseExpert {
     pub fn random_balanced(
         d_bits: usize,
+        vocab_size: usize,
         trainable: bool,
         with_logit_head: bool,
         rng: &mut XorShift64,
@@ -197,7 +202,7 @@ impl SparseExpert {
             Vec::new()
         };
         let w_logit = if with_logit_head {
-            Some(ExpertLogitHead::zeros(trainable))
+            Some(ExpertLogitHead::zeros(vocab_size, trainable))
         } else {
             None
         };
@@ -265,7 +270,6 @@ impl SparseExpert {
     }
 }
 
-/// Shared layer weights (all `Sync` with fine-grained per-expert locks & `RwLock` for Q/K/V).
 #[derive(Debug)]
 pub struct BitLmLayer {
     pub state_w: RwLock<MatrixStateWeights>,
@@ -283,6 +287,7 @@ impl BitLmLayer {
         for _ in 0..cfg.num_experts {
             experts.push(Mutex::new(SparseExpert::random_balanced(
                 cfg.d_bits,
+                cfg.vocab_size,
                 cfg.trainable,
                 with_logit,
                 rng,
@@ -326,7 +331,6 @@ impl BitLmLayer {
     }
 }
 
-/// Per-layer private transient cache (~10 KB/layer).
 #[derive(Clone, Debug)]
 struct LayerThreadCache {
     a_pre: TernaryVec,
@@ -354,15 +358,15 @@ impl LayerThreadCache {
     }
 }
 
-/// Lightweight per-thread execution context (~250 KB total for `D=512`, ~320 KB for `D=1024`).
-/// Enables 8–64 CPU cores to run against ONE single shared `BitLm` in RAM with 0 weight clones!
+/// Lightweight per-thread execution context (~300 KB total even at `V = 4096`!).
+/// Pre-allocates logits & probs buffers so ZERO heap allocations occur per token.
 #[derive(Clone, Debug)]
 pub struct ThreadContext {
     layer_states: Vec<MatrixThreadState>,
     layer_caches: Vec<LayerThreadCache>,
     readout_state: ReadoutThreadState,
     pub scratchpad: SurpriseScratchpad,
-    prev_bytes: [u8; 3],
+    prev_tokens: [u16; 3],
     has_prev: usize,
     hdc_bi: TernaryVec,
     hdc_tri: TernaryVec,
@@ -372,6 +376,10 @@ pub struct ThreadContext {
     mix_buf: Vec<i32>,
     a_out: TernaryVec,
     delta_buf: Vec<i32>,
+    pub main_logits: Vec<f32>,
+    pub fused_logits: Vec<f32>,
+    pub main_probs: Vec<f32>,
+    pub fused_probs: Vec<f32>,
     last_semantic_q_hash: u64,
     last_semantic_k_hash: u64,
 }
@@ -379,6 +387,7 @@ pub struct ThreadContext {
 impl ThreadContext {
     pub fn new(cfg: &BitLmConfig) -> Self {
         let d = cfg.d_bits;
+        let v = cfg.vocab_size;
         let layer_states = (0..cfg.num_layers)
             .map(|_| MatrixThreadState::new(d))
             .collect();
@@ -390,7 +399,7 @@ impl ThreadContext {
             layer_caches,
             readout_state: ReadoutThreadState::new(),
             scratchpad: SurpriseScratchpad::new(cfg.scratchpad_slots, cfg.surprise_threshold_bits),
-            prev_bytes: [0u8; 3],
+            prev_tokens: [0u16; 3],
             has_prev: 0,
             hdc_bi: TernaryVec::zeros(d),
             hdc_tri: TernaryVec::zeros(d),
@@ -400,6 +409,10 @@ impl ThreadContext {
             mix_buf: vec![0i32; d],
             a_out: TernaryVec::zeros(d),
             delta_buf: vec![0i32; d],
+            main_logits: vec![0.0f32; v],
+            fused_logits: vec![0.0f32; v],
+            main_probs: vec![0.0f32; v],
+            fused_probs: vec![0.0f32; v],
             last_semantic_q_hash: 0,
             last_semantic_k_hash: 0,
         }
@@ -411,7 +424,7 @@ impl ThreadContext {
         }
         self.readout_state.reset();
         self.scratchpad.reset();
-        self.prev_bytes = [0u8; 3];
+        self.prev_tokens = [0u16; 3];
         self.has_prev = 0;
         self.last_semantic_q_hash = 0;
         self.last_semantic_k_hash = 0;
@@ -423,14 +436,17 @@ impl ThreadContext {
 
     pub fn memory_bytes(&self) -> usize {
         let st_bytes: usize = self.layer_states.iter().map(|s| s.memory_bytes()).sum();
-        st_bytes + self.scratchpad.memory_bytes() + self.x_buf.len() * 20
+        st_bytes
+            + self.scratchpad.memory_bytes()
+            + self.x_buf.len() * 20
+            + self.main_logits.len() * 16
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct MemoryReport {
     pub total_params: usize,
-    pub active_params_per_byte: usize,
+    pub active_params_per_token: usize,
     pub weight_bytes: usize,
     pub acc_bytes: usize,
     pub readout_bank_bytes: usize,
@@ -450,22 +466,27 @@ impl MemoryReport {
 
 #[derive(Clone, Debug)]
 pub struct StepMetrics {
-    pub bpb: f64,
-    pub main_bpb: f64,
-    pub pred_byte: u8,
+    /// Combined token loss in Bits (`-log2(p_fused[target])`).
+    pub bits: f64,
+    /// Backbone+Readout token loss in Bits (before episodic scratchpad).
+    pub main_bits: f64,
+    /// Predicted top-1 token ID.
+    pub pred_token: u16,
 }
 
-/// Complete BitLM v4 Single-Copy Shared-Memory Language Model (`Send + Sync`).
+/// Complete BitLM v5 Language Model (`Send + Sync`, Byte-Level & BPE-4K Unified).
 #[derive(Debug)]
 pub struct BitLm {
     pub cfg: BitLmConfig,
-    /// Immutable byte embeddings (`256 x D_BITS` ternary vectors).
-    pub byte_emb: Vec<TernaryVec>,
+    pub tokenizer: BpeTokenizer,
+    /// Immutable token embeddings (`vocab_size x D_BITS` ternary vectors).
+    pub tok_emb: Vec<TernaryVec>,
     /// Stack of O(1) Delta-Rule Matrix + LSH Sparse Bitwise layers.
     pub layers: Vec<BitLmLayer>,
-    /// Sharded Output Head (`8` shards x `32` rows x `D_BITS` ternary).
+    /// Sharded Output Head (`OUT_SHARDS` shards covering `vocab_size` rows).
     pub out_shards: Vec<RwLock<TernaryMatrix>>,
-    /// Lock-free atomic output byte biases (`256` entries).
+    pub rows_per_shard: usize,
+    /// Lock-free atomic output token biases (`vocab_size` entries).
     pub out_bias: Vec<AtomicI32>,
     /// 4-way set-associative Heavy-Hitter Protected Sparse-to-Logit Readout Bank.
     pub readout_bank: SparseLogitBank,
@@ -477,12 +498,17 @@ pub struct BitLm {
 
 impl BitLm {
     pub fn new(cfg: BitLmConfig) -> Self {
+        Self::with_tokenizer(cfg, BpeTokenizer::byte_level())
+    }
+
+    pub fn with_tokenizer(mut cfg: BitLmConfig, tokenizer: BpeTokenizer) -> Self {
+        cfg.vocab_size = tokenizer.vocab_size;
         cfg.validate();
         let mut rng = XorShift64::new(cfg.seed);
 
-        let mut byte_emb = Vec::with_capacity(256);
-        for _ in 0..256 {
-            byte_emb.push(TernaryVec::random_dense(cfg.d_bits, &mut rng));
+        let mut tok_emb = Vec::with_capacity(cfg.vocab_size);
+        for _ in 0..cfg.vocab_size {
+            tok_emb.push(TernaryVec::random_dense(cfg.d_bits, &mut rng));
         }
 
         let mut layers = Vec::with_capacity(cfg.num_layers);
@@ -491,16 +517,20 @@ impl BitLm {
             layers.push(BitLmLayer::new(&cfg, l, is_last, &mut rng));
         }
 
+        let rows_per_shard = cfg.vocab_size.div_ceil(OUT_SHARDS);
         let mut out_shards = Vec::with_capacity(OUT_SHARDS);
+        let mut remaining = cfg.vocab_size;
         for _ in 0..OUT_SHARDS {
-            out_shards.push(RwLock::new(TernaryMatrix::zeros(32, cfg.d_bits, cfg.trainable)));
+            let rows = remaining.min(rows_per_shard).max(1);
+            remaining = remaining.saturating_sub(rows_per_shard);
+            out_shards.push(RwLock::new(TernaryMatrix::zeros(rows, cfg.d_bits, cfg.trainable)));
         }
-        let out_bias: Vec<AtomicI32> = (0..256).map(|_| AtomicI32::new(0)).collect();
+        let out_bias: Vec<AtomicI32> = (0..cfg.vocab_size).map(|_| AtomicI32::new(0)).collect();
 
         let readout_bank = if cfg.use_sparse_readout {
-            SparseLogitBank::new(cfg.readout_scale_exp)
+            SparseLogitBank::new(cfg.readout_scale_exp, cfg.vocab_size)
         } else {
-            SparseLogitBank::new(-6)
+            SparseLogitBank::new(-6, 256)
         };
 
         let logit_scale_inv = 1.0 / ((cfg.d_bits as f32).sqrt() * 1.1);
@@ -508,9 +538,11 @@ impl BitLm {
 
         Self {
             cfg,
-            byte_emb,
+            tokenizer,
+            tok_emb,
             layers,
             out_shards,
+            rows_per_shard,
             out_bias,
             readout_bank,
             logit_scale_inv,
@@ -550,41 +582,44 @@ impl BitLm {
         }
     }
 
-    /// Concurrent, multiplication-free forward pass on `&self` using caller's private `ctx`.
-    pub fn forward_byte_with_ctx(
+    /// Concurrent, zero-allocation forward pass on `input_token` (`0..vocab_size`).
+    /// Writes results directly into `ctx.main_logits` and `ctx.fused_logits`.
+    pub fn forward_token_with_ctx(
         &self,
         ctx: &mut ThreadContext,
-        input_byte: u8,
+        input_token: u16,
         update_router_stats: bool,
-    ) -> ([f32; 256], [f32; 256]) {
+    ) {
         let d = self.cfg.d_bits;
+        let v = self.cfg.vocab_size;
+        let tok_idx = (input_token as usize).min(v - 1);
         ctx.x_buf.fill(0);
 
-        // 1. Order-sensitive HDC n-gram binding (pure AND/OR/rotate/add)
-        let e0 = &self.byte_emb[input_byte as usize];
+        // 1. Order-sensitive HDC n-gram token binding (pure AND/OR/rotate/add)
+        let e0 = &self.tok_emb[tok_idx];
         e0.add_to_i32(&mut ctx.x_buf, 4);
         if ctx.has_prev >= 1 {
-            let e1 = &self.byte_emb[ctx.prev_bytes[0] as usize];
+            let e1 = &self.tok_emb[(ctx.prev_tokens[0] as usize).min(v - 1)];
             e0.bind_rotated_into(e1, 17, &mut ctx.hdc_bi);
             ctx.hdc_bi.add_to_i32(&mut ctx.x_buf, 4);
         }
         if ctx.has_prev >= 2 {
-            let e2 = &self.byte_emb[ctx.prev_bytes[1] as usize];
+            let e2 = &self.tok_emb[(ctx.prev_tokens[1] as usize).min(v - 1)];
             ctx.hdc_bi.bind_rotated_into(e2, 43, &mut ctx.hdc_tri);
             ctx.hdc_tri.add_to_i32(&mut ctx.x_buf, 4);
         }
         if ctx.has_prev >= 3 {
-            let e3 = &self.byte_emb[ctx.prev_bytes[2] as usize];
+            let e3 = &self.tok_emb[(ctx.prev_tokens[2] as usize).min(v - 1)];
             ctx.hdc_tri.bind_rotated_into(e3, 89, &mut ctx.hdc_quad);
             ctx.hdc_quad.add_to_i32(&mut ctx.x_buf, 3);
         }
 
-        ctx.prev_bytes[2] = ctx.prev_bytes[1];
-        ctx.prev_bytes[1] = ctx.prev_bytes[0];
-        ctx.prev_bytes[0] = input_byte;
+        ctx.prev_tokens[2] = ctx.prev_tokens[1];
+        ctx.prev_tokens[1] = ctx.prev_tokens[0];
+        ctx.prev_tokens[0] = input_token;
         ctx.has_prev = (ctx.has_prev + 1).min(3);
 
-        // 2. Stack of O(1) Delta-Rule Matrix State + 64-bit LSH Sparse Bitwise Expert layers
+        // 2. Stack of O(1) Gated Delta-Rule Matrix State + 64-bit LSH Sparse Experts
         let use_homeo = self.cfg.use_homeostasis;
         let mut combined_q_hash = 0u64;
         let mut combined_k_hash = 0u64;
@@ -638,17 +673,20 @@ impl BitLm {
         ctx.last_semantic_q_hash = combined_q_hash;
         ctx.last_semantic_k_hash = combined_k_hash;
 
-        // 3. Backbone Output Head (`8` sharded RwLocks x `32` rows + lock-free atomic bias)
+        // 3. Backbone Output Head (`OUT_SHARDS` sharded RwLocks + lock-free atomic biases)
         ctx.a_out.quantize_from_i32(&ctx.x_buf, 2);
-        let mut main_logits = [0.0f32; 256];
+        let rps = self.rows_per_shard;
         for (s_idx, shard_lock) in self.out_shards.iter().enumerate() {
+            let base_c = s_idx * rps;
+            if base_c >= v {
+                break;
+            }
+            let end_c = (base_c + rps).min(v);
             let shard = shard_lock.read().unwrap();
-            let base_c = s_idx * 32;
-            for local_c in 0..32 {
-                let c = base_c + local_c;
-                let dot = shard.row_dot(local_c, &ctx.a_out) as f32;
+            for c in base_c..end_c {
+                let dot = shard.row_dot(c - base_c, &ctx.a_out) as f32;
                 let bias = (self.out_bias[c].load(Ordering::Relaxed) as f32) * (1.0 / 2048.0);
-                main_logits[c] = dot * self.logit_scale_inv + bias;
+                ctx.main_logits[c] = dot * self.logit_scale_inv + bias;
             }
         }
 
@@ -663,7 +701,7 @@ impl BitLm {
                             lcache.u_pos[slot_i],
                             lcache.u_neg[slot_i],
                             self.expert_logit_scale,
-                            &mut main_logits,
+                            &mut ctx.main_logits,
                         );
                     }
                 }
@@ -671,77 +709,76 @@ impl BitLm {
 
             self.readout_bank.forward_add(
                 &mut ctx.readout_state,
-                input_byte,
+                input_token,
                 combined_q_hash,
-                &mut main_logits,
+                &mut ctx.main_logits,
             );
         }
 
         // 5. Dual-Path Surprise-Gated Episodic Scratchpad
-        ctx.scratchpad.push_input(input_byte);
-        let mut fused_logits = main_logits;
+        ctx.scratchpad.push_input(input_token);
+        ctx.fused_logits.copy_from_slice(&ctx.main_logits);
         if self.cfg.use_scratchpad {
             ctx.scratchpad
-                .apply_to_logits(ctx.last_semantic_q_hash, &mut fused_logits);
+                .apply_to_logits(ctx.last_semantic_q_hash, &mut ctx.fused_logits);
         }
-
-        (main_logits, fused_logits)
     }
 
+    /// Numerically stable in-place softmax over arbitrary `vocab_size`, returning `argmax`.
     #[inline]
-    pub fn softmax_256(logits: &[f32; 256]) -> ([f32; 256], u8) {
+    pub fn softmax_slice(logits: &[f32], probs_out: &mut [f32]) -> u16 {
         let mut max_l = f32::NEG_INFINITY;
-        let mut argmax = 0u8;
+        let mut argmax = 0usize;
         for (i, &l) in logits.iter().enumerate() {
             if l > max_l {
                 max_l = l;
-                argmax = i as u8;
+                argmax = i;
             }
         }
-        let mut probs = [0.0f32; 256];
         let mut sum = 0.0f32;
-        for i in 0..256 {
-            let e = (logits[i] - max_l).exp();
-            probs[i] = e;
+        for (p, &l) in probs_out.iter_mut().zip(logits.iter()) {
+            let e = (l - max_l).exp();
+            *p = e;
             sum += e;
         }
         let inv = 1.0 / sum.max(1e-30);
-        for p in &mut probs {
+        for p in probs_out.iter_mut() {
             *p *= inv;
         }
-        (probs, argmax)
+        argmax as u16
     }
 
-    /// Concurrent online training step (`&self`) — multiple CPU cores call this simultaneously
-    /// against ONE shared `BitLm` in RAM using private `ThreadContext`s!
+    /// Concurrent online training step (`input_token -> target_token`) against ONE shared `&self`.
     pub fn train_step_with_ctx(
         &self,
         ctx: &mut ThreadContext,
-        input_byte: u8,
-        target_byte: u8,
+        input_token: u16,
+        target_token: u16,
     ) -> StepMetrics {
-        let (main_logits, fused_logits) = self.forward_byte_with_ctx(ctx, input_byte, true);
-        let (main_probs, _) = Self::softmax_256(&main_logits);
-        let (fused_probs, pred_byte) = Self::softmax_256(&fused_logits);
+        let v = self.cfg.vocab_size;
+        let t_idx = (target_token as usize).min(v - 1);
 
-        let p_main_t = main_probs[target_byte as usize].max(1e-12);
-        let p_fused_t = fused_probs[target_byte as usize].max(1e-12);
-        let main_bpb = -(p_main_t.log2()) as f64;
-        let bpb = -(p_fused_t.log2()) as f64;
+        self.forward_token_with_ctx(ctx, input_token, true);
+        let _ = Self::softmax_slice(&ctx.main_logits, &mut ctx.main_probs);
+        let pred_token = Self::softmax_slice(&ctx.fused_logits, &mut ctx.fused_probs);
+
+        let p_main_t = ctx.main_probs[t_idx].max(1e-12);
+        let p_fused_t = ctx.fused_probs[t_idx].max(1e-12);
+        let main_bits = -(p_main_t.log2()) as f64;
+        let bits = -(p_fused_t.log2()) as f64;
 
         if self.cfg.use_scratchpad {
             ctx.scratchpad
-                .observe_target(ctx.last_semantic_k_hash, target_byte, main_bpb as f32);
+                .observe_target(ctx.last_semantic_k_hash, target_token, main_bits as f32);
         }
 
         if self.cfg.use_sparse_readout {
             self.readout_bank
-                .update_local(&ctx.readout_state, &main_probs, target_byte);
+                .update_local(&ctx.readout_state, &ctx.main_probs, target_token);
         }
 
         let step_num = self.total_steps.fetch_add(1, Ordering::Relaxed);
         let flip_thr = self.current_flip_threshold();
-        let t_idx = target_byte as usize;
         let bias_scale = if flip_thr > 80 {
             8.0
         } else if flip_thr > 56 {
@@ -750,25 +787,43 @@ impl BitLm {
             16.0
         };
 
-        // 1. Lock-free atomic byte bias update & collect top-8 competing wrong classes
+        // 1. Sparse atomic bias update (only classes with p >= 0.002 or target -> 50x fewer atomics at V=4096!)
+        //    + collect top-8 competing wrong tokens
         const TOP_NEG: usize = 8;
-        let mut top_neg: [(f32, u8); TOP_NEG] = [(0.0, 0); TOP_NEG];
-        for c in 0..256usize {
-            let p = main_probs[c];
-            let target_ind = if c == t_idx { 1.0 } else { 0.0 };
-            let g_bias = ((target_ind - p) * bias_scale).round() as i32;
-            if g_bias != 0 {
-                let prev = self.out_bias[c].load(Ordering::Relaxed);
-                self.out_bias[c]
-                    .store((prev + g_bias).clamp(-12_288, 12_288), Ordering::Relaxed);
+        let mut top_neg: [(f32, u16); TOP_NEG] = [(0.0, 0); TOP_NEG];
+        let mut neg_min = 0.0f32;
+
+        // Always update true target bias
+        {
+            let g_t = ((1.0 - p_main_t) * bias_scale).round() as i32;
+            if g_t != 0 {
+                let prev = self.out_bias[t_idx].load(Ordering::Relaxed);
+                self.out_bias[t_idx]
+                    .store((prev + g_t).clamp(-12_288, 12_288), Ordering::Relaxed);
             }
-            if c != t_idx && p > top_neg[TOP_NEG - 1].0 {
+        }
+
+        for c in 0..v {
+            if c == t_idx {
+                continue;
+            }
+            let p = ctx.main_probs[c];
+            if p >= 0.002 {
+                let g_bias = (-p * bias_scale).round() as i32;
+                if g_bias != 0 {
+                    let prev = self.out_bias[c].load(Ordering::Relaxed);
+                    self.out_bias[c]
+                        .store((prev + g_bias).clamp(-12_288, 12_288), Ordering::Relaxed);
+                }
+            }
+            if p > neg_min {
                 let mut pos = TOP_NEG - 1;
                 while pos > 0 && p > top_neg[pos - 1].0 {
                     top_neg[pos] = top_neg[pos - 1];
                     pos -= 1;
                 }
-                top_neg[pos] = (p, c as u8);
+                top_neg[pos] = (p, c as u16);
+                neg_min = top_neg[TOP_NEG - 1].0;
             }
         }
 
@@ -778,6 +833,7 @@ impl BitLm {
             grad: 0,
         }; TOP_NEG + 1];
         let mut num_err = 0usize;
+        let rps = self.rows_per_shard;
 
         if p_main_t < 0.92 {
             let pos_err = 1.0 - p_main_t;
@@ -785,30 +841,30 @@ impl BitLm {
             let pos_grad = ((pos_err * 127.0).round() as i32).clamp(1, 127) as i16;
 
             {
-                let mut shard = self.out_shards[t_idx >> 5].write().unwrap();
-                shard.update_row(t_idx & 31, &ctx.a_out, pos_step, flip_thr);
+                let mut shard = self.out_shards[t_idx / rps].write().unwrap();
+                shard.update_row(t_idx % rps, &ctx.a_out, pos_step, flip_thr);
             }
             sparse_errors[num_err] = SparseError {
-                class_id: target_byte,
+                class_id: target_token,
                 grad: pos_grad,
             };
             num_err += 1;
 
             let mut neg_budget = pos_step as i32;
-            for &(p, c_u8) in &top_neg {
-                if neg_budget <= 0 || p < 0.015 {
+            for &(p, c_u16) in &top_neg {
+                if neg_budget <= 0 || p < 0.01 {
                     break;
                 }
                 let raw = ((p * 10.0).round() as i32).clamp(1, neg_budget);
                 neg_budget -= raw;
                 let neg_grad = ((p * 127.0).round() as i32).clamp(1, 127) as i16;
-                let ci = c_u8 as usize;
+                let ci = c_u16 as usize;
                 {
-                    let mut shard = self.out_shards[ci >> 5].write().unwrap();
-                    shard.update_row(ci & 31, &ctx.a_out, -(raw as i8), flip_thr);
+                    let mut shard = self.out_shards[ci / rps].write().unwrap();
+                    shard.update_row(ci % rps, &ctx.a_out, -(raw as i8), flip_thr);
                 }
                 sparse_errors[num_err] = SparseError {
-                    class_id: c_u8,
+                    class_id: c_u16,
                     grad: -neg_grad,
                 };
                 num_err += 1;
@@ -841,7 +897,7 @@ impl BitLm {
             }
         }
 
-        // 3. Combined DFA + Local Predictive Coding (`delta_l = DFA(l, e_final) + alpha * e_local_l`)
+        // 3. Combined DFA + Local Predictive Coding
         if (self.cfg.use_dfa || self.cfg.use_local_pc) && num_err > 0 && p_main_t < 0.78 {
             let errs = &sparse_errors[..num_err];
             let d = self.cfg.d_bits;
@@ -849,7 +905,7 @@ impl BitLm {
             let l = (step_num as usize) % num_layers;
 
             if self.cfg.use_dfa {
-                project_residual_dfa_sharded(l, &self.out_shards, errs, &mut ctx.delta_buf);
+                project_residual_dfa_sharded(l, &self.out_shards, rps, errs, &mut ctx.delta_buf);
             } else {
                 ctx.delta_buf.fill(0);
             }
@@ -863,7 +919,7 @@ impl BitLm {
                         ctx.delta_buf[j] += e_local >> 1;
                     }
                 } else {
-                    let target_emb = &self.byte_emb[t_idx];
+                    let target_emb = &self.tok_emb[t_idx];
                     let tp = target_emb.pos_words();
                     let tn = target_emb.neg_words();
                     for j in 0..d {
@@ -893,7 +949,6 @@ impl BitLm {
             let layer = &self.layers[l];
             let lcache = &ctx.layer_caches[l];
 
-            // 3a. Update Delta-Rule Matrix State Q/V projections locally
             {
                 let mut sw = layer.state_w.write().unwrap();
                 sw.update_projections(
@@ -904,7 +959,6 @@ impl BitLm {
                 );
             }
 
-            // 3b. Update Active Sparse Experts (`w_down` & `w_up`)
             let mut delta_u = [0i32; EXPERT_DIM];
             for (slot_i, &exp_id) in lcache.selected_experts.iter().enumerate() {
                 let u_pos = lcache.u_pos[slot_i];
@@ -959,72 +1013,76 @@ impl BitLm {
         }
 
         StepMetrics {
-            bpb,
-            main_bpb,
-            pred_byte,
+            bits,
+            main_bits,
+            pred_token,
         }
     }
 
     pub fn eval_step_with_ctx(
         &self,
         ctx: &mut ThreadContext,
-        input_byte: u8,
-        target_byte: u8,
+        input_token: u16,
+        target_token: u16,
     ) -> StepMetrics {
-        let (main_logits, fused_logits) = self.forward_byte_with_ctx(ctx, input_byte, false);
-        let (main_probs, _) = Self::softmax_256(&main_logits);
-        let (fused_probs, pred_byte) = Self::softmax_256(&fused_logits);
+        let v = self.cfg.vocab_size;
+        let t_idx = (target_token as usize).min(v - 1);
 
-        let p_main_t = main_probs[target_byte as usize].max(1e-12);
-        let p_fused_t = fused_probs[target_byte as usize].max(1e-12);
-        let main_bpb = -(p_main_t.log2()) as f64;
-        let bpb = -(p_fused_t.log2()) as f64;
+        self.forward_token_with_ctx(ctx, input_token, false);
+        let _ = Self::softmax_slice(&ctx.main_logits, &mut ctx.main_probs);
+        let pred_token = Self::softmax_slice(&ctx.fused_logits, &mut ctx.fused_probs);
+
+        let p_main_t = ctx.main_probs[t_idx].max(1e-12);
+        let p_fused_t = ctx.fused_probs[t_idx].max(1e-12);
+        let main_bits = -(p_main_t.log2()) as f64;
+        let bits = -(p_fused_t.log2()) as f64;
 
         if self.cfg.use_scratchpad {
             ctx.scratchpad
-                .observe_target(ctx.last_semantic_k_hash, target_byte, main_bpb as f32);
+                .observe_target(ctx.last_semantic_k_hash, target_token, main_bits as f32);
         }
 
         StepMetrics {
-            bpb,
-            main_bpb,
-            pred_byte,
+            bits,
+            main_bits,
+            pred_token,
         }
     }
 
-    /// Convenience single-threaded evaluation over a byte slice.
+    /// Evaluates exact **Bits-per-Byte (BPB)** over raw UTF-8 `data` using the model's tokenizer.
+    /// Returns `(val_bpb, main_bpb, top1_token_acc_pct)`.
     pub fn evaluate_bytes(&self, data: &[u8]) -> (f64, f64, f64) {
-        if data.len() < 2 {
+        let tokens = self.tokenizer.encode(data);
+        if tokens.len() < 2 || data.len() < 2 {
             return (8.0, 8.0, 0.0);
         }
         let mut ctx = self.new_context();
-        let mut total_bpb = 0.0f64;
-        let mut total_main_bpb = 0.0f64;
+        let mut total_bits = 0.0f64;
+        let mut total_main_bits = 0.0f64;
         let mut correct = 0u64;
-        let steps = data.len() - 1;
+        let steps = tokens.len() - 1;
+        // Exact UTF-8 bytes predicted (all tokens from index 1..tokens.len())
+        let first_tok_bytes = self.tokenizer.token_bytes(tokens[0]).len();
+        let predicted_bytes = data.len().saturating_sub(first_tok_bytes).max(1) as f64;
 
         for i in 0..steps {
-            let m = self.eval_step_with_ctx(&mut ctx, data[i], data[i + 1]);
-            total_bpb += m.bpb;
-            total_main_bpb += m.main_bpb;
-            if m.pred_byte == data[i + 1] {
+            let m = self.eval_step_with_ctx(&mut ctx, tokens[i], tokens[i + 1]);
+            total_bits += m.bits;
+            total_main_bits += m.main_bits;
+            if m.pred_token == tokens[i + 1] {
                 correct += 1;
             }
         }
         (
-            total_bpb / steps as f64,
-            total_main_bpb / steps as f64,
+            total_bits / predicted_bytes,
+            total_main_bits / predicted_bytes,
             100.0 * (correct as f64) / (steps as f64),
         )
     }
 
     pub fn memory_report(&self) -> MemoryReport {
-        let emb_params = 256 * self.cfg.d_bits;
-        let out_params: usize = self
-            .out_shards
-            .iter()
-            .map(|s| s.read().unwrap().param_count())
-            .sum();
+        let emb_params = self.cfg.vocab_size * self.cfg.d_bits;
+        let out_params = self.cfg.vocab_size * self.cfg.d_bits;
         let layer_params: usize = self.layers.iter().map(|l| l.param_count()).sum();
         let readout_params = if self.cfg.use_sparse_readout {
             self.readout_bank.param_count()
@@ -1037,14 +1095,14 @@ impl BitLm {
         let active_expert_params =
             self.cfg.num_layers * self.cfg.top_k * (2 * EXPERT_DIM * self.cfg.d_bits);
         let active_readout_params = if self.cfg.use_sparse_readout {
-            self.cfg.top_k * (256 * EXPERT_DIM) + 8 * 16
+            self.cfg.top_k * (self.cfg.vocab_size * EXPERT_DIM) + (4 * 60 + 4 * 12)
         } else {
             0
         };
-        let active_params_per_byte =
+        let active_params_per_token =
             self.cfg.d_bits + out_params + active_qkv_params + active_expert_params + active_readout_params;
 
-        let emb_bytes: usize = self.byte_emb.iter().map(|v| v.memory_bytes()).sum();
+        let emb_bytes: usize = self.tok_emb.iter().map(|v| v.memory_bytes()).sum();
         let out_w_bytes: usize = self
             .out_shards
             .iter()
@@ -1052,7 +1110,7 @@ impl BitLm {
             .sum();
         let weight_bytes = emb_bytes
             + out_w_bytes
-            + 256 * 4
+            + self.cfg.vocab_size * 4
             + self.layers.iter().map(|l| l.weight_bytes()).sum::<usize>();
 
         let out_acc_bytes: usize = self
@@ -1073,7 +1131,7 @@ impl BitLm {
 
         MemoryReport {
             total_params,
-            active_params_per_byte,
+            active_params_per_token,
             weight_bytes,
             acc_bytes,
             readout_bank_bytes,

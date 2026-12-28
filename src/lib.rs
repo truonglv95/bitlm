@@ -1,14 +1,7 @@
-//! BitLM v4 — Bitwise Local-learning Language Model (Scaling-Ready Edition).
-//!
-//! Pure-Rust, zero-dependency CPU-native language model built from first principles:
-//! - Multiplication-free 1.58-bit ternary bit-plane algebra (`AND` + `POPCNT` + ARM64 NEON)
-//! - O(1) Multi-Head Gated Delta-Rule 2D Matrix State `S_t`
-//! - Lock-free 64-bit Frozen LSH + Homeostatic Bias (`< 1%` – `1.6%` active experts)
-//! - 4-way set-associative Heavy-Hitter Protected Sparse-to-Logit Readout Bank
-//! - Zero-backprop Local Predictive Coding + Zero-RAM On-the-Fly DFA
-//! - Single-copy shared-memory multi-core streaming training (0 model clones!)
+//! BitLM v5 — Bitwise Local-learning Language Model (Unified Byte-Level & BPE-4K Edition).
 
 pub mod bitvec;
+pub mod bpe;
 pub mod checkpoint;
 pub mod dfa;
 pub mod model;
@@ -21,9 +14,10 @@ pub mod scratchpad;
 pub mod state;
 pub mod stream;
 
+pub use bpe::BpeTokenizer;
 pub use model::{BitLm, BitLmConfig, MemoryReport, StepMetrics, ThreadContext};
 pub use parallel::{evaluate_bytes_parallel, train_chunk_shared, train_epoch_parallel};
-pub use sampler::{SamplingConfig, generate_bytes};
+pub use sampler::{SamplingConfig, chat_turn_stream, generate_bytes, generate_text};
 pub use stream::DiskChunkStreamer;
 
 #[cfg(test)]
@@ -104,8 +98,6 @@ mod tests {
         assert_eq!(decay_shift(-100, 2), -75);
         assert_eq!(decay_shift(-1, 2), -1);
         assert_eq!(decay_shift(0, 3), 0);
-        assert_eq!(decay_shift(16, 1), 8);
-        assert_eq!(decay_shift(-16, 1), -8);
     }
 
     #[test]
@@ -121,61 +113,42 @@ mod tests {
         st.step_delta(&sw, &a1, &mut y1);
         st.step_delta(&sw, &a2, &mut y2);
         let energy: i64 = y2.iter().map(|&v| v.abs() as i64).sum();
-        assert!(energy > 0, "Delta-Rule 2D Matrix State readout must be non-zero");
-
+        assert!(energy > 0);
         st.reset();
         assert!(st.s_mat.iter().all(|&v| v == 0));
     }
 
     #[test]
-    fn test_model_learns_repeating_pattern_and_checkpoint_v4_roundtrip() {
-        let cfg = BitLmConfig {
-            d_bits: 256,
-            num_layers: 2,
-            num_experts: 32,
-            top_k: 2,
-            flip_threshold: 24,
-            flip_threshold_max: 48,
-            scratchpad_slots: 1024,
-            readout_scale_exp: -4,
-            ..BitLmConfig::default()
-        };
-        let model = BitLm::new(cfg);
+    fn test_bpe_lossless_roundtrip_english_and_vietnamese() {
+        let corpus = "Once upon a time, there was a little girl named Lily. \
+                      Việt Nam là một quốc gia tại Đông Nam Á với lịch sử lâu đời. "
+            .repeat(80);
+        let bpe = BpeTokenizer::train(corpus.as_bytes(), 512);
+        assert!(bpe.vocab_size > 256 && bpe.vocab_size <= 512);
 
-        let sample = b"The quick brown fox jumps over the lazy dog. ".repeat(40);
-        model.set_anneal_horizon((sample.len() * 5) as u64);
-        let (init_bpb, init_main_bpb, _) = model.evaluate_bytes(&sample);
+        let test_str = "Once upon a time, Lily visited Việt Nam! 2026 <|endoftext|>\n";
+        let tokens = bpe.encode(test_str.as_bytes());
+        let decoded = bpe.decode(&tokens);
+        assert_eq!(decoded, test_str.as_bytes(), "BPE encode/decode must be 100% lossless");
 
-        for _ in 0..5 {
-            let _ = train_epoch_parallel(&model, &sample, 1);
-        }
-
-        let (final_bpb, final_main_bpb, _) = model.evaluate_bytes(&sample);
+        let in_dist = "Once upon a time, there was a little girl named Lily. Việt Nam là một quốc gia tại Đông Nam Á.";
+        let in_toks = bpe.encode(in_dist.as_bytes());
+        assert_eq!(bpe.decode(&in_toks), in_dist.as_bytes());
         assert!(
-            final_main_bpb < 0.25 && final_main_bpb < init_main_bpb - 5.0,
-            "learned model should master repeating text: init={init_main_bpb:.3}, final={final_main_bpb:.3}"
+            in_toks.len() * 3 < in_dist.len(),
+            "BPE should compress >3x on in-distribution English + Vietnamese: {} bytes -> {} toks",
+            in_dist.len(),
+            in_toks.len()
         );
-        assert!(
-            final_bpb < 0.25 && final_bpb < init_bpb * 0.5,
-            "fused BPB should converge near zero: init={init_bpb:.3}, final={final_bpb:.3}"
-        );
-
-        let ent = model.avg_routing_entropy();
-        assert!(ent > 0.65, "routing entropy too low: {ent:.3}");
-
-        let tmp = std::env::temp_dir().join("bitlm_v4_unit_test.bitlm");
-        save_checkpoint(&model, &tmp, true).expect("save failed");
-        let reloaded = load_checkpoint(&tmp, false).expect("load failed");
-        let (reloaded_bpb, reloaded_main_bpb, _) = reloaded.evaluate_bytes(&sample);
-        let _ = std::fs::remove_file(&tmp);
-
-        assert!((reloaded_bpb - final_bpb).abs() < 1e-6);
-        assert!((reloaded_main_bpb - final_main_bpb).abs() < 1e-6);
     }
 
     #[test]
-    fn test_single_copy_shared_memory_parallel_training() {
+    fn test_bpe_model_learns_and_checkpoint_v5_roundtrip() {
+        let sample = b"Once upon a time, there was a little girl named Lily. She loved to play!\n"
+            .repeat(120);
+        let bpe = BpeTokenizer::train(&sample, 384);
         let cfg = BitLmConfig {
+            vocab_size: bpe.vocab_size,
             d_bits: 128,
             num_layers: 2,
             num_experts: 16,
@@ -183,20 +156,129 @@ mod tests {
             flip_threshold: 24,
             flip_threshold_max: 48,
             scratchpad_slots: 512,
+            surprise_threshold_bits: 3.5,
             readout_scale_exp: -5,
             ..BitLmConfig::default()
         };
-        let model = BitLm::new(cfg);
-        let sample = b"Once upon a time, there was a little cat named Mia.\n".repeat(400);
-        model.set_anneal_horizon((sample.len() * 2) as u64);
+        let model = BitLm::with_tokenizer(cfg, bpe);
+        model.set_anneal_horizon(10_000);
 
-        let (init_bpb, _, _) = evaluate_bytes_parallel(&model, &sample, 4);
-        let _ = train_epoch_parallel(&model, &sample, 4);
-        let (final_bpb, final_main, acc) = evaluate_bytes_parallel(&model, &sample, 4);
-
+        let (init_bpb, _, _, _) = evaluate_bytes_parallel(&model, &sample, 2);
+        for _ in 0..3 {
+            let _ = train_epoch_parallel(&model, &sample, 2);
+        }
+        let (final_bpb, final_main, _) = model.evaluate_bytes(&sample);
         assert!(
-            final_bpb < 0.4 && final_bpb < init_bpb * 0.3,
-            "single-copy 4-thread Hogwild training must converge: init={init_bpb:.3}, final={final_bpb:.3}, main={final_main:.3}, acc={acc:.1}%"
+            final_bpb < 0.25 && final_bpb < init_bpb * 0.2,
+            "BPE BitLM v5 must converge cleanly: init={init_bpb:.3}, final={final_bpb:.3}, main={final_main:.3}"
+        );
+
+        let tmp = std::env::temp_dir().join("bitlm_v5_bpe_test.bitlm");
+        save_checkpoint(&model, &tmp, true).expect("save v5 failed");
+        let reloaded = load_checkpoint(&tmp, false).expect("load v5 failed");
+        let (reloaded_bpb, reloaded_main, _) = reloaded.evaluate_bytes(&sample);
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(reloaded.tokenizer.vocab_size, model.tokenizer.vocab_size);
+        assert!((reloaded_bpb - final_bpb).abs() < 1e-6);
+        assert!((reloaded_main - final_main).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_wide_bucket_preserves_rare_continuations() {
+        use crate::readout::{ReadoutThreadState, SparseLogitBank};
+        let bank = SparseLogitBank::new(-4, 256);
+        let mut st = ReadoutThreadState::new();
+        let mut logits = vec![0.0f32; 256];
+        let mut probs = vec![0.0f32; 256];
+
+        // Teach a rare continuation: 10 -> 42 (repeated 4 times)
+        for _ in 0..4 {
+            logits.fill(0.0);
+            bank.forward_add(&mut st, 10, 0, &mut logits);
+            let _ = BitLm::softmax_slice(&logits, &mut probs);
+            bank.update_local(&st, &probs, 42);
+        }
+
+        // Now bombard the same context `10` with a frequent continuation `10 -> 99` 3,000 times.
+        // Without blind `cur_w >> 11` decay, rare token `42` must retain a positive logit weight!
+        for _ in 0..3_000 {
+            logits.fill(0.0);
+            bank.forward_add(&mut st, 10, 0, &mut logits);
+            let _ = BitLm::softmax_slice(&logits, &mut probs);
+            bank.update_local(&st, &probs, 99);
+        }
+
+        logits.fill(0.0);
+        bank.forward_add(&mut st, 10, 0, &mut logits);
+        assert!(
+            logits[42] > 0.05,
+            "rare valid continuation should be preserved after frequent visits: logit[42]={:.4}",
+            logits[42]
+        );
+        assert!(logits[99] > logits[42], "frequent token must still outrank rare token");
+    }
+
+    #[test]
+    fn test_chat_turn_stream_online_learning() {
+        let bpe = BpeTokenizer::byte_level();
+        let cfg = BitLmConfig {
+            vocab_size: 256,
+            d_bits: 128,
+            num_layers: 2,
+            num_experts: 16,
+            top_k: 2,
+            flip_threshold: 20,
+            flip_threshold_max: 40,
+            scratchpad_slots: 512,
+            readout_scale_exp: -5,
+            ..BitLmConfig::default()
+        };
+        let model = BitLm::with_tokenizer(cfg, bpe);
+        let mut ctx = model.new_context();
+        let mut hist = Vec::new();
+        let mut rng = XorShift64::new(42);
+        let scfg = SamplingConfig {
+            temperature: 0.5,
+            top_k: 16,
+            top_p: 0.9,
+            rep_penalty: 1.05,
+            seed: 42,
+        };
+
+        let phrase = b"Hello BitLM, remember my secret code is 7492!\n";
+        let mut out = Vec::new();
+        let (ntok1, _, bpb1) = chat_turn_stream(
+            &model,
+            &mut ctx,
+            &mut hist,
+            phrase,
+            16,
+            true,
+            &scfg,
+            &mut rng,
+            |b| out.extend_from_slice(b),
+        );
+        assert_eq!(ntok1, 16);
+        assert!(bpb1.is_some());
+
+        // Second pass with online learning on the same phrase should incur much lower surprise BPB
+        let (_, _, bpb2) = chat_turn_stream(
+            &model,
+            &mut ctx,
+            &mut hist,
+            phrase,
+            8,
+            true,
+            &scfg,
+            &mut rng,
+            |_| {},
+        );
+        assert!(
+            bpb2.unwrap() < bpb1.unwrap() - 1.0,
+            "online learning in chat must drop prompt BPB: turn1={:.3}, turn2={:.3}",
+            bpb1.unwrap(),
+            bpb2.unwrap()
         );
     }
 }

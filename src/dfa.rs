@@ -1,7 +1,4 @@
-//! Mechanism 1: Zero-RAM On-the-Fly Direct Feedback Alignment (DFA).
-//!
-//! Projects sparse output error directly to every layer and active expert via
-//! sharded `out_head` bit-planes + on-the-fly `XorShift64` register matrices (0 bytes RAM).
+//! Mechanism 1: Zero-RAM On-the-Fly Direct Feedback Alignment (DFA) — Dynamic Vocab Edition.
 
 use std::sync::RwLock;
 
@@ -10,16 +7,17 @@ use crate::rng::XorShift64;
 
 #[derive(Clone, Copy, Debug)]
 pub struct SparseError {
-    pub class_id: u8,
+    pub class_id: u16,
     pub grad: i16,
 }
 
-/// Residual-Aligned Direct Feedback projection reading lock-free/concurrently from sharded `out_head`.
-/// Pure bit-scans + adds (zero multiplications, zero extra RAM).
+/// Residual-Aligned Direct Feedback projection reading concurrently from sharded `out_head`.
+/// Supports arbitrary `vocab_size` (`256` bytes up to `32768` BPE tokens) with 0 extra RAM.
 #[inline]
 pub fn project_residual_dfa_sharded(
     layer: usize,
     out_shards: &[RwLock<TernaryMatrix>],
+    rows_per_shard: usize,
     errors: &[SparseError],
     delta_out: &mut [i32],
 ) {
@@ -31,8 +29,8 @@ pub fn project_residual_dfa_sharded(
             continue;
         }
         let cid = err.class_id as usize;
-        let shard_idx = cid >> 5; // 8 shards of 32 classes
-        let local_row = cid & 31;
+        let shard_idx = cid / rows_per_shard;
+        let local_row = cid % rows_per_shard;
         let guard = out_shards[shard_idx].read().unwrap();
         let nw = guard.num_words;
         let off = local_row * nw;

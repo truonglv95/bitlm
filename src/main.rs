@@ -1,33 +1,38 @@
-//! BitLM v4 CLI: Streaming Multi-Core Training, Scaling Law Logging, Evaluation, Generation, Benchmark.
+//! BitLM v5 CLI: Unified Byte-Level (`256`) + Byte-Level BPE (`4096`) Multi-Core Streaming Engine.
 
 use std::env;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 use std::process;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use bitlm::checkpoint::{load_checkpoint, save_checkpoint};
+use bitlm::rng::XorShift64;
 use bitlm::{
-    BitLm, BitLmConfig, DiskChunkStreamer, SamplingConfig, evaluate_bytes_parallel, generate_bytes,
-    train_chunk_shared, train_epoch_parallel,
+    BitLm, BitLmConfig, BpeTokenizer, DiskChunkStreamer, SamplingConfig, chat_turn_stream,
+    evaluate_bytes_parallel, generate_text, train_chunk_shared, train_epoch_parallel,
 };
 
 fn print_usage() {
     eprintln!(
-        r#"BitLM v4 — Bitwise Local-learning Language Model (Scaling-Ready Single-Copy Shared-Memory Engine)
+        r#"BitLM v5 — Bitwise Local-learning Language Model (Unified Byte + BPE-4K Shared-Memory Engine)
 
 USAGE:
-  bitlm train    --data <TRAIN_TXT> [--val <VAL_TXT>] [--epochs N] [--max-bytes N]
-                 [--threads N] [--chunk-mb 4] [--log-every-mb 0]
+  bitlm train    --data <TRAIN_TXT> [--val <VAL_TXT>] [--vocab 4096] [--bpe-sample-mb 4]
+                 [--epochs 1] [--max-bytes N] [--threads N] [--chunk-mb 4] [--log-every-mb 0]
                  [--d-bits 512] [--layers 3] [--experts 128] [--top-k 2]
-                 [--flip 40] [--flip-max 112] [--readout-scale 0]
+                 [--flip 40] [--flip-max 112] [--readout-scale 1]
                  [--save <FILE.bitlm>] [--resume <FILE.bitlm>] [--sample-prompt <STR>]
                  [--no-dfa] [--no-local-pc] [--no-sparse-readout] [--no-scratchpad] [--no-homeostasis]
   bitlm eval     --load <FILE.bitlm> --data <FILE_TXT> [--max-bytes N] [--threads N]
-  bitlm generate --load <FILE.bitlm> --prompt <STR> [--len 300]
-                 [--temp 0.7] [--top-k 32] [--top-p 0.9] [--seed 12345]
-  bitlm bench    --data <TRAIN_TXT> [--val <VAL_TXT>] [--train-bytes 200000] [--val-bytes 50000]
-                 [--threads 1] [--d-bits 512] [--layers 3] [--experts 128] [--top-k 2]
+  bitlm generate --load <FILE.bitlm> --prompt <STR> [--len 120]
+                 [--temp 0.7] [--top-k 40] [--top-p 0.9] [--rep-penalty 1.08] [--seed 12345]
+  bitlm chat     --load <FILE.bitlm> [--len 100] [--temp 0.7] [--top-k 40] [--top-p 0.9]
+                 [--rep-penalty 1.08] [--online-learn] [--save-on-exit <FILE.bitlm>]
+  bitlm bench    --data <TRAIN_TXT> [--val <VAL_TXT>] [--vocab 4096] [--train-bytes 500000] [--val-bytes 100000]
+                 [--threads 4] [--d-bits 512] [--layers 3] [--experts 128] [--top-k 2]
 "#
     );
 }
@@ -39,6 +44,20 @@ fn next_arg(args: &[String], i: &mut usize, flag: &str) -> String {
         process::exit(1);
     }
     args[*i].clone()
+}
+
+fn read_prefix_bytes(path: &str, max_bytes: usize) -> Vec<u8> {
+    let mut file = File::open(path).unwrap_or_else(|e| {
+        eprintln!("Error opening {path}: {e}");
+        process::exit(1);
+    });
+    let mut buf = vec![0u8; max_bytes];
+    let n = file.read(&mut buf).unwrap_or_else(|e| {
+        eprintln!("Error reading {path}: {e}");
+        process::exit(1);
+    });
+    buf.truncate(n);
+    buf
 }
 
 fn read_bytes_limited(path: &str, max_bytes: Option<usize>) -> Vec<u8> {
@@ -58,11 +77,28 @@ fn read_bytes_limited(path: &str, max_bytes: Option<usize>) -> Vec<u8> {
     data
 }
 
+fn parse_threads(raw: usize) -> usize {
+    if raw == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    } else {
+        raw
+    }
+}
+
 fn print_memory_report(model: &BitLm, threads: usize) {
     let r = model.memory_report();
     let multi_ctx_mb = (r.per_thread_ctx_bytes * threads) as f64 / (1024.0 * 1024.0);
+    let mode_label = if model.tokenizer.is_byte_level() {
+        "Byte-256".to_string()
+    } else {
+        format!("BPE-{}", model.cfg.vocab_size)
+    };
     println!(
-        "Model: d_bits={} | layers={} | experts={} (top_k={}, {:.2}% active) | flip_thr={}..{} | readout_scale={:+}",
+        "Model: vocab={} ({}) | d_bits={} | layers={} | experts={} (top_k={}, {:.2}% active) | flip={}..{} | readout_scale={:+}",
+        model.cfg.vocab_size,
+        mode_label,
         model.cfg.d_bits,
         model.cfg.num_layers,
         model.cfg.num_experts,
@@ -81,9 +117,9 @@ fn print_memory_report(model: &BitLm, threads: usize) {
         model.cfg.use_homeostasis,
     );
     println!(
-        "Params: {:.2}M total ({:.2}K active/byte) | Single-Copy RAM: {:.2} MB infer / {:.2} MB train (weights {:.2} MB, readout {:.2} MB, acc {:.2} MB, {}x ctx {:.2} MB)",
+        "Params: {:.2}M total ({:.2}K active/tok) | Single-Copy RAM: {:.2} MB infer / {:.2} MB train (weights {:.2} MB, readout {:.2} MB, acc {:.2} MB, {}x ctx {:.2} MB)",
         r.total_params as f64 / 1e6,
-        r.active_params_per_byte as f64 / 1e3,
+        r.active_params_per_token as f64 / 1e3,
         r.inference_bytes() as f64 / (1024.0 * 1024.0),
         r.training_bytes() as f64 / (1024.0 * 1024.0),
         r.weight_bytes as f64 / (1024.0 * 1024.0),
@@ -94,27 +130,19 @@ fn print_memory_report(model: &BitLm, threads: usize) {
     );
 }
 
-fn parse_threads(raw: usize) -> usize {
-    if raw == 0 {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-    } else {
-        raw
-    }
-}
-
 fn cmd_train(args: &[String]) {
     let mut data_path = String::new();
     let mut val_path: Option<String> = None;
     let mut save_path: Option<PathBuf> = None;
     let mut resume_path: Option<PathBuf> = None;
     let mut epochs: usize = 1;
-    let mut threads: usize = 0; // default: auto all CPU cores
+    let mut threads: usize = 0;
     let mut chunk_mb: usize = 4;
     let mut log_every_mb: u64 = 0;
+    let mut bpe_sample_mb: usize = 4;
     let mut max_bytes: Option<u64> = None;
     let mut sample_prompt: Option<String> = None;
+    let mut target_vocab: usize = 4096;
     let mut cfg = BitLmConfig::default();
 
     let mut i = 0;
@@ -124,6 +152,8 @@ fn cmd_train(args: &[String]) {
             "--val" => val_path = Some(next_arg(args, &mut i, "--val")),
             "--save" => save_path = Some(PathBuf::from(next_arg(args, &mut i, "--save"))),
             "--resume" => resume_path = Some(PathBuf::from(next_arg(args, &mut i, "--resume"))),
+            "--vocab" => target_vocab = next_arg(args, &mut i, "--vocab").parse().unwrap(),
+            "--bpe-sample-mb" => bpe_sample_mb = next_arg(args, &mut i, "--bpe-sample-mb").parse().unwrap(),
             "--epochs" => epochs = next_arg(args, &mut i, "--epochs").parse().unwrap(),
             "--threads" => threads = parse_threads(next_arg(args, &mut i, "--threads").parse().unwrap()),
             "--chunk-mb" => chunk_mb = next_arg(args, &mut i, "--chunk-mb").parse().unwrap(),
@@ -177,7 +207,27 @@ fn cmd_train(args: &[String]) {
             process::exit(1);
         })
     } else {
-        BitLm::new(cfg)
+        let tokenizer = if target_vocab > 256 {
+            let t0 = Instant::now();
+            let sample = read_prefix_bytes(&data_path, bpe_sample_mb * 1024 * 1024);
+            let bpe = BpeTokenizer::train(&sample, target_vocab);
+            let enc = bpe.encode(&sample[..sample.len().min(200_000)]);
+            let ratio = sample.len().min(200_000) as f64 / enc.len().max(1) as f64;
+            println!(
+                "Trained Byte-Level BPE: vocab={} ({} merges) on {:.2} MB in {:.2}s | compression={:.2} bytes/tok",
+                bpe.vocab_size,
+                bpe.merges.len(),
+                sample.len() as f64 / (1024.0 * 1024.0),
+                t0.elapsed().as_secs_f64(),
+                ratio
+            );
+            // Scale scratchpad surprise threshold smoothly for larger BPE vocab
+            cfg.surprise_threshold_bits = ((bpe.vocab_size as f32).log2() * 0.38).max(2.5);
+            bpe
+        } else {
+            BpeTokenizer::byte_level()
+        };
+        BitLm::with_tokenizer(cfg, tokenizer)
     };
 
     print_memory_report(&model, threads);
@@ -193,62 +243,69 @@ fn cmd_train(args: &[String]) {
             .unwrap_or_default(),
         threads,
     );
-    println!("----------------------------------------------------------------------------------------");
+    println!("----------------------------------------------------------------------------------------------");
 
+    let mut est_bytes_per_tok = 1.0f64;
     if let Some(ref vd) = val_data {
         let t0 = Instant::now();
-        let (vbpb, vmain, vacc) = evaluate_bytes_parallel(&model, vd, threads);
-        let speed = (vd.len() - 1) as f64 / t0.elapsed().as_secs_f64().max(1e-9);
+        let (vbpb, vmain, vacc, vtoks) = evaluate_bytes_parallel(&model, vd, threads);
+        let dt = t0.elapsed().as_secs_f64().max(1e-9);
+        let b_spd = vd.len() as f64 / dt;
+        let t_spd = vtoks as f64 / dt;
+        est_bytes_per_tok = vd.len() as f64 / vtoks.max(1) as f64;
         println!(
-            "Init   | val_bpb={vbpb:.4} (main={vmain:.4}) | acc={vacc:.1}% | eval_speed={speed:.0} B/s"
+            "Init   | val_bpb={vbpb:.4} (main={vmain:.4}) | tok_acc={vacc:.1}% | eval={b_spd:.0} B/s ({t_spd:.0} tok/s, {:.2} B/tok)",
+            est_bytes_per_tok
         );
     }
 
-    model.set_anneal_horizon(total_bytes_per_epoch * epochs as u64);
+    let est_tokens_total = ((total_bytes_per_epoch as f64 / est_bytes_per_tok) * epochs as f64) as u64;
+    model.set_anneal_horizon(est_tokens_total);
 
     let log_interval_bytes = log_every_mb * 1024 * 1024;
     let mut cumulative_bytes: u64 = 0;
+    let mut cumulative_tokens: u64 = 0;
     let mut next_log_at: u64 = log_interval_bytes;
     let global_t0 = Instant::now();
 
     for ep in 1..=epochs {
         model.reset_diagnostics();
         let ep_t0 = Instant::now();
-        let mut ep_bpb = 0.0f64;
+        let mut ep_bits = 0.0f64;
         let mut ep_main = 0.0f64;
         let mut ep_corr = 0u64;
-        let mut ep_steps = 0usize;
+        let mut ep_toks = 0usize;
+        let mut ep_bytes = 0usize;
 
         streamer
             .for_each_chunk(|chunk| {
-                let (sb, sm, c, st) = train_chunk_shared(&model, chunk, threads);
-                ep_bpb += sb;
+                let (sb, sm, c, toks, bytes) = train_chunk_shared(&model, chunk, threads);
+                ep_bits += sb;
                 ep_main += sm;
                 ep_corr += c;
-                ep_steps += st;
-                cumulative_bytes += st as u64;
+                ep_toks += toks;
+                ep_bytes += bytes;
+                cumulative_bytes += bytes as u64;
+                cumulative_tokens += toks as u64;
 
                 if log_interval_bytes > 0 && cumulative_bytes >= next_log_at {
                     while next_log_at <= cumulative_bytes {
                         next_log_at += log_interval_bytes;
                     }
                     let elapsed = global_t0.elapsed().as_secs_f64().max(1e-9);
-                    let avg_spd = cumulative_bytes as f64 / elapsed;
+                    let b_spd = cumulative_bytes as f64 / elapsed;
+                    let t_spd = cumulative_tokens as f64 / elapsed;
                     let mb_done = cumulative_bytes as f64 / (1024.0 * 1024.0);
                     if let Some(ref vd) = val_data {
                         let tv = Instant::now();
-                        let (vbpb, vmain, vacc) = evaluate_bytes_parallel(&model, vd, threads);
-                        let vspd = (vd.len() - 1) as f64 / tv.elapsed().as_secs_f64().max(1e-9);
+                        let (vbpb, vmain, vacc, vtoks) = evaluate_bytes_parallel(&model, vd, threads);
+                        let vdt = tv.elapsed().as_secs_f64().max(1e-9);
+                        let vb_spd = vd.len() as f64 / vdt;
+                        let ppl = 2.0f64.powf(vbpb * (vd.len() as f64 / vtoks.max(1) as f64));
                         println!(
-                            "Scale  | {:>6.1} MB | T={:>3} | speed={avg_spd:.0} B/s | route_H={:.3} | val_bpb={vbpb:.4} (main={vmain:.4}, acc={vacc:.1}%, {vspd:.0} B/s)",
+                            "Scale  | {:>5.1} MB ({:>5.2}M tok) | T={:>3} | {b_spd:.0} B/s ({t_spd:.0} tok/s) | H={:.3} | val_bpb={vbpb:.4} (main={vmain:.4}, PPL={ppl:.1}, acc={vacc:.1}%, {vb_spd:.0} B/s)",
                             mb_done,
-                            model.current_flip_threshold(),
-                            model.avg_routing_entropy(),
-                        );
-                    } else {
-                        println!(
-                            "Scale  | {:>6.1} MB | T={:>3} | speed={avg_spd:.0} B/s | route_H={:.3}",
-                            mb_done,
+                            cumulative_tokens as f64 / 1e6,
                             model.current_flip_threshold(),
                             model.avg_routing_entropy(),
                         );
@@ -261,16 +318,16 @@ fn cmd_train(args: &[String]) {
             });
 
         let dt = ep_t0.elapsed().as_secs_f64().max(1e-9);
-        let speed = ep_steps as f64 / dt;
-        let denom = ep_steps.max(1) as f64;
-        let train_bpb = ep_bpb / denom;
-        let train_main = ep_main / denom;
-        let train_acc = 100.0 * ep_corr as f64 / denom;
+        let b_spd = ep_bytes as f64 / dt;
+        let t_spd = ep_toks as f64 / dt;
+        let train_bpb = ep_bits / ep_bytes.max(1) as f64;
+        let train_main = ep_main / ep_bytes.max(1) as f64;
+        let train_acc = 100.0 * ep_corr as f64 / ep_toks.max(1) as f64;
         let routing_ent = model.avg_routing_entropy();
         let min_exp = model.min_active_experts();
 
         let mut line = format!(
-            "Ep {:>2}  | T={:>3} | train_bpb={train_bpb:.4} (main={train_main:.4}, acc={train_acc:.1}%) | speed={speed:.0} B/s | route_H={routing_ent:.3} ({min_exp}/{})",
+            "Ep {:>2}  | T={:>3} | train_bpb={train_bpb:.4} (main={train_main:.4}, acc={train_acc:.1}%) | {b_spd:.0} B/s ({t_spd:.0} tok/s) | H={routing_ent:.3} ({min_exp}/{})",
             ep,
             model.current_flip_threshold(),
             model.cfg.num_experts
@@ -278,10 +335,12 @@ fn cmd_train(args: &[String]) {
 
         if let Some(ref vd) = val_data {
             let tv = Instant::now();
-            let (vbpb, vmain, vacc) = evaluate_bytes_parallel(&model, vd, threads);
-            let vspeed = (vd.len() - 1) as f64 / tv.elapsed().as_secs_f64().max(1e-9);
+            let (vbpb, vmain, vacc, vtoks) = evaluate_bytes_parallel(&model, vd, threads);
+            let vdt = tv.elapsed().as_secs_f64().max(1e-9);
+            let vb_spd = vd.len() as f64 / vdt;
+            let ppl = 2.0f64.powf(vbpb * (vd.len() as f64 / vtoks.max(1) as f64));
             line.push_str(&format!(
-                " | val_bpb={vbpb:.4} (main={vmain:.4}, acc={vacc:.1}%, {vspeed:.0} B/s)"
+                " | val_bpb={vbpb:.4} (main={vmain:.4}, PPL={ppl:.1}, acc={vacc:.1}%, {vb_spd:.0} B/s)"
             ));
         }
         println!("{line}");
@@ -293,7 +352,7 @@ fn cmd_train(args: &[String]) {
             process::exit(1);
         });
         println!(
-            "Saved checkpoint -> {} ({:.2} MB, with i8 accumulators)",
+            "Saved checkpoint -> {} ({:.2} MB, with embedded BPE + i8 accumulators)",
             sp.display(),
             bytes as f64 / (1024.0 * 1024.0)
         );
@@ -301,14 +360,18 @@ fn cmd_train(args: &[String]) {
 
     if let Some(ref prompt) = sample_prompt {
         let sample_cfg = SamplingConfig {
-            temperature: 0.68,
-            top_k: 28,
+            temperature: 0.72,
+            top_k: 40,
             top_p: 0.9,
+            rep_penalty: 1.08,
             seed: 2026,
         };
-        let generated = generate_bytes(&model, prompt.as_bytes(), 340, &sample_cfg);
+        let gen_tokens = if model.tokenizer.is_byte_level() { 340 } else { 110 };
+        let (generated, ntok) = generate_text(&model, prompt.as_bytes(), gen_tokens, &sample_cfg);
         println!(
-            "\n--- Sample Generation ---\n{}\n-------------------------",
+            "\n--- Sample Generation ({} tokens / {} bytes) ---\n{}\n--------------------------------------------------",
+            ntok,
+            generated.len(),
             String::from_utf8_lossy(&generated)
         );
     }
@@ -338,7 +401,6 @@ fn cmd_eval(args: &[String]) {
     if threads == 0 {
         threads = parse_threads(0);
     }
-
     if load_path.is_empty() || data_path.is_empty() {
         eprintln!("Error: --load and --data are required");
         process::exit(1);
@@ -352,12 +414,15 @@ fn cmd_eval(args: &[String]) {
 
     print_memory_report(&model, threads);
     let t0 = Instant::now();
-    let (bpb, main_bpb, acc) = evaluate_bytes_parallel(&model, &data, threads);
-    let dt = t0.elapsed().as_secs_f64();
-    let speed = (data.len() - 1) as f64 / dt.max(1e-9);
+    let (bpb, main_bpb, acc, toks) = evaluate_bytes_parallel(&model, &data, threads);
+    let dt = t0.elapsed().as_secs_f64().max(1e-9);
+    let b_spd = data.len() as f64 / dt;
+    let t_spd = toks as f64 / dt;
+    let ppl = 2.0f64.powf(bpb * (data.len() as f64 / toks.max(1) as f64));
     println!(
-        "Eval ({} bytes, {} threads in {:.2}s): bpb={bpb:.4} | backbone_bpb={main_bpb:.4} | top1_acc={acc:.2}% | speed={speed:.0} B/s",
+        "Eval ({} bytes / {} tok, {} threads in {:.2}s): bpb={bpb:.4} | main_bpb={main_bpb:.4} | PPL={ppl:.2} | tok_acc={acc:.2}% | speed={b_spd:.0} B/s ({t_spd:.0} tok/s)",
         data.len(),
+        toks,
         threads,
         dt
     );
@@ -366,7 +431,7 @@ fn cmd_eval(args: &[String]) {
 fn cmd_generate(args: &[String]) {
     let mut load_path = String::new();
     let mut prompt = String::from("Once upon a time");
-    let mut len: usize = 300;
+    let mut len: usize = 120;
     let mut scfg = SamplingConfig::default();
 
     let mut i = 0;
@@ -378,6 +443,7 @@ fn cmd_generate(args: &[String]) {
             "--temp" => scfg.temperature = next_arg(args, &mut i, "--temp").parse().unwrap(),
             "--top-k" => scfg.top_k = next_arg(args, &mut i, "--top-k").parse().unwrap(),
             "--top-p" => scfg.top_p = next_arg(args, &mut i, "--top-p").parse().unwrap(),
+            "--rep-penalty" => scfg.rep_penalty = next_arg(args, &mut i, "--rep-penalty").parse().unwrap(),
             "--seed" => scfg.seed = next_arg(args, &mut i, "--seed").parse().unwrap(),
             other => {
                 eprintln!("Unknown flag: {other}");
@@ -397,23 +463,278 @@ fn cmd_generate(args: &[String]) {
         process::exit(1);
     });
     let t0 = Instant::now();
-    let out = generate_bytes(&model, prompt.as_bytes(), len, &scfg);
-    let dt = t0.elapsed().as_secs_f64();
+    let (out, ntok) = generate_text(&model, prompt.as_bytes(), len, &scfg);
+    let dt = t0.elapsed().as_secs_f64().max(1e-9);
     println!("{}", String::from_utf8_lossy(&out));
     eprintln!(
-        "\n[Generated {} bytes in {:.3}s = {:.0} B/s]",
-        len,
+        "\n[Generated {} tokens ({} bytes) in {:.3}s = {:.0} tok/s ({:.0} B/s)]",
+        ntok,
+        out.len().saturating_sub(prompt.len()),
         dt,
-        len as f64 / dt.max(1e-9)
+        ntok as f64 / dt,
+        out.len().saturating_sub(prompt.len()) as f64 / dt
     );
+}
+
+fn cmd_chat(args: &[String]) {
+    let mut load_path = String::new();
+    let mut save_on_exit: Option<PathBuf> = None;
+    let mut max_len: usize = 100;
+    let mut online_learn = false;
+    let mut scfg = SamplingConfig::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--load" => load_path = next_arg(args, &mut i, "--load"),
+            "--len" => max_len = next_arg(args, &mut i, "--len").parse().unwrap(),
+            "--temp" => scfg.temperature = next_arg(args, &mut i, "--temp").parse().unwrap(),
+            "--top-k" => scfg.top_k = next_arg(args, &mut i, "--top-k").parse().unwrap(),
+            "--top-p" => scfg.top_p = next_arg(args, &mut i, "--top-p").parse().unwrap(),
+            "--rep-penalty" => {
+                scfg.rep_penalty = next_arg(args, &mut i, "--rep-penalty").parse().unwrap()
+            }
+            "--seed" => scfg.seed = next_arg(args, &mut i, "--seed").parse().unwrap(),
+            "--online-learn" => online_learn = true,
+            "--save-on-exit" => {
+                save_on_exit = Some(PathBuf::from(next_arg(args, &mut i, "--save-on-exit")))
+            }
+            other => {
+                eprintln!("Unknown flag: {other}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+
+    if load_path.is_empty() {
+        eprintln!("Error: --load is required for `bitlm chat`");
+        print_usage();
+        process::exit(1);
+    }
+
+    let t_load = Instant::now();
+    // Always load with accumulators if `--online-learn` is requested (or user can toggle `/learn on`
+    // only when accumulators are loaded).
+    let model = load_checkpoint(&load_path, online_learn).unwrap_or_else(|e| {
+        eprintln!("Failed to load checkpoint {load_path}: {e}");
+        process::exit(1);
+    });
+    println!(
+        "=== BitLM Interactive Chat (loaded {} in {:.2}s) ===",
+        load_path,
+        t_load.elapsed().as_secs_f64()
+    );
+    print_memory_report(&model, 1);
+    println!(
+        "Mode: O(1) persistent Matrix State S_t + Scratchpad | online_learn={} | len={} | temp={:.2}",
+        if online_learn { "ON" } else { "OFF" },
+        max_len,
+        scfg.temperature
+    );
+    println!(
+        "Commands: /reset, /learn on|off, /temp <f>, /len <n>, /save <file.bitlm>, /stats, /help, /quit\n"
+    );
+
+    let mut ctx = model.new_context();
+    let mut recent_history: Vec<u16> = Vec::with_capacity(64);
+    let mut rng = XorShift64::new(scfg.seed);
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+
+    loop {
+        print!("you> ");
+        let _ = stdout.flush();
+
+        let mut line = String::new();
+        match stdin.lock().read_line(&mut line) {
+            Ok(0) => break, // EOF
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("Read error: {e}");
+                break;
+            }
+        }
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if trimmed.starts_with('/') {
+            let parts: Vec<&str> = trimmed.split_whitespace().collect();
+            match parts[0] {
+                "/quit" | "/exit" => break,
+                "/reset" => {
+                    ctx.reset();
+                    recent_history.clear();
+                    println!("[State S_t and Scratchpad reset cleanly.]");
+                }
+                "/learn" => {
+                    if parts.len() >= 2 {
+                        match parts[1] {
+                            "on" => {
+                                if !model.cfg.trainable {
+                                    println!("[Note: checkpoint loaded in inference-only mode; restart with --online-learn to update ternary i8 accumulators, or readout bank will still adapt live!]");
+                                }
+                                online_learn = true;
+                                println!("[Online learning: ON]");
+                            }
+                            "off" => {
+                                online_learn = false;
+                                println!("[Online learning: OFF]");
+                            }
+                            _ => println!("Usage: /learn on|off"),
+                        }
+                    } else {
+                        println!(
+                            "[Online learning is currently {}]",
+                            if online_learn { "ON" } else { "OFF" }
+                        );
+                    }
+                }
+                "/temp" => {
+                    if let Some(Ok(v)) = parts.get(1).map(|s| s.parse::<f32>()) {
+                        scfg.temperature = v.max(0.0);
+                        println!("[Temperature set to {:.2}]", scfg.temperature);
+                    } else {
+                        println!("Usage: /temp <float> (e.g. /temp 0.7)");
+                    }
+                }
+                "/len" => {
+                    if let Some(Ok(v)) = parts.get(1).map(|s| s.parse::<usize>()) {
+                        max_len = v.clamp(1, 2048);
+                        println!("[Generation length set to {} tokens]", max_len);
+                    } else {
+                        println!("Usage: /len <int> (e.g. /len 120)");
+                    }
+                }
+                "/save" => {
+                    if let Some(path) = parts.get(1) {
+                        match save_checkpoint(&model, path, model.cfg.trainable) {
+                            Ok(bytes) => println!(
+                                "[Saved checkpoint -> {} ({:.2} MB)]",
+                                path,
+                                bytes as f64 / (1024.0 * 1024.0)
+                            ),
+                            Err(e) => eprintln!("[Save failed: {e}]"),
+                        }
+                    } else {
+                        println!("Usage: /save <path.bitlm>");
+                    }
+                }
+                "/stats" => {
+                    let r = model.memory_report();
+                    println!(
+                        "[Stats] steps={} | flip_T={} | scratchpad_writes={} hits={} | route_H={:.3} | RAM={:.2} MB ({})",
+                        model.total_steps.load(Ordering::Relaxed),
+                        model.current_flip_threshold(),
+                        ctx.scratchpad.total_writes,
+                        ctx.scratchpad.total_hits,
+                        model.avg_routing_entropy(),
+                        if model.cfg.trainable {
+                            r.training_bytes() as f64 / (1024.0 * 1024.0)
+                        } else {
+                            r.inference_bytes() as f64 / (1024.0 * 1024.0)
+                        },
+                        if model.cfg.trainable { "train" } else { "infer" }
+                    );
+                }
+                "/help" => {
+                    println!(
+                        "Commands:\n  /reset          Clear recurrent Matrix State S_t & Scratchpad\n  /learn on|off   Toggle live zero-backprop online learning on your prompts\n  /temp <float>   Adjust sampling temperature (0.0 = greedy, 0.7 = balanced)\n  /len <int>      Set max generated tokens per turn\n  /save <file>    Save current (online-adapted) weights to .bitlm\n  /stats          Show live memory, scratchpad, and routing stats\n  /quit           Exit chat"
+                    );
+                }
+                other => println!("Unknown command: {other} (try /help)"),
+            }
+            continue;
+        }
+
+        print!("bitlm> ");
+        let _ = stdout.flush();
+
+        // In GPT-2-style BPE, leading spaces belong to the NEXT token (" the", " smiled"),
+        // so pass the trimmed prompt directly without appending an orphan trailing space!
+        let prompt_bytes = trimmed.as_bytes();
+
+        let t0 = Instant::now();
+        let mut utf8_pending: Vec<u8> = Vec::new();
+        let (ntok, nbytes, prompt_bpb) = chat_turn_stream(
+            &model,
+            &mut ctx,
+            &mut recent_history,
+            &prompt_bytes,
+            max_len,
+            online_learn,
+            &scfg,
+            &mut rng,
+            |chunk| {
+                utf8_pending.extend_from_slice(chunk);
+                match std::str::from_utf8(&utf8_pending) {
+                    Ok(valid) => {
+                        print!("{valid}");
+                        let _ = stdout.flush();
+                        utf8_pending.clear();
+                    }
+                    Err(e) => {
+                        let valid_up_to = e.valid_up_to();
+                        if valid_up_to > 0 {
+                            if let Ok(valid) = std::str::from_utf8(&utf8_pending[..valid_up_to]) {
+                                print!("{valid}");
+                                let _ = stdout.flush();
+                            }
+                            utf8_pending.drain(..valid_up_to);
+                        }
+                        if e.error_len().is_some() {
+                            // Truly invalid byte sequence; flush lossily and clear
+                            print!("{}", String::from_utf8_lossy(&utf8_pending));
+                            let _ = stdout.flush();
+                            utf8_pending.clear();
+                        }
+                    }
+                }
+            },
+        );
+        if !utf8_pending.is_empty() {
+            print!("{}", String::from_utf8_lossy(&utf8_pending));
+        }
+
+        let dt = t0.elapsed().as_secs_f64().max(1e-9);
+        let bpb_str = prompt_bpb
+            .map(|b| format!(" | prompt_bpb={b:.2}"))
+            .unwrap_or_default();
+        println!(
+            "\n  [{} tok / {} B in {:.3}s = {:.0} tok/s ({:.0} B/s){}{}]\n",
+            ntok,
+            nbytes,
+            dt,
+            ntok as f64 / dt,
+            nbytes as f64 / dt,
+            bpb_str,
+            if online_learn { " | LEARNED" } else { "" }
+        );
+    }
+
+    if let Some(ref sp) = save_on_exit {
+        match save_checkpoint(&model, sp, model.cfg.trainable) {
+            Ok(bytes) => println!(
+                "Saved online-adapted checkpoint -> {} ({:.2} MB)",
+                sp.display(),
+                bytes as f64 / (1024.0 * 1024.0)
+            ),
+            Err(e) => eprintln!("Failed to save checkpoint on exit: {e}"),
+        }
+    }
+    println!("Bye!");
 }
 
 fn cmd_bench(args: &[String]) {
     let mut data_path = String::new();
     let mut val_path: Option<String> = None;
-    let mut train_bytes: usize = 200_000;
-    let mut val_bytes: usize = 50_000;
-    let mut threads: usize = 1;
+    let mut train_bytes: usize = 500_000;
+    let mut val_bytes: usize = 100_000;
+    let mut threads: usize = 4;
+    let mut target_vocab: usize = 4096;
     let mut base_cfg = BitLmConfig::default();
 
     let mut i = 0;
@@ -421,6 +742,7 @@ fn cmd_bench(args: &[String]) {
         match args[i].as_str() {
             "--data" => data_path = next_arg(args, &mut i, "--data"),
             "--val" => val_path = Some(next_arg(args, &mut i, "--val")),
+            "--vocab" => target_vocab = next_arg(args, &mut i, "--vocab").parse().unwrap(),
             "--train-bytes" => train_bytes = next_arg(args, &mut i, "--train-bytes").parse().unwrap(),
             "--val-bytes" => val_bytes = next_arg(args, &mut i, "--val-bytes").parse().unwrap(),
             "--threads" => threads = parse_threads(next_arg(args, &mut i, "--threads").parse().unwrap()),
@@ -449,44 +771,52 @@ fn cmd_bench(args: &[String]) {
         train_data[start..].to_vec()
     };
 
-    println!("=== BitLM v4 Scientific Ablation & Speed Benchmark ({threads} thread(s)) ===");
+    let bpe = if target_vocab > 256 {
+        BpeTokenizer::train(&train_data, target_vocab)
+    } else {
+        BpeTokenizer::byte_level()
+    };
+
+    println!(
+        "=== BitLM v5 Byte vs BPE-{} Benchmark ({threads} thread(s)) ===",
+        bpe.vocab_size
+    );
     println!("train={} bytes | val={} bytes\n", train_data.len(), val_data.len());
 
-    let variants: [(&str, bool, bool, bool, bool, bool); 4] = [
-        ("Full BitLM v4 (Delta+4way+SP+Homeo)", true, true, true, true, true),
-        ("BitLM v4 No Scratchpad (Learned Only)", true, true, true, false, true),
-        ("BitLM v4 No SparseReadout", true, true, false, true, true),
-        ("BitLM v4 No Homeostasis", true, true, true, true, false),
+    let variants: [(&str, bool); 2] = [
+        ("BitLM v5 Byte-256 (Baseline)", false),
+        ("BitLM v5 BPE-Token (4x Horizon)", true),
     ];
 
     println!(
-        "{:<40} | {:>8} | {:>8} | {:>7} | {:>9} | {:>9} | {:>7}",
-        "Variant", "Val BPB", "Main BPB", "Acc %", "Train B/s", "Infer B/s", "Route H"
+        "{:<34} | {:>8} | {:>8} | {:>10} | {:>10} | {:>7}",
+        "Mode", "Val BPB", "Main BPB", "Train B/s", "Infer B/s", "Route H"
     );
-    println!("{}", "-".repeat(104));
+    println!("{}", "-".repeat(92));
 
-    for (name, use_dfa, use_pc, use_sr, use_sp, use_homeo) in variants {
+    for (name, use_bpe) in variants {
+        let tok = if use_bpe {
+            bpe.clone()
+        } else {
+            BpeTokenizer::byte_level()
+        };
         let mut cfg = base_cfg.clone();
-        cfg.use_dfa = use_dfa;
-        cfg.use_local_pc = use_pc;
-        cfg.use_sparse_readout = use_sr;
-        cfg.use_scratchpad = use_sp;
-        cfg.use_homeostasis = use_homeo;
+        cfg.surprise_threshold_bits = ((tok.vocab_size as f32).log2() * 0.38).max(2.5);
+        let model = BitLm::with_tokenizer(cfg, tok);
+        model.set_anneal_horizon(train_data.len() as u64);
 
-        let model = BitLm::new(cfg);
-        model.set_anneal_horizon((train_data.len() - 1) as u64);
         let t_tr = Instant::now();
-        let (_, _, _, steps) = train_epoch_parallel(&model, &train_data, threads);
-        let tr_speed = steps as f64 / t_tr.elapsed().as_secs_f64().max(1e-9);
+        let (_, _, _, _, bytes_tr) = train_epoch_parallel(&model, &train_data, threads);
+        let tr_speed = bytes_tr as f64 / t_tr.elapsed().as_secs_f64().max(1e-9);
         let route_h = model.avg_routing_entropy();
 
         let t_ev = Instant::now();
-        let (vbpb, vmain, vacc) = evaluate_bytes_parallel(&model, &val_data, threads);
-        let ev_speed = (val_data.len() - 1) as f64 / t_ev.elapsed().as_secs_f64().max(1e-9);
+        let (vbpb, vmain, _, _) = evaluate_bytes_parallel(&model, &val_data, threads);
+        let ev_speed = val_data.len() as f64 / t_ev.elapsed().as_secs_f64().max(1e-9);
 
         println!(
-            "{:<40} | {:>8.4} | {:>8.4} | {:>6.2}% | {:>9.0} | {:>9.0} | {:>7.3}",
-            name, vbpb, vmain, vacc, tr_speed, ev_speed, route_h
+            "{:<34} | {:>8.4} | {:>8.4} | {:>10.0} | {:>10.0} | {:>7.3}",
+            name, vbpb, vmain, tr_speed, ev_speed, route_h
         );
     }
 }
@@ -502,6 +832,7 @@ fn main() {
         "train" => cmd_train(&args[2..]),
         "eval" => cmd_eval(&args[2..]),
         "generate" => cmd_generate(&args[2..]),
+        "chat" => cmd_chat(&args[2..]),
         "bench" => cmd_bench(&args[2..]),
         "-h" | "--help" | "help" => print_usage(),
         cmd => {
