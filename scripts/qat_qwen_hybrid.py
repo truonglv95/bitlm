@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import gc
+import inspect
 import json
 import math
 import os
@@ -418,10 +419,17 @@ def build_hybrid_qat_corpus(tokenizer, max_len: int = 224) -> List[Tuple[List[in
 # 4. Official Benchmark Evaluation (on the True 1.58-bit Quantized Qwen2.5-0.5B!)
 # ==============================================================================
 
+def _set_train_mode(model: nn.Module, mode: bool) -> None:
+    """Switches training/eval mode using `nn.Module.train` directly so `transformers` 5.x's
+    `PreTrainedModel.train()` cannot auto-trigger Triton-based Hub kernels (e.g. liger-kernels)
+    on Windows or override our custom 1.58-bit BitLinearQAT layers."""
+    nn.Module.train(model, mode)
+
+
 @torch.no_grad()
 def hf_generate_batch(model, tokenizer, prompts: List[str], device: torch.device, max_new: int = 24, batch_size: int = 1) -> List[str]:
     """Unpadded single-item generation on MPS (100% immune to MPS SDPA left-padding bugs)."""
-    model.eval()
+    _set_train_mode(model, False)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
     outs: List[str] = []
@@ -447,7 +455,7 @@ def hf_generate_batch(model, tokenizer, prompts: List[str], device: torch.device
 @torch.no_grad()
 def hf_score_mc_batch(model, tokenizer, items: List[Tuple[str, List[str]]], device: torch.device, batch_items: int = 1) -> List[List[float]]:
     """Unpadded exact length-normalized log-likelihood per choice (zero MPS padding bugs, < 100 MB peak RAM!)."""
-    model.eval()
+    _set_train_mode(model, False)
     all_out: List[List[float]] = []
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
     for prompt, choices in items:
@@ -480,8 +488,12 @@ def evaluate_all_benchmarks(model, tokenizer, device: torch.device, tag: str) ->
     print(f"==========================================================================================")
 
     # 1. NIAH 32K End-to-End (Kanerva SDM 0-MatMul -> 1.58-bit Qwen2.5-0.5B exact generation!)
-    with open("data/vi_wiki/train.txt", "r", encoding="utf-8") as f:
-        wiki_sents = [s.strip() + "." for s in f.read().replace("\n", ".").split(".") if 45 <= len(s.strip()) <= 200 and not s.strip().startswith("=")]
+    if os.path.exists("data/vi_wiki/train.txt"):
+        with open("data/vi_wiki/train.txt", "r", encoding="utf-8") as f:
+            wiki_sents = [s.strip() + "." for s in f.read().replace("\n", ".").split(".") if 45 <= len(s.strip()) <= 200 and not s.strip().startswith("=")]
+    else:
+        vq_src = load_jsonl(f"{BENCH_DIR}/viquad_validation.jsonl")
+        wiki_sents = [s.strip() + "." for r in vq_src for s in r["context"].replace("\n", ".").split(".") if 45 <= len(s.strip()) <= 200]
     rng = random.Random(2026)
     # Build 1 shared 32,768-token haystack index once, then test 15 random needle depths (10x faster!)
     base_doc = [wiki_sents[i % len(wiki_sents)] for i in range(1365)]
@@ -809,6 +821,35 @@ def load_portable_checkpoint(
     return step, best_loss, data_cursor
 
 
+def _load_hf_causal_lm(hf_model: str, dtype: torch.dtype, attn_impl: str) -> nn.Module:
+    """Loads AutoModelForCausalLM safely across transformers 4.x and 5.x, disabling
+    Hub auto-kernels (e.g. Triton-based liger-kernels that crash on Windows and would
+    override our custom BitLinearQAT layers)."""
+    from transformers import PreTrainedModel
+
+    params = inspect.signature(PreTrainedModel.from_pretrained).parameters
+    kwargs = {"attn_implementation": attn_impl}
+    if "dtype" in params:
+        kwargs["dtype"] = dtype
+    else:
+        kwargs["torch_dtype"] = dtype
+    if "use_kernels" in params or hasattr(PreTrainedModel, "set_use_kernels"):
+        kwargs["use_kernels"] = False
+
+    try:
+        model = AutoModelForCausalLM.from_pretrained(hf_model, **kwargs)
+    except TypeError:
+        kwargs.pop("use_kernels", None)
+        model = AutoModelForCausalLM.from_pretrained(hf_model, **kwargs)
+
+    if hasattr(model, "set_use_kernels"):
+        try:
+            model.set_use_kernels(False)
+        except Exception:
+            pass
+    return model
+
+
 # ==============================================================================
 # 6. Main Resumable QAT Pipeline (with Ctrl+C Safe Save + HF Hub Sync + Optional KL)
 # ==============================================================================
@@ -862,15 +903,15 @@ def main() -> None:
 
     t0 = time.perf_counter()
     tokenizer = AutoTokenizer.from_pretrained(args.hf_model)
-    model = AutoModelForCausalLM.from_pretrained(args.hf_model, torch_dtype=dtype, attn_implementation=attn_impl).to(device)
+    model = _load_hf_causal_lm(args.hf_model, dtype=dtype, attn_impl=attn_impl).to(device)
     print(f"Loaded pretrained model in {time.perf_counter() - t0:.1f}s ({sum(p.numel() for p in model.parameters())/1e6:.1f}M params)")
 
     # Optional frozen FP16/BF16 teacher for KL distillation (BitDistill recipe!)
     teacher_model = None
     if args.kl_weight > 0.0:
         t_dtype = torch.bfloat16 if device.type == "cuda" else torch.float16
-        teacher_model = AutoModelForCausalLM.from_pretrained(args.hf_model, torch_dtype=t_dtype, attn_implementation=attn_impl).to(device)
-        teacher_model.eval()
+        teacher_model = _load_hf_causal_lm(args.hf_model, dtype=t_dtype, attn_impl=attn_impl).to(device)
+        _set_train_mode(teacher_model, False)
         for p in teacher_model.parameters():
             p.requires_grad_(False)
         print(f"Loaded frozen teacher for Top-32 KL distillation (kl_weight={args.kl_weight}, dtype={t_dtype}).")
@@ -937,7 +978,7 @@ def main() -> None:
     run_cnt = 0
     last_loss = best_loss if math.isfinite(best_loss) else 10.0
     current_step = start_step
-    model.train()
+    _set_train_mode(model, True)
 
     for step in range(start_step + 1, args.steps + 1):
         current_step = step
@@ -1059,7 +1100,7 @@ def main() -> None:
     BitLinearQAT.quant_lambda = 1.0
     model.gradient_checkpointing_disable()
     model.config.use_cache = True
-    model.eval()
+    _set_train_mode(model, False)
 
     if args.export:
         t_exp = time.perf_counter()
