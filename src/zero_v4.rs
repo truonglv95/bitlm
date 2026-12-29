@@ -242,6 +242,83 @@ impl Zero3Brain {
         cands
     }
 
+    /// Convenience natural-language query into the Delta-Varint exact inverted index (`0` MatMul, `< 1 ms`).
+    /// Uses true bigram IDF + top-40 on-disk fingerprint re-ranking so multi-concept matches
+    /// (e.g. BOTH "thu do" AND "viet nam") decisively beat single-phrase stub matches!
+    pub fn query_text(&self, text: &str, top_m: usize) -> Vec<(u32, i32)> {
+        let ws = folded_tokens(text);
+        if ws.is_empty() {
+            return Vec::new();
+        }
+        let mut q_unis: Vec<(u32, i32)> = Vec::with_capacity(16);
+        let mut seen_u: HashSet<u32> = HashSet::new();
+        for w in &ws {
+            let h = uni32(w);
+            if seen_u.insert(h) && !self.is_stop32(h) {
+                q_unis.push((h, self.idf32(h)));
+            }
+        }
+        if q_unis.is_empty() {
+            for w in &ws {
+                let h = uni32(w);
+                if seen_u.insert(h) {
+                    q_unis.push((h, self.idf32(h).max(1)));
+                }
+            }
+        }
+        let mut q_bis: Vec<(u32, i32)> = Vec::with_capacity(14);
+        let mut seen_b: HashSet<u32> = HashSet::new();
+        for p in ws.windows(2) {
+            let bh = bi32(&p[0], &p[1]);
+            if seen_b.insert(bh) && self.df.contains_key(&bh) {
+                let b_idf = self.idf32(bh);
+                if b_idf >= 3 {
+                    q_bis.push((bh, b_idf));
+                }
+            }
+        }
+
+        let mut weighted: Vec<(u32, i32)> = Vec::with_capacity(q_unis.len() + q_bis.len());
+        for &(h, idf) in &q_unis {
+            weighted.push((h, idf * 2));
+        }
+        for &(bh, b_idf) in &q_bis {
+            weighted.push((bh, b_idf * 4));
+        }
+        let raw_cands = self.query_exact_weighted(&weighted, (top_m * 16).max(40));
+        if raw_cands.is_empty() {
+            return Vec::new();
+        }
+
+        // Re-rank top candidates by distinct concept coverage using paged on-disk fingerprints!
+        let mut rescored: Vec<(u32, i32)> = Vec::with_capacity(raw_cands.len());
+        for (did, base_sc) in raw_cands {
+            let (dus, dbs) = self.fetch_doc_fingerprint(did);
+            let mut u_hits = 0i32;
+            let mut u_idf_sum = 0i32;
+            for &(h, idf) in &q_unis {
+                if dus.binary_search(&h).is_ok() {
+                    u_hits += 1;
+                    u_idf_sum += idf;
+                }
+            }
+            let mut b_hits = 0i32;
+            let mut b_idf_sum = 0i32;
+            for &(bh, b_idf) in &q_bis {
+                if dbs.binary_search(&bh).is_ok() {
+                    b_hits += 1;
+                    b_idf_sum += b_idf;
+                }
+            }
+            let coverage_bonus = u_hits * u_hits * 18 + b_hits * b_hits * 40;
+            let total = base_sc + u_idf_sum * 4 + b_idf_sum * 8 + coverage_bonus;
+            rescored.push((did, total));
+        }
+        rescored.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        rescored.truncate(top_m);
+        rescored
+    }
+
     /// Streams up to `max_docs` lines from `corpus_path` across `threads` CPU cores, writes a
     /// compact Delta-Varint `.zero3` binary brain directly to `out_path`, and opens it for paged queries!
     pub fn build_streaming_and_open(

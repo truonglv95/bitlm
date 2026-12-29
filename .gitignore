@@ -5,6 +5,7 @@
 *.bitnet
 *.zero2
 *.zero3
+*.unified
 *.safetensors
 *.pt
 *.tmp

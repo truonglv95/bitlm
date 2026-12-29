@@ -63,6 +63,14 @@ USAGE:
   bitlm zero-wht-scale-test [--wiki-train data/vi_wiki/train.txt] [--wiki-val data/vi_wiki/val.txt] [--threads 0]
   bitlm zero-wht-delta-test [--wiki-train data/vi_wiki/train.txt] [--wiki-val data/vi_wiki/val.txt] [--threads 0]
   bitlm zero-wht-unified-test [--wiki-train data/vi_wiki/train.txt] [--wiki-val data/vi_wiki/val.txt] [--threads 0]
+  bitlm unified-train  --data <FILES_OR_DIR> [--val data/vi_wiki/val.txt] [--mem-sft data/vi_sft/train.txt]
+                       [--mem-mix 0.12] [--dim 512] [--layers 2] [--vocab 4096] [--tokens 50000000]
+                       [--stage-tokens 5000000] [--lr-start 0.006] [--lr-end 0.0005] [--wd 1e-5]
+                       [--skip-thr 0.70] [--threads 0] [--save checkpoints/bitlm.unified]
+                       [--resume checkpoints/bitlm.unified]
+  bitlm unified-chat   --load <FILE.unified> [--zero3 data/zero_pretrain/vi_large.zero3]
+                       [--zero3-corpus data/zero_pretrain/vi_large.txt] [--doc <DOC.txt>]
+                       [--top-mem 2] [--len 80] [--temp 0.45] [--fw] [--raw] [--prompt <STR>]
   bitlm hybrid-chat    --load <FILE.bitnet> [--doc <DOC.txt>] [--len 120] [--temp 0.2] [--threads 4]
 "#
     );
@@ -2447,6 +2455,144 @@ fn cmd_zero_wht_unified_test(args: &[String]) {
     );
 }
 
+fn cmd_unified_train(args: &[String]) {
+    let mut data_paths: Vec<String> = Vec::new();
+    let mut val_path: Option<String> = Some("data/vi_wiki/val.txt".to_string());
+    let mut mem_sft_path: Option<String> = None;
+    let mut mem_mix: f32 = 0.12;
+    let mut dim: usize = 512;
+    let mut n_layers: usize = 2;
+    let mut vocab_size: usize = 4096;
+    let mut seed: u64 = 2026;
+    let mut target_tokens: u64 = 50_000_000;
+    let mut stage_tokens: u64 = 5_000_000;
+    let mut lr_start: f32 = 0.006;
+    let mut lr_end: f32 = 0.0005;
+    let mut wd: f32 = 1e-5;
+    let mut skip_thr: f32 = 0.70;
+    let mut threads: usize = 0;
+    let mut save_path = "checkpoints/bitlm_unified.unified".to_string();
+    let mut resume_path: Option<String> = None;
+    let mut filter_bot_stubs: bool = true;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data" => data_paths.push(next_arg(args, &mut i, "--data")),
+            "--val" => {
+                let v = next_arg(args, &mut i, "--val");
+                val_path = if v == "none" || v.is_empty() { None } else { Some(v) };
+            }
+            "--mem-sft" => mem_sft_path = Some(next_arg(args, &mut i, "--mem-sft")),
+            "--mem-mix" => mem_mix = next_arg(args, &mut i, "--mem-mix").parse().unwrap_or(0.12),
+            "--dim" => dim = next_arg(args, &mut i, "--dim").parse().unwrap_or(512),
+            "--layers" => n_layers = next_arg(args, &mut i, "--layers").parse().unwrap_or(2),
+            "--vocab" => vocab_size = next_arg(args, &mut i, "--vocab").parse().unwrap_or(4096),
+            "--seed" => seed = next_arg(args, &mut i, "--seed").parse().unwrap_or(2026),
+            "--tokens" => target_tokens = next_arg(args, &mut i, "--tokens").parse().unwrap_or(50_000_000),
+            "--stage-tokens" | "--save-every" => {
+                stage_tokens = next_arg(args, &mut i, "--stage-tokens").parse().unwrap_or(5_000_000);
+            }
+            "--lr-start" | "--lr" => lr_start = next_arg(args, &mut i, "--lr-start").parse().unwrap_or(0.006),
+            "--lr-end" => lr_end = next_arg(args, &mut i, "--lr-end").parse().unwrap_or(0.0005),
+            "--wd" => wd = next_arg(args, &mut i, "--wd").parse().unwrap_or(1e-5),
+            "--skip-thr" => skip_thr = next_arg(args, &mut i, "--skip-thr").parse().unwrap_or(0.70),
+            "--threads" => threads = next_arg(args, &mut i, "--threads").parse().unwrap_or(0),
+            "--save" => save_path = next_arg(args, &mut i, "--save"),
+            "--resume" => {
+                let r = next_arg(args, &mut i, "--resume");
+                if r != "none" && !r.is_empty() {
+                    resume_path = Some(r);
+                }
+            }
+            "--keep-stubs" => filter_bot_stubs = false,
+            other => {
+                eprintln!("Unknown flag for unified-train: {other}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+    if data_paths.is_empty() {
+        data_paths.push("data/vi_wiki/train.txt,data/zero_pretrain/vi_large.txt".to_string());
+    }
+    let cfg = bitlm::zero_wht_unified::UnifiedTrainConfig {
+        data_paths,
+        val_path,
+        mem_sft_path,
+        mem_mix,
+        dim,
+        n_layers,
+        vocab_size,
+        seed,
+        target_tokens,
+        stage_tokens,
+        lr_start,
+        lr_end,
+        wd,
+        skip_thr,
+        threads: parse_threads(threads),
+        save_path,
+        resume_path,
+        filter_bot_stubs,
+    };
+    bitlm::zero_wht_unified::run_unified_train(&cfg);
+}
+
+fn cmd_unified_chat(args: &[String]) {
+    let mut model_path = String::new();
+    let mut zero3_path: Option<String> = None;
+    let mut zero3_corpus_path: Option<String> = None;
+    let mut doc_paths: Vec<String> = Vec::new();
+    let mut top_mem: usize = 2;
+    let mut max_len: usize = 80;
+    let mut temp: f32 = 0.45;
+    let mut use_fw: bool = false;
+    let mut raw_mode: bool = false;
+    let mut seed: u64 = 42;
+    let mut one_shot_prompt: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--load" => model_path = next_arg(args, &mut i, "--load"),
+            "--zero3" => zero3_path = Some(next_arg(args, &mut i, "--zero3")),
+            "--zero3-corpus" => zero3_corpus_path = Some(next_arg(args, &mut i, "--zero3-corpus")),
+            "--doc" => doc_paths.push(next_arg(args, &mut i, "--doc")),
+            "--top-mem" => top_mem = next_arg(args, &mut i, "--top-mem").parse().unwrap_or(2),
+            "--len" => max_len = next_arg(args, &mut i, "--len").parse().unwrap_or(80),
+            "--temp" => temp = next_arg(args, &mut i, "--temp").parse().unwrap_or(0.45),
+            "--fw" => use_fw = true,
+            "--raw" => raw_mode = true,
+            "--seed" => seed = next_arg(args, &mut i, "--seed").parse().unwrap_or(42),
+            "--prompt" => one_shot_prompt = Some(next_arg(args, &mut i, "--prompt")),
+            other => {
+                eprintln!("Unknown flag for unified-chat: {other}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+    if model_path.is_empty() {
+        eprintln!("Error: unified-chat requires --load <FILE.unified>");
+        process::exit(1);
+    }
+    let cfg = bitlm::zero_wht_unified::UnifiedChatConfig {
+        model_path,
+        zero3_path,
+        zero3_corpus_path,
+        doc_paths,
+        top_mem,
+        max_len,
+        temp,
+        use_fw,
+        raw_mode,
+        seed,
+        one_shot_prompt,
+    };
+    bitlm::zero_wht_unified::run_unified_chat(&cfg);
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -2485,6 +2631,8 @@ fn main() {
         "zero-wht-scale-test" => cmd_zero_wht_scale_test(&args[2..]),
         "zero-wht-delta-test" => cmd_zero_wht_delta_test(&args[2..]),
         "zero-wht-unified-test" => cmd_zero_wht_unified_test(&args[2..]),
+        "unified-train" => cmd_unified_train(&args[2..]),
+        "unified-chat" => cmd_unified_chat(&args[2..]),
         "hybrid-chat" => cmd_hybrid_chat(&args[2..]),
         "-h" | "--help" | "help" => print_usage(),
         cmd => {
