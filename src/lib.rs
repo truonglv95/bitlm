@@ -19,6 +19,7 @@ pub mod zero_brain;
 pub mod zero_gen;
 pub mod zero_step1;
 pub mod zero_v2;
+pub mod zero_v4;
 
 pub use bitnet::{BitNetConfig, BitNetV7};
 pub use bpe::BpeTokenizer;

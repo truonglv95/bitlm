@@ -4,6 +4,7 @@
 *.bitlm
 *.bitnet
 *.zero2
+*.zero3
 *.safetensors
 *.pt
 *.tmp

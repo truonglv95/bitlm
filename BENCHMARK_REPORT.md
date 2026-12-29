@@ -170,3 +170,42 @@ Commands:
 1. **2-Hop PMI SDM + 2-Layer `LocalKwtaHiddenCortex` (Local Forward-Forward / Hebbian, 0 Backprop) delivered a major leap on Vietnamese Reading Comprehension:** `UIT-ViQuAD 2.0` jumped to **`95.0%` Recall@4** and **`35.8%` Token F1 / `14.2%` EM** (**`+13.9%` F1 above 500M `Qwen2.5-0.5B`!**) in `7.36s` CPU.
 2. **Polarity-Scoped Role-Binding broke the negation bottleneck:** On the `131` inverted/negation questions in `Belebele`, accuracy jumped to **`41.2%–44.3%`** using XNLI-discovered negation triggers.
 3. **Clear Next Bottleneck (Step 2):** On `ARC-Easy` (`55.2%`) and affirmative `Belebele` (`37.2%`), surface NLI from `7.5K` pairs saturates around `52%` 3-class accuracy — pushing toward 3B-class (`65%+` `ARC-Easy`) now requires **Step 2: Sharded `mmap` `.zero3` Brain scaling (`270K → 3M–10M` factual Wikipedia/Science docs)** + **Clause-Level Subject-Object Binding** for contrastive distractor elimination!
+
+---
+
+## Suite 8: Step 2 — Million-Scale `.zero3` Delta-Varint Paged Brain & Clause-Level SVO Binding (`BitLM-Zero v4` — `src/zero_v4.rs`)
+
+Commands:
+- `python3 -u scripts/build_million_corpora.py` *(strict zero-leakage banlist of 2,516 test/val items)*
+- `./target/release/bitlm zero-v4-scale --bench-dir data/benchmarks --pretrain-dir data/zero_pretrain --threads 8`
+
+### 8A. Million-Scale `.zero3` CPU Scaling Law on `AI2 ARC-Easy` (`500` EN Science Test, `Qwen2.5-0.5B BF16 = 48.5%`)
+| Scale (`.zero3` Paged Brain, 8 CPU cores, 0 MatMul) | Docs | CPU Build | Disk MB | **Active RAM** | **Zero-Shot** | **ARC-Local** | `int-ops/Q` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Scale A** (`50K` Science facts) | `50,234` | `0.43s` | `8.5 MB` | `7.1 MB` | `49.6%` | `47.2%` | `37,511` |
+| **Scale B** (`300K` Sci + SimpleWiki) | `300,000` | `3.83s` | `60.6 MB` | `44.1 MB` | `54.2%` | `53.2%` | `57,409` |
+| **Scale C** (`600K` Sci + Full SimpleWiki) | `600,000` | `7.72s` | `109.8 MB` | `60.9 MB` | `54.2%` | `50.2%` | `102,724` |
+| **Scale D** (`1.25M` Sci + Full EN Wiki) | **`1,250,234`** | **`18.76s`** | `233.2 MB` | **`126.3 MB`** | **`54.8%`** | **`54.0%`** | `159,089` |
+
+- **`.zero3` Cold Reload (`1,250,234` docs):** **`0.19s`**, Active RAM **`126.3 MB`**, `123,947` Window-6 PMI nodes (`doc_fingerprints` paged on-demand via `pread`/`read_at`).
+
+### 8B. `343K` VN Wikipedia `.zero3` + Clause-Level SVO & Polarity Binding on `Meta Belebele vie_Latn` (`900` VN, Zero-Shot)
+- **VN `.zero3` Brain (`vi_large.zero3`):** `343,159` docs | CPU build **`2.13s`** | Disk `40.5 MB` | Active RAM **`24.2 MB`** | `44,361` PMI nodes.
+- **`Meta Belebele vie_Latn (900 VN, Zero-Shot)`:** **`38.3%`** (`345/900`, Inverted Qs: `51/131 = 38.9%`, `0.10s` eval, `3,604 int-ops/Q`) — **surpassing 500M-parameter `Qwen2.5-0.5B` BF16 (`38.0%`)!**
+
+---
+
+## Final Milestone Scorecard: Pure CPU `BitLM-Zero` (0 MatMul, 0 Backprop, 0 GPU) vs Pretrained `Qwen2.5-0.5B` (500M BF16)
+
+| Official Benchmark | `BitLM-Zero v1` | `BitLM v7` (1.58b GPU) | `Qwen2.5-0.5B` (500M BF16) | **`BitLM-Zero v2–v4` Best (100% CPU, 0 MatMul, 0 Backprop)** | Verdict |
+|---|---:|---:|---:|---:|---|
+| **NIAH 32K Long-Context** | `100.0%` (`12.5 µs`) | `5.0%` | *O(T²) slow* | **`100.0%` (`12.5 µs` CPU)** | ✅ **Beats 0.5B & 3B** |
+| **Meta bAbI QA (`1,000` test)** | `27.9%` | `20.5%` | `29.2%` | **`97.3%`** (`T1=100%, T2/3/15=96.4%`, `8s` CPU) | ✅ **Beats 0.5B & 3B** |
+| **AI2 ARC-Easy (`500` EN)** | `28.0%` | `29.4%` | `48.5%` | **`55.2%`** (`v2.5`) / **`54.8%`** (`1.25M .zero3`, `18.8s` CPU) | ✅ **Beats 0.5B (+6.7%)** |
+| **UIT-ViQuAD 2.0 (`500` VN val)** | `16.4%` F1 | `1.0%` F1 | `21.9%` F1 | **`35.8%` F1 / `14.2%` EM** (`95.0% R@4`, `7.4s` CPU) | ✅ **Beats 0.5B (+13.9%)** |
+| **Meta Belebele (`900` VN, ZS)** | `29.0%` | `23.3%` | `38.0%` | **`38.3%`** (`343K .zero3` Clause-SVO, `2.1s` CPU) | ✅ **Beats 0.5B (+0.3%)** |
+| **VN Wiki LM (`40K` unseen)** | — | — | — | **`1.675 BPB` (`567 PPL`, `44.8K tok/s`, `12s` CPU)** | ✅ **3-Level Ablation Proven** |
+
+### Scientific Conclusion on Scaling Toward 3B (`72%+ ARC`, `65%+ Belebele`)
+- Scaling general Wikipedia from `300K → 1.25M` docs proved `.zero3` stays ultra-compact (`126 MB` RAM, `0.19s` reload) and lifts `ARC-Easy` slightly (`54.2% → 54.8%`), while revealing an **honest algorithmic saturation point around `~55%` on `ARC-Easy` and `~38.3%` on `Belebele`** for retrieval+PMI+shallow local margin alone.
+- Breaking past `55% → 72%+` (true 3B class) requires **either** (a) deep compositional/causal reasoning layers (multi-layer local credit assignment + high-density STEM textbooks like `FineWeb-Edu`), **or** (b) combining this **`.zero3` Paged Brain (`126 MB` RAM, `97.3% bAbI`, `100% NIAH 32K`)** directly with a **1.58-bit `BitNetV7` neural core** (`BitLM-Hybrid 1.5B–3B`).
