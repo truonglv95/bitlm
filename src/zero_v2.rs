@@ -40,12 +40,12 @@ pub fn read_ops() -> u64 {
 }
 
 #[inline(always)]
-fn add_ops(n: u64) {
+pub(crate) fn add_ops(n: u64) {
     ZERO2_INT_OPS.fetch_add(n, Ordering::Relaxed);
 }
 
 #[inline(always)]
-fn fnv1a64(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in bytes {
         h ^= b as u64;
@@ -55,7 +55,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 }
 
 #[inline(always)]
-fn mix64(mut x: u64) -> u64 {
+pub(crate) fn mix64(mut x: u64) -> u64 {
     x ^= x >> 30;
     x = x.wrapping_mul(0xbf58476d1ce4e5b9);
     x ^= x >> 27;
@@ -64,12 +64,12 @@ fn mix64(mut x: u64) -> u64 {
 }
 
 #[inline(always)]
-fn pair_hash(tag: u64, a: u64, b: u64) -> u64 {
+pub(crate) fn pair_hash(tag: u64, a: u64, b: u64) -> u64 {
     mix64(tag ^ mix64(a.wrapping_mul(0x9e3779b97f4a7c15)) ^ b.rotate_left(23))
 }
 
 #[inline(always)]
-fn triple_hash(tag: u64, a: u64, b: u64, c: u64) -> u64 {
+pub(crate) fn triple_hash(tag: u64, a: u64, b: u64, c: u64) -> u64 {
     mix64(pair_hash(tag, a, b) ^ mix64(c.wrapping_mul(0x517cc1b727220a95)))
 }
 
@@ -541,11 +541,11 @@ fn load_jsonl(path: &str) -> Result<Vec<JsonVal>, String> {
 }
 
 #[derive(Clone)]
-struct McItem {
-    passage: String,
-    question: String,
-    choices: Vec<String>,
-    answer_idx: usize,
+pub(crate) struct McItem {
+    pub(crate) passage: String,
+    pub(crate) question: String,
+    pub(crate) choices: Vec<String>,
+    pub(crate) answer_idx: usize,
 }
 
 #[derive(Clone)]
@@ -557,14 +557,14 @@ struct BabiItem {
 }
 
 #[derive(Clone)]
-struct ViquadItem {
-    context: String,
-    question: String,
-    answer: String,
-    all_answers: Vec<String>,
+pub(crate) struct ViquadItem {
+    pub(crate) context: String,
+    pub(crate) question: String,
+    pub(crate) answer: String,
+    pub(crate) all_answers: Vec<String>,
 }
 
-fn load_arc(path: &str) -> Result<Vec<McItem>, String> {
+pub(crate) fn load_arc(path: &str) -> Result<Vec<McItem>, String> {
     Ok(load_jsonl(path)?
         .into_iter()
         .filter_map(|v| {
@@ -578,7 +578,7 @@ fn load_arc(path: &str) -> Result<Vec<McItem>, String> {
         .collect())
 }
 
-fn load_belebele(path: &str) -> Result<Vec<McItem>, String> {
+pub(crate) fn load_belebele(path: &str) -> Result<Vec<McItem>, String> {
     Ok(load_jsonl(path)?
         .into_iter()
         .filter_map(|v| {
@@ -606,7 +606,7 @@ fn load_babi(path: &str) -> Result<Vec<BabiItem>, String> {
         .collect())
 }
 
-fn load_viquad(path: &str) -> Result<Vec<ViquadItem>, String> {
+pub(crate) fn load_viquad(path: &str) -> Result<Vec<ViquadItem>, String> {
     Ok(load_jsonl(path)?
         .into_iter()
         .filter_map(|v| {

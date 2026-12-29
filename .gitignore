@@ -3,6 +3,7 @@
 /checkpoints
 *.bitlm
 *.bitnet
+*.zero2
 *.safetensors
 *.pt
 *.tmp
