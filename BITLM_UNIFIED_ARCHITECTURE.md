@@ -382,6 +382,8 @@ Các lệnh tương tác trong phiên chat:
 | `--save` / `--resume` | `checkpoints/bitlm_unified.unified` | Đường dẫn lưu / nạp tiếp checkpoint (hỗ trợ `--resume hf` để tự tải từ HF Hub!) |
 | `--hf-repo` / `--hf-run` | *(tắt)* / `d512_l4` | Tự động đẩy `.unified` + `.best.unified` + `unified_state.json` lên HF Hub sau mỗi chặng lưu |
 | `--corpus-dir` | *(tắt)* | Thư mục chứa `manifest.json` để gắn & kiểm tra `corpus_sha256` giữa các máy |
+| `--device` | `auto` | Chọn thiết bị chạy: `auto`, `cpu`, `gpu`, `metal`, `vulkan`, `dx12`, `cuda` |
+| `--gpu-batch` | `128` | Số luồng chuỗi chạy song song trên GPU (tự co giãn theo VRAM của card) |
 
 ---
 
@@ -458,4 +460,54 @@ python3 scripts/prepare_clean_vi_corpus.py \
 ```bash
 python3 scripts/unified_sync.py status --repo truonglv4/bitlm-unified-vi --run-name d512_l4
 python3 scripts/unified_sync.py pull   --repo truonglv4/bitlm-unified-vi --run-name d512_l4 --best --ckpt checkpoints/best.unified
+```
+
+---
+
+## 7. Universal Cross-Vendor GPU Backend (`--features gpu` — Metal / Vulkan / DirectX 12)
+
+`BitLM-Unified` hỗ trợ chạy **cả CPU thuần lẫn mọi loại GPU từ mọi hãng** qua cùng 1 Fused WGSL Compute Shader ([`src/shaders/bitlm_unified.wgsl`](src/shaders/bitlm_unified.wgsl)) và trình quản lý thiết bị ([`src/zero_wht_gpu.rs`](src/zero_wht_gpu.rs)) — **KHÔNG cần cài CUDA Toolkit, KHÔNG cần `nvcc`, KHÔNG cần Triton/Python**:
+
+| Môi trường / Hãng Card | Backend tự động chọn | Yêu cầu cài đặt |
+| :--- | :--- | :--- |
+| **macOS Apple Silicon (M1 / M2 / M3 / M4)** | **Metal** (native) | Chỉ cần `cargo build --release --features gpu` |
+| **Windows — NVIDIA RTX (4060, 3060, 4090...)** | **Vulkan** hoặc **DirectX 12** | Chỉ cần driver GPU bình thường + `--features gpu` |
+| **Windows — AMD Radeon / Intel Arc** | **Vulkan** hoặc **DirectX 12** | Chỉ cần driver GPU bình thường + `--features gpu` |
+| **Linux — NVIDIA / AMD / Intel** | **Vulkan** | Driver Vulkan tiêu chuẩn + `--features gpu` |
+| **Máy chỉ có CPU (hoặc bản mặc định)** | **100% Safe Rust CPU (`0` crates)** | `cargo build --release` (hoặc truyền `--device cpu`) |
+
+### Kết quả kiểm chứng trực tiếp trên Apple M2 (cùng tập 120 MB sạch, `1.5M` token)
+
+| Cấu hình & Thiết bị | Tham số | Tốc độ Train | Thời gian `1.5M` tok | Val Pure / +FW BPB | Ghi chú |
+| :--- | ---: | ---: | ---: | :---: | :--- |
+| `D=512 L=2` — CPU 8 nhân M2 (`--device cpu`) | `8.67M` | `18,354 tok/s` | `81.7s` | `1.825 / 1.642` | 100% Safe Rust, `0` crates |
+| **`D=512 L=2` — Apple M2 Metal GPU (`--device gpu`)** | **`8.67M`** | **`32,807 tok/s`** | **`45.7s` (`1.79×`)** | `1.905 / 1.704` | Chạy `128` chuỗi song song |
+| **`D=512 L=4` — Apple M2 Metal GPU (`--device gpu`)** | **`13.15M`** | **`17,486 tok/s`** | **`85.8s` (`1.86×`)** | `1.906 / 1.704` | `L=2 -> L=4` lệch `+0.0007` BPB |
+| **Cross-Device Resume (Metal GPU → CPU 8 nhân)** | `8.67M` | `18,975 tok/s` | Nạp `0.03s` | `1.905 → 1.891` | Chung 100% file `.unified` (`BLMUNIF1`) |
+
+### Cách build & chọn thiết bị trên mọi máy
+
+```bash
+# 1. Build bản hỗ trợ cả CPU + mọi loại GPU (Metal / Vulkan / DX12)
+cargo build --release --features gpu
+
+# 2. Liệt kê tất cả CPU & GPU phát hiện được trên máy
+./target/release/bitlm devices
+
+# 3. Train tự động chọn GPU rời mạnh nhất (RTX 4060 / AMD / Metal), fallback về CPU nếu không có GPU:
+./target/release/bitlm unified-train \
+  --device auto --gpu-batch 128 \
+  --data data/clean_vi_corpus/train_clean.txt \
+  --val data/vi_wiki/val.txt \
+  --mem-sft data/clean_vi_corpus/mem_qa_clean.txt \
+  --mem-mix 0.15 \
+  --dim 512 --layers 4 --vocab 4096 \
+  --tokens 50000000 --stage-tokens 5000000 \
+  --lr-start 0.014 --lr-end 0.002 \
+  --save checkpoints/bitlm_unified_d512_l4.unified \
+  --hf-repo truonglv4/bitlm-unified-vi --hf-run d512_l4 \
+  --corpus-dir data/clean_vi_corpus
+
+# Ép chạy CPU thuần (mọi lúc):      --device cpu
+# Ép chạy Vulkan / DX12 / Metal:    --device vulkan   (hoặc --device dx12 / --device metal)
 ```

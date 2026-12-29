@@ -4,7 +4,13 @@ version = "0.1.0"
 edition = "2024"
 description = "Bitwise Local-learning Language Model — Multiplication-Free, O(1) Memory, No-Backprop CPU AI"
 
+[features]
+default = []
+gpu = ["dep:wgpu", "dep:pollster"]
+
 [dependencies]
+wgpu = { version = "24", optional = true }
+pollster = { version = "0.4", optional = true }
 
 [profile.release]
 opt-level = 3

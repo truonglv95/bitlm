@@ -25,6 +25,7 @@ pub mod zero_v4;
 pub mod zero_wht_bp;
 pub mod zero_wht_bp_lm;
 pub mod zero_wht_deltanet;
+pub mod zero_wht_gpu;
 pub mod zero_wht_lm;
 pub mod zero_wht_lut;
 pub mod zero_wht_scale;

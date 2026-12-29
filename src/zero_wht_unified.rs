@@ -35,26 +35,27 @@ use crate::zero::{KanervaSdm, SparsePredictiveLm, encode_text_sdr_with_df};
 use crate::zero_v2::{fold_ascii, mix64, pair_hash};
 use crate::zero_v4::Zero3Brain;
 use crate::zero_wht_bp::fwht_f32;
+use crate::zero_wht_gpu::{ComputeDevice, UnifiedGpuTrainer};
 
 // ============================================================================
 // 0. Safe Lock-Free `AtomicF32` + Exact `RMSNorm` + `C^1` Smoothstep Primitives
 // ============================================================================
 
-struct AtomicF32(AtomicU32);
+pub(crate) struct AtomicF32(AtomicU32);
 
 impl AtomicF32 {
     #[inline(always)]
-    fn new(v: f32) -> Self {
+    pub(crate) fn new(v: f32) -> Self {
         Self(AtomicU32::new(v.to_bits()))
     }
 
     #[inline(always)]
-    fn load(&self) -> f32 {
+    pub(crate) fn load(&self) -> f32 {
         f32::from_bits(self.0.load(Ordering::Relaxed))
     }
 
     #[inline(always)]
-    fn store(&self, v: f32) {
+    pub(crate) fn store(&self, v: f32) {
         self.0.store(v.to_bits(), Ordering::Relaxed);
     }
 }
@@ -165,18 +166,18 @@ fn rms_norm_backward(y_norm: &[f32], inv_rms: f32, g: &mut [f32]) {
 // ============================================================================
 
 #[derive(Clone, Copy)]
-struct TreeNode {
+pub(crate) struct TreeNode {
     left: u32,
     right: u32,
     init_bias: f32,
 }
 
-struct BinaryOutputTree {
-    vocab_size: usize,
-    root: u32,
-    nodes: Vec<TreeNode>,
-    paths: Vec<Vec<(u32, u8)>>,
-    avg_depth: f64,
+pub(crate) struct BinaryOutputTree {
+    pub(crate) vocab_size: usize,
+    pub(crate) root: u32,
+    pub(crate) nodes: Vec<TreeNode>,
+    pub(crate) paths: Vec<Vec<(u32, u8)>>,
+    pub(crate) avg_depth: f64,
 }
 
 #[derive(Eq, PartialEq)]
@@ -311,7 +312,7 @@ impl BinaryOutputTree {
     /// 2. Builds a top-down **Frequency-Weighted Spherical Bisecting 2-Means Tree** (with frequency-prioritized
     ///    shallow placement for super-frequent tokens so average path depth stays `~10.8` like Huffman,
     ///    while EVERY internal split separates **coherent semantic/syntactic clusters**!).
-    fn build_semantic_from_tokens(tokens: &[u16], counts: &[u64]) -> Self {
+    pub(crate) fn build_semantic_from_tokens(tokens: &[u16], counts: &[u64]) -> Self {
         let v = counts.len();
         // 1. Random orthogonal sign codes for left/right context tokens
         let mut ctx = vec![[0.0f32; CTX_DIM]; v];
@@ -526,18 +527,18 @@ impl PartialOrd for HeapEntry {
 // 2. `Smooth3ResLut` (`4x4` + `16x16` + `64x64`, `99.7%` Sparse, `C^1` Smoothstep!)
 // ============================================================================
 
-const R_COARSE: usize = 4;
-const R_MED: usize = 16;
-const R_ULTRA: usize = 64;
+pub(crate) const R_COARSE: usize = 4;
+pub(crate) const R_MED: usize = 16;
+pub(crate) const R_ULTRA: usize = 64;
 
-struct Smooth3ResLut {
-    n_groups: usize,
-    c_val: Vec<[AtomicF32; 2]>,
-    c_sq: Vec<AtomicF32>,
-    m_val: Vec<[AtomicF32; 2]>,
-    m_sq: Vec<AtomicF32>,
-    u_val: Vec<[AtomicF32; 2]>,
-    u_sq: Vec<AtomicF32>,
+pub(crate) struct Smooth3ResLut {
+    pub(crate) n_groups: usize,
+    pub(crate) c_val: Vec<[AtomicF32; 2]>,
+    pub(crate) c_sq: Vec<AtomicF32>,
+    pub(crate) m_val: Vec<[AtomicF32; 2]>,
+    pub(crate) m_sq: Vec<AtomicF32>,
+    pub(crate) u_val: Vec<[AtomicF32; 2]>,
+    pub(crate) u_sq: Vec<AtomicF32>,
 }
 
 impl Smooth3ResLut {
@@ -699,38 +700,38 @@ impl Smooth3ResLut {
 //    2) Pre-RMSNorm -> `WHT` + `C^1` Smooth 3-Res LUT + `WHT`
 // ============================================================================
 
-const DELTA_HEAD_DIM: usize = 32;
-const DELTA_TOP_K: usize = 4;
-const BPTT_CHUNK: usize = 16;
+pub(crate) const DELTA_HEAD_DIM: usize = 32;
+pub(crate) const DELTA_TOP_K: usize = 4;
+pub(crate) const BPTT_CHUNK: usize = 16;
 
-struct UnifiedLayer {
-    dim: usize,
-    n_heads: usize,
-    res_scale: f32,
+pub(crate) struct UnifiedLayer {
+    pub(crate) dim: usize,
+    pub(crate) n_heads: usize,
+    pub(crate) res_scale: f32,
     // --- Sub-block 1: Time-Mix (`2D Sparse Top-4 WHT-DeltaNet` + `Selective WHT-SSM`) ---
-    s_rec: Vec<f32>,
-    gate_alpha: Vec<AtomicF32>,
-    gate_alpha_sq: Vec<AtomicF32>,
-    gate_beta: Vec<AtomicF32>,
-    gate_beta_sq: Vec<AtomicF32>,
-    ssm_scale: Vec<AtomicF32>,
-    ssm_scale_sq: Vec<AtomicF32>,
+    pub(crate) s_rec: Vec<f32>,
+    pub(crate) gate_alpha: Vec<AtomicF32>,
+    pub(crate) gate_alpha_sq: Vec<AtomicF32>,
+    pub(crate) gate_beta: Vec<AtomicF32>,
+    pub(crate) gate_beta_sq: Vec<AtomicF32>,
+    pub(crate) ssm_scale: Vec<AtomicF32>,
+    pub(crate) ssm_scale_sq: Vec<AtomicF32>,
 
-    s_qk: Vec<f32>,
-    s_bi: Vec<f32>,
-    s_v: Vec<f32>,
-    s_o: Vec<f32>,
-    gamma: Vec<f32>,
+    pub(crate) s_qk: Vec<f32>,
+    pub(crate) s_bi: Vec<f32>,
+    pub(crate) s_v: Vec<f32>,
+    pub(crate) s_o: Vec<f32>,
+    pub(crate) gamma: Vec<f32>,
     /// Per-head learnable Delta-Rule write-rate logits (`beta_h = sigmoid(delta_beta_logit[h])`)!
-    delta_beta_logit: Vec<AtomicF32>,
-    delta_beta_sq: Vec<AtomicF32>,
-    delta_scale: Vec<AtomicF32>,
-    delta_scale_sq: Vec<AtomicF32>,
+    pub(crate) delta_beta_logit: Vec<AtomicF32>,
+    pub(crate) delta_beta_sq: Vec<AtomicF32>,
+    pub(crate) delta_scale: Vec<AtomicF32>,
+    pub(crate) delta_scale_sq: Vec<AtomicF32>,
 
     // --- Sub-block 2: Channel-Mix (`WHT` + `Smooth3ResLut` + `WHT`) ---
-    s_c_in: Vec<f32>,
-    s_c_out: Vec<f32>,
-    lut: Smooth3ResLut,
+    pub(crate) s_c_in: Vec<f32>,
+    pub(crate) s_c_out: Vec<f32>,
+    pub(crate) lut: Smooth3ResLut,
 }
 
 impl UnifiedLayer {
@@ -1364,23 +1365,23 @@ impl LayerExecState {
 // 4. Full `BitLmUnified` Model (`L` Interleaved `2D DeltaNet + WHT-SSM + Smooth-LUT` Layers!)
 // ============================================================================
 
-struct BitLmUnified {
-    dim: usize,
-    n_layers: usize,
-    seed: u64,
-    s_m1: Vec<f32>,
-    s_m2: Vec<f32>,
-    in_emb: Vec<AtomicF32>,
-    in_sq: Vec<AtomicF32>,
-    layers: Vec<UnifiedLayer>,
-    tree: BinaryOutputTree,
-    out_w: Vec<AtomicF32>,
-    out_w_sq: Vec<AtomicF32>,
-    out_b: Vec<AtomicF32>,
-    out_b_sq: Vec<AtomicF32>,
+pub(crate) struct BitLmUnified {
+    pub(crate) dim: usize,
+    pub(crate) n_layers: usize,
+    pub(crate) seed: u64,
+    pub(crate) s_m1: Vec<f32>,
+    pub(crate) s_m2: Vec<f32>,
+    pub(crate) in_emb: Vec<AtomicF32>,
+    pub(crate) in_sq: Vec<AtomicF32>,
+    pub(crate) layers: Vec<UnifiedLayer>,
+    pub(crate) tree: BinaryOutputTree,
+    pub(crate) out_w: Vec<AtomicF32>,
+    pub(crate) out_w_sq: Vec<AtomicF32>,
+    pub(crate) out_b: Vec<AtomicF32>,
+    pub(crate) out_b_sq: Vec<AtomicF32>,
 }
 
-struct UnifiedScratch {
+pub(crate) struct UnifiedScratch {
     layer_states: Vec<LayerExecState>,
     chunk_z_final: Vec<Vec<f32>>,
     chunk_final_inv_rms: Vec<f32>,
@@ -1395,7 +1396,7 @@ struct UnifiedScratch {
 }
 
 impl UnifiedScratch {
-    fn new(dim: usize, n_layers: usize) -> Self {
+    pub(crate) fn new(dim: usize, n_layers: usize) -> Self {
         Self {
             layer_states: (0..n_layers).map(|_| LayerExecState::new(dim)).collect(),
             chunk_z_final: vec![vec![0.0; dim]; BPTT_CHUNK],
@@ -1411,7 +1412,7 @@ impl UnifiedScratch {
         }
     }
 
-    fn reset_doc(&mut self) {
+    pub(crate) fn reset_doc(&mut self) {
         for ls in &mut self.layer_states {
             ls.reset();
         }
@@ -1419,7 +1420,7 @@ impl UnifiedScratch {
 }
 
 impl BitLmUnified {
-    fn new(dim: usize, n_layers: usize, tree: BinaryOutputTree, seed: u64) -> Self {
+    pub(crate) fn new(dim: usize, n_layers: usize, tree: BinaryOutputTree, seed: u64) -> Self {
         let vocab_size = tree.vocab_size;
         let mut st = mix64(seed);
         let mk_signs = |st: &mut u64| -> Vec<f32> {
@@ -1473,7 +1474,7 @@ impl BitLmUnified {
     }
 
     #[inline]
-    fn tree_log_prob(&self, z: &[f32], target: u16) -> f32 {
+    pub(crate) fn tree_log_prob(&self, z: &[f32], target: u16) -> f32 {
         let d = self.dim;
         let inv_sd = (d as f32).sqrt().recip();
         let path = &self.tree.paths[target as usize];
@@ -1583,7 +1584,7 @@ impl BitLmUnified {
     }
 
     #[inline]
-    fn step_forward(
+    pub(crate) fn step_forward(
         &self,
         cur: u16,
         t_m1: u16,
@@ -2449,6 +2450,8 @@ pub struct UnifiedTrainConfig {
     pub hf_repo: Option<String>,
     pub hf_run: String,
     pub corpus_dir: Option<String>,
+    pub device: ComputeDevice,
+    pub gpu_batch: usize,
 }
 
 fn detect_python_bin() -> String {
@@ -2600,7 +2603,7 @@ fn load_training_docs(data_paths: &[String], val_lines: &HashSet<String>, filter
 pub fn run_unified_train(cfg: &UnifiedTrainConfig) {
     let t_global = Instant::now();
     println!("=============================================================================================================");
-    println!("  BitLM-Unified Resumable CPU Trainer (`BLMUNIF1`) — Full Q+K+V+Beta 2D WHT-DeltaNet | 0 Dense MatMul!");
+    println!("  BitLM-Unified Resumable Universal CPU/GPU Trainer (`BLMUNIF1`) — Full Q+K+V+Beta 2D WHT-DeltaNet | 0 MatMul!");
     println!("=============================================================================================================");
 
     let val_text = cfg
@@ -2750,6 +2753,19 @@ pub fn run_unified_train(cfg: &UnifiedTrainConfig) {
     };
     shuffle_epoch(&mut doc_order, ckpt.model.seed, cur_epoch);
 
+    let mut gpu_trainer = match UnifiedGpuTrainer::try_new(&ckpt.model, cfg.device, cfg.gpu_batch) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("Error initializing compute device: {e}");
+            std::process::exit(1);
+        }
+    };
+    let backend_banner = if let Some(ref g) = gpu_trainer {
+        format!("GPU={} (batch={} streams)", g.adapter_summary(), g.batch_size())
+    } else {
+        format!("CPU ({} threads, 100% Safe Rust)", cfg.threads)
+    };
+
     let stage_target = cfg.stage_tokens.max(50_000);
     let mut trained_this_run = 0u64;
     let mut stage_idx = 0usize;
@@ -2757,10 +2773,10 @@ pub fn run_unified_train(cfg: &UnifiedTrainConfig) {
     let mem_mix = if sft_docs.is_empty() { 0.0 } else { cfg.mem_mix.clamp(0.0, 0.5) };
 
     println!(
-        "Plan: +{:.2}M tokens (stage={:.2}M) | threads={} | lr={:.5}->{:.5} | wd={:.1e} | skip_thr={:.2} | mem_mix={:.0}% | save={}\n",
+        "Plan: +{:.2}M tokens (stage={:.2}M) | backend={} | lr={:.5}->{:.5} | wd={:.1e} | skip_thr={:.2} | mem_mix={:.0}% | save={}\n",
         cfg.target_tokens as f64 / 1e6,
         stage_target as f64 / 1e6,
-        cfg.threads,
+        backend_banner,
         cfg.lr_start,
         cfg.lr_end,
         cfg.wd,
@@ -2809,14 +2825,20 @@ pub fn run_unified_train(cfg: &UnifiedTrainConfig) {
         let lr0 = cfg.lr_end + (cfg.lr_start - cfg.lr_end) * cos0;
         let lr1 = cfg.lr_end + (cfg.lr_start - cfg.lr_end) * cos1;
 
-        let (dt, tps, skip_pct) = ckpt.model.train_parallel_segment(
-            &stage_buf,
-            cfg.threads,
-            lr0,
-            lr1,
-            cfg.wd,
-            cfg.skip_thr,
-        );
+        let (dt, tps, skip_pct) = if let Some(ref mut gpu) = gpu_trainer {
+            let res = gpu.train_segment(&stage_buf, lr0, lr1, cfg.wd, cfg.skip_thr);
+            gpu.sync_to_cpu(&ckpt.model);
+            res
+        } else {
+            ckpt.model.train_parallel_segment(
+                &stage_buf,
+                cfg.threads,
+                lr0,
+                lr1,
+                cfg.wd,
+                cfg.skip_thr,
+            )
+        };
         trained_this_run += stage_buf.len() as u64;
         ckpt.meta.tokens_seen += stage_buf.len() as u64;
 

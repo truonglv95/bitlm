@@ -63,10 +63,12 @@ USAGE:
   bitlm zero-wht-scale-test [--wiki-train data/vi_wiki/train.txt] [--wiki-val data/vi_wiki/val.txt] [--threads 0]
   bitlm zero-wht-delta-test [--wiki-train data/vi_wiki/train.txt] [--wiki-val data/vi_wiki/val.txt] [--threads 0]
   bitlm zero-wht-unified-test [--wiki-train data/vi_wiki/train.txt] [--wiki-val data/vi_wiki/val.txt] [--threads 0]
+  bitlm devices        (list available CPU cores & Metal/Vulkan/DX12 GPU adapters)
   bitlm unified-train  --data <FILES_OR_DIR> [--val data/vi_wiki/val.txt] [--mem-sft data/clean_vi_corpus/mem_qa_clean.txt]
                        [--mem-mix 0.12] [--dim 512] [--layers 2] [--vocab 4096] [--tokens 50000000]
                        [--stage-tokens 5000000] [--lr-start 0.006] [--lr-end 0.0005] [--wd 1e-5]
-                       [--skip-thr 0.70] [--threads 0] [--save checkpoints/bitlm.unified]
+                       [--skip-thr 0.70] [--threads 0] [--device auto|cpu|gpu|metal|vulkan|dx12|cuda]
+                       [--gpu-batch 128] [--save checkpoints/bitlm.unified]
                        [--resume <FILE.unified|hf>] [--hf-repo <USER/REPO>] [--hf-run d512_l4]
                        [--corpus-dir data/clean_vi_corpus] [--keep-stubs]
   bitlm unified-chat   --load <FILE.unified> [--zero3 data/zero_pretrain/vi_large.zero3]
@@ -2478,6 +2480,8 @@ fn cmd_unified_train(args: &[String]) {
     let mut hf_repo: Option<String> = None;
     let mut hf_run = "d512_l4".to_string();
     let mut corpus_dir: Option<String> = None;
+    let mut device = bitlm::zero_wht_gpu::ComputeDevice::Auto;
+    let mut gpu_batch: usize = 128;
 
     let mut i = 0;
     while i < args.len() {
@@ -2518,6 +2522,14 @@ fn cmd_unified_train(args: &[String]) {
             }
             "--hf-run" => hf_run = next_arg(args, &mut i, "--hf-run"),
             "--corpus-dir" => corpus_dir = Some(next_arg(args, &mut i, "--corpus-dir")),
+            "--device" => {
+                let dv = next_arg(args, &mut i, "--device");
+                device = bitlm::zero_wht_gpu::ComputeDevice::parse(&dv).unwrap_or_else(|e| {
+                    eprintln!("Error: {e}");
+                    process::exit(1);
+                });
+            }
+            "--gpu-batch" => gpu_batch = next_arg(args, &mut i, "--gpu-batch").parse().unwrap_or(128),
             other => {
                 eprintln!("Unknown flag for unified-train: {other}");
                 process::exit(1);
@@ -2550,6 +2562,8 @@ fn cmd_unified_train(args: &[String]) {
         hf_repo,
         hf_run,
         corpus_dir,
+        device,
+        gpu_batch,
     };
     bitlm::zero_wht_unified::run_unified_train(&cfg);
 }
@@ -2646,6 +2660,7 @@ fn main() {
         "zero-wht-scale-test" => cmd_zero_wht_scale_test(&args[2..]),
         "zero-wht-delta-test" => cmd_zero_wht_delta_test(&args[2..]),
         "zero-wht-unified-test" => cmd_zero_wht_unified_test(&args[2..]),
+        "devices" => bitlm::zero_wht_gpu::print_compute_devices(),
         "unified-train" => cmd_unified_train(&args[2..]),
         "unified-chat" => cmd_unified_chat(&args[2..]),
         "hybrid-chat" => cmd_hybrid_chat(&args[2..]),
