@@ -294,7 +294,10 @@ mod tests {
             d_model: 48,
             n_layers: 2,
             n_heads: 3,
+            n_kv_heads: 3,
             ffn_dim: 96,
+            num_experts: 1,
+            top_k: 1,
             max_seq_len: 64,
             seed: 123,
         };
@@ -324,6 +327,95 @@ mod tests {
         let (rel_loss, _, rel_acc) = reloaded.evaluate_sequences(&samples);
         let _ = std::fs::remove_file(&tmp);
 
+        assert!((rel_loss - final_loss).abs() < 1e-5);
+        assert!((rel_acc - acc).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_bitnet_v7_neon_packed_i8_matches_scalar_exact() {
+        use crate::bitnet::{
+            BitLinear, dot_packed_ternary_i8, dot_packed_ternary_i8_scalar, quantize_activations_i8,
+        };
+        let mut rng = XorShift64::new(424242);
+        for &in_dim in &[17usize, 48, 64, 127, 192, 512, 2048, 4113] {
+            let layer = BitLinear::new_inference_random(16, in_dim, &mut rng);
+            let mut x_f32 = vec![0.0f32; in_dim];
+            for v in &mut x_f32 {
+                *v = (rng.next_f32() * 2.0 - 1.0) * 3.5;
+            }
+            let mut x_q = vec![0i8; in_dim.div_ceil(64) * 64];
+            let scale = quantize_activations_i8(&x_f32, &mut x_q[..in_dim]);
+            assert!(scale > 0.0);
+
+            for o in 0..layer.out_dim {
+                let row = &layer.packed[o * layer.row_stride_bytes..(o + 1) * layer.row_stride_bytes];
+                let s = dot_packed_ternary_i8_scalar(row, &x_q, in_dim);
+                let d = dot_packed_ternary_i8(row, &x_q, in_dim);
+                assert_eq!(s, d, "NEON/dispatched packed ternary dot mismatch for in_dim={in_dim}, row={o}");
+            }
+
+            // Also verify multi-threaded forward_vec_i8 matches 1-thread bit-for-bit
+            let big = BitLinear::new_inference_random(512, 576, &mut rng);
+            let mut bx = vec![0i8; 576];
+            for v in &mut bx {
+                *v = ((rng.next_u64() % 255) as i32 - 127) as i8;
+            }
+            let mut y1 = vec![0.0f32; 512];
+            let mut y4 = vec![0.0f32; 512];
+            big.forward_vec_i8(&bx, 0.02, &mut y1, 1);
+            big.forward_vec_i8(&bx, 0.02, &mut y4, 4);
+            assert_eq!(y1, y4, "Multi-threaded forward_vec_i8 must match single-threaded bit-exact");
+        }
+    }
+
+    #[test]
+    fn test_bitnet_v7_gqa_and_sparse_moe_ste_and_v2_roundtrip() {
+        let qa = "Hỏi: Mặt trời mọc ở hướng nào?\nĐáp: Mặt trời mọc ở hướng Đông.\n<|endoftext|>\n\
+                  Hỏi: Nước sôi ở bao nhiêu độ?\nĐáp: Nước sôi ở 100 độ C.\n<|endoftext|>\n";
+        let bpe = BpeTokenizer::train(qa.as_bytes(), 320);
+        let cfg = BitNetConfig {
+            vocab_size: bpe.vocab_size,
+            d_model: 64,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2, // 2x GQA!
+            ffn_dim: 64,
+            num_experts: 4, // 4-expert Sparse MoE!
+            top_k: 2,
+            max_seq_len: 64,
+            seed: 777,
+        };
+        let mut model = BitNetV7::new(cfg, bpe);
+        assert!(model.active_params() < model.total_params());
+
+        let samples: Vec<(Vec<u16>, Option<Vec<bool>>)> = qa
+            .split("<|endoftext|>")
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| {
+                let full = format!("{}\n<|endoftext|>", s.trim());
+                (model.tokenizer.encode(full.as_bytes()), None)
+            })
+            .collect();
+
+        let (init_loss, _, _) = model.evaluate_sequences(&samples);
+        for _ in 0..45 {
+            model.train_batch_parallel(&samples, 1.5e-2, 0.01, 1.0);
+        }
+        let (final_loss, _, acc) = model.evaluate_sequences(&samples);
+        assert!(
+            final_loss < init_loss * 0.25 && acc > 80.0,
+            "GQA + Sparse MoE BitNetV7 must converge via STE: init={init_loss:.3}, final={final_loss:.3}, acc={acc:.1}%"
+        );
+
+        let tmp = std::env::temp_dir().join("bitlm_v7_gqa_moe_test.bitnet");
+        model.save_packed(&tmp).expect("save v2 failed");
+        let reloaded = BitNetV7::load_packed(&tmp).expect("load v2 failed");
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(reloaded.cfg.n_kv_heads, 2);
+        assert_eq!(reloaded.cfg.num_experts, 4);
+        assert_eq!(reloaded.cfg.top_k, 2);
+        let (rel_loss, _, rel_acc) = reloaded.evaluate_sequences(&samples);
         assert!((rel_loss - final_loss).abs() < 1e-5);
         assert!((rel_acc - acc).abs() < 1e-4);
     }

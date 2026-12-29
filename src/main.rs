@@ -35,9 +35,12 @@ USAGE:
   bitlm bench    --data <TRAIN_TXT> [--val <VAL_TXT>] [--vocab 4096] [--train-bytes 500000] [--val-bytes 100000]
                  [--threads 4] [--d-bits 512] [--layers 3] [--experts 128] [--top-k 2]
   bitlm v7-train --data <QA_TXT> [--val <VAL_TXT>] [--vocab 2048] [--d-model 192] [--layers 4]
-                 [--heads 6] [--ffn 512] [--seq-len 128] [--steps 1200] [--batch 8] [--lr 0.004]
-                 [--save <FILE.bitnet>]
-  bitlm v7-chat  --load <FILE.bitnet> [--len 80] [--temp 0.3] [--top-k 20] [--top-p 0.9] [--qa]
+                 [--heads 6] [--kv-heads 6] [--ffn 512] [--experts 1] [--top-k 1] [--seq-len 128]
+                 [--steps 1200] [--batch 8] [--lr 0.004] [--save <FILE.bitnet>]
+  bitlm v7-chat  --load <FILE.bitnet> [--len 80] [--temp 0.3] [--top-k 20] [--top-p 0.9]
+                 [--threads 0] [--qa]
+  bitlm v7-bench [--load <FILE.bitnet>] [--d-model 2048] [--layers 16] [--heads 16] [--kv-heads 4]
+                 [--ffn 1024] [--experts 16] [--top-k 2] [--vocab 4096] [--tokens 128] [--threads 0]
 "#
     );
 }
@@ -906,7 +909,10 @@ fn cmd_v7_train(args: &[String]) {
             "--d-model" => cfg.d_model = next_arg(args, &mut i, "--d-model").parse().unwrap(),
             "--layers" => cfg.n_layers = next_arg(args, &mut i, "--layers").parse().unwrap(),
             "--heads" => cfg.n_heads = next_arg(args, &mut i, "--heads").parse().unwrap(),
+            "--kv-heads" => cfg.n_kv_heads = next_arg(args, &mut i, "--kv-heads").parse().unwrap(),
             "--ffn" => cfg.ffn_dim = next_arg(args, &mut i, "--ffn").parse().unwrap(),
+            "--experts" => cfg.num_experts = next_arg(args, &mut i, "--experts").parse().unwrap(),
+            "--top-k" => cfg.top_k = next_arg(args, &mut i, "--top-k").parse().unwrap(),
             "--seq-len" => cfg.max_seq_len = next_arg(args, &mut i, "--seq-len").parse().unwrap(),
             "--steps" => steps = next_arg(args, &mut i, "--steps").parse().unwrap(),
             "--batch" => batch_size = next_arg(args, &mut i, "--batch").parse().unwrap(),
@@ -951,19 +957,26 @@ fn cmd_v7_train(args: &[String]) {
         .map(|vt| parse_v7_qa_samples(vt, &bpe, cfg.max_seq_len, answer_only))
         .unwrap_or_default();
 
+    if cfg.n_kv_heads == 0 || cfg.n_kv_heads > cfg.n_heads || cfg.n_heads % cfg.n_kv_heads != 0 {
+        cfg.n_kv_heads = cfg.n_heads;
+    }
     let mut model = BitNetV7::new(cfg, bpe);
     println!(
-        "Model: d_model={} | layers={} | heads={} | ffn={} | seq_len={} | vocab={}",
+        "Model: d_model={} | layers={} | heads={}/{} (GQA) | ffn={} | experts={}/top-{} | seq_len={} | vocab={}",
         model.cfg.d_model,
         model.cfg.n_layers,
         model.cfg.n_heads,
+        model.cfg.kv_heads(),
         model.cfg.ffn_dim,
+        model.cfg.effective_experts(),
+        model.cfg.effective_top_k(),
         model.cfg.max_seq_len,
         model.cfg.vocab_size
     );
     println!(
-        "Params: {:.2}M total ({:.2}M 1.58-bit ternary, 0 n-gram LUT) | Packed Infer RAM: {:.2} MB",
+        "Params: {:.2}M total ({:.2}M active/tok, {:.2}M 1.58-bit ternary) | Packed Infer RAM: {:.2} MB",
         model.total_params() as f64 / 1e6,
+        model.active_params() as f64 / 1e6,
         model.ternary_params() as f64 / 1e6,
         model.packed_inference_bytes() as f64 / (1024.0 * 1024.0),
     );
@@ -1061,6 +1074,7 @@ fn cmd_v7_train(args: &[String]) {
 fn cmd_v7_chat(args: &[String]) {
     let mut load_path = String::new();
     let mut max_len: usize = 80;
+    let mut threads: usize = 0;
     let mut qa_mode = false;
     let mut scfg = SamplingConfig {
         temperature: 0.25,
@@ -1079,6 +1093,7 @@ fn cmd_v7_chat(args: &[String]) {
             "--top-k" => scfg.top_k = next_arg(args, &mut i, "--top-k").parse().unwrap(),
             "--top-p" => scfg.top_p = next_arg(args, &mut i, "--top-p").parse().unwrap(),
             "--seed" => scfg.seed = next_arg(args, &mut i, "--seed").parse().unwrap(),
+            "--threads" => threads = parse_threads(next_arg(args, &mut i, "--threads").parse().unwrap()),
             "--qa" => qa_mode = true,
             other => {
                 eprintln!("Unknown flag: {other}");
@@ -1086,6 +1101,10 @@ fn cmd_v7_chat(args: &[String]) {
             }
         }
         i += 1;
+    }
+
+    if threads == 0 {
+        threads = parse_threads(0);
     }
 
     if load_path.is_empty() {
@@ -1099,15 +1118,23 @@ fn cmd_v7_chat(args: &[String]) {
         process::exit(1);
     });
     println!(
-        "=== BitLM v7 Pure 1.58-bit Neural Chat (loaded {} in {:.3}s) ===",
+        "=== BitLM v7 Pure 1.58-bit Neural Chat (W1.58A8 NEON | loaded {} in {:.3}s) ===",
         load_path,
         t0.elapsed().as_secs_f64()
     );
     println!(
-        "Params: {:.2}M ({:.2}M 1.58-bit ternary, 0 n-gram LUT) | Packed RAM: {:.2} MB | qa={} | temp={:.2}",
+        "Arch: d={} L={} H={}/{} FFN={} MoE={}/top-{} | Params: {:.2}M ({:.2}M active) | 2-bit RAM: {:.2} MB | threads={} | qa={} | temp={:.2}",
+        model.cfg.d_model,
+        model.cfg.n_layers,
+        model.cfg.n_heads,
+        model.cfg.kv_heads(),
+        model.cfg.ffn_dim,
+        model.cfg.effective_experts(),
+        model.cfg.effective_top_k(),
         model.total_params() as f64 / 1e6,
-        model.ternary_params() as f64 / 1e6,
+        model.active_params() as f64 / 1e6,
         model.packed_inference_bytes() as f64 / (1024.0 * 1024.0),
+        threads,
         qa_mode,
         scfg.temperature
     );
@@ -1166,6 +1193,7 @@ fn cmd_v7_chat(args: &[String]) {
             max_len,
             &scfg,
             &mut rng,
+            threads,
             |chunk| {
                 utf8_pending.extend_from_slice(chunk);
                 match std::str::from_utf8(&utf8_pending) {
@@ -1208,6 +1236,145 @@ fn cmd_v7_chat(args: &[String]) {
     println!("Bye!");
 }
 
+fn cmd_v7_bench(args: &[String]) {
+    use bitlm::bitnet::{KvCache, V7Scratch};
+
+    let mut load_path: Option<String> = None;
+    let mut tokens_to_gen: usize = 128;
+    let mut threads: usize = 0;
+    let mut cfg = BitNetConfig {
+        vocab_size: 4096,
+        d_model: 2048,
+        n_layers: 16,
+        n_heads: 16,
+        n_kv_heads: 4,
+        ffn_dim: 1024,
+        num_experts: 16,
+        top_k: 2,
+        max_seq_len: 512,
+        seed: 2026,
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--load" => load_path = Some(next_arg(args, &mut i, "--load")),
+            "--d-model" => cfg.d_model = next_arg(args, &mut i, "--d-model").parse().unwrap(),
+            "--layers" => cfg.n_layers = next_arg(args, &mut i, "--layers").parse().unwrap(),
+            "--heads" => cfg.n_heads = next_arg(args, &mut i, "--heads").parse().unwrap(),
+            "--kv-heads" => cfg.n_kv_heads = next_arg(args, &mut i, "--kv-heads").parse().unwrap(),
+            "--ffn" => cfg.ffn_dim = next_arg(args, &mut i, "--ffn").parse().unwrap(),
+            "--experts" => cfg.num_experts = next_arg(args, &mut i, "--experts").parse().unwrap(),
+            "--top-k" => cfg.top_k = next_arg(args, &mut i, "--top-k").parse().unwrap(),
+            "--vocab" => cfg.vocab_size = next_arg(args, &mut i, "--vocab").parse().unwrap(),
+            "--seq-len" => cfg.max_seq_len = next_arg(args, &mut i, "--seq-len").parse().unwrap(),
+            "--tokens" => tokens_to_gen = next_arg(args, &mut i, "--tokens").parse().unwrap(),
+            "--threads" => threads = parse_threads(next_arg(args, &mut i, "--threads").parse().unwrap()),
+            other => {
+                eprintln!("Unknown flag: {other}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+
+    if threads == 0 {
+        threads = parse_threads(0);
+    }
+
+    let t_init = Instant::now();
+    let model = if let Some(ref lp) = load_path {
+        BitNetV7::load_packed(lp).unwrap_or_else(|e| {
+            eprintln!("Failed to load {lp}: {e}");
+            process::exit(1);
+        })
+    } else {
+        BitNetV7::new_inference_random(cfg, BpeTokenizer::byte_level())
+    };
+    let init_dt = t_init.elapsed().as_secs_f64();
+
+    let total_p = model.total_params();
+    let active_p = model.active_params();
+    let ternary_p = model.ternary_params();
+    let ram_mb = model.packed_inference_bytes() as f64 / (1024.0 * 1024.0);
+    let fp16_mb = (total_p * 2) as f64 / (1024.0 * 1024.0);
+
+    println!("=== BitLM v7 W1.58A8 CPU Inference Benchmark ===");
+    println!(
+        "Source : {} (loaded/init in {:.3}s)",
+        load_path.as_deref().unwrap_or("synthetic 2-bit packed model"),
+        init_dt
+    );
+    println!(
+        "Arch   : d={} | layers={} | heads={}/{} (GQA) | ffn={} | experts={}/top-{} | vocab={}",
+        model.cfg.d_model,
+        model.cfg.n_layers,
+        model.cfg.n_heads,
+        model.cfg.kv_heads(),
+        model.cfg.ffn_dim,
+        model.cfg.effective_experts(),
+        model.cfg.effective_top_k(),
+        model.cfg.vocab_size
+    );
+    println!(
+        "Params : {:.2}M total | {:.2}M active/tok ({:.1}%) | {:.2}M 1.58-bit ternary",
+        total_p as f64 / 1e6,
+        active_p as f64 / 1e6,
+        100.0 * active_p as f64 / total_p.max(1) as f64,
+        ternary_p as f64 / 1e6
+    );
+    println!(
+        "Memory : {:.2} MB packed 2-bit RAM vs {:.2} MB FP16 ({:.1}x smaller!)",
+        ram_mb,
+        fp16_mb,
+        fp16_mb / ram_mb.max(1e-6)
+    );
+
+    let mut cache = KvCache::new(&model.cfg);
+    let mut sc = V7Scratch::new(&model.cfg);
+    let mut logits = vec![0.0f32; model.cfg.vocab_size];
+
+    // Warmup 8 tokens
+    for t in 0..8usize {
+        let tok = ((t * 31 + 7) % model.cfg.vocab_size) as u16;
+        model.forward_one_token_fast(tok, &mut cache, &mut sc, &mut logits, threads);
+    }
+
+    // Measure 1-thread vs N-thread throughput
+    let thread_modes: Vec<usize> = if threads > 1 {
+        vec![1, threads]
+    } else {
+        vec![1]
+    };
+
+    for &th in &thread_modes {
+        cache.clear();
+        let mut next_tok: u16 = 1;
+        let t0 = Instant::now();
+        for _ in 0..tokens_to_gen {
+            model.forward_one_token_fast(next_tok, &mut cache, &mut sc, &mut logits, th);
+            // Greedy argmax to prevent dead-code elimination
+            let mut best_i = 0usize;
+            let mut best_v = f32::NEG_INFINITY;
+            for (idx, &v) in logits.iter().enumerate() {
+                if v > best_v {
+                    best_v = v;
+                    best_i = idx;
+                }
+            }
+            next_tok = best_i as u16;
+        }
+        let dt = t0.elapsed().as_secs_f64().max(1e-9);
+        let tok_s = tokens_to_gen as f64 / dt;
+        let ms_tok = 1000.0 / tok_s;
+        let active_gops = (active_p as f64 * 2.0 * tok_s) / 1e9;
+        println!(
+            "Run {:>2}T: {:>4} tok in {:.3}s -> {:>8.1} tok/s ({:>6.2} ms/tok | {:>6.2} eff. GOPS)",
+            th, tokens_to_gen, dt, tok_s, ms_tok, active_gops
+        );
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -1223,6 +1390,7 @@ fn main() {
         "bench" => cmd_bench(&args[2..]),
         "v7-train" => cmd_v7_train(&args[2..]),
         "v7-chat" => cmd_v7_chat(&args[2..]),
+        "v7-bench" => cmd_v7_bench(&args[2..]),
         "-h" | "--help" | "help" => print_usage(),
         cmd => {
             eprintln!("Unknown subcommand: {cmd}");
