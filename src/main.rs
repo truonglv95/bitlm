@@ -54,6 +54,7 @@ USAGE:
   bitlm zero-depth-test  [--bench-dir data/benchmarks] [--pretrain-dir data/zero_pretrain]
   bitlm zero-causal-test [--bench-dir data/benchmarks] [--pretrain-dir data/zero_pretrain] [--threads 0]
   bitlm zero-world-test  [--bench-dir data/benchmarks]
+  bitlm zero-neuro-export [--bench-dir data/benchmarks] [--pretrain-dir data/zero_pretrain] [--out data/zero_pretrain/neuro_sym_packets.jsonl] [--query-file <TXT>] [--threads 0]
   bitlm hybrid-chat    --load <FILE.bitnet> [--doc <DOC.txt>] [--len 120] [--temp 0.2] [--threads 4]
 "#
     );
@@ -2239,6 +2240,36 @@ fn cmd_zero_world_test(args: &[String]) {
     bitlm::zero_world::run_zero_world_test(&bench_dir);
 }
 
+fn cmd_zero_neuro_export(args: &[String]) {
+    let mut bench_dir = "data/benchmarks".to_string();
+    let mut pretrain_dir = "data/zero_pretrain".to_string();
+    let mut out_path = "data/zero_pretrain/neuro_sym_packets.jsonl".to_string();
+    let mut query_file: Option<String> = None;
+    let mut threads = 0usize;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bench-dir" => bench_dir = next_arg(args, &mut i, "--bench-dir"),
+            "--pretrain-dir" => pretrain_dir = next_arg(args, &mut i, "--pretrain-dir"),
+            "--out" => out_path = next_arg(args, &mut i, "--out"),
+            "--query-file" => query_file = Some(next_arg(args, &mut i, "--query-file")),
+            "--threads" => threads = next_arg(args, &mut i, "--threads").parse().unwrap_or(0),
+            other => {
+                eprintln!("Unknown flag for zero-neuro-export: {other}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+    bitlm::zero_causal::run_zero_neuro_export(
+        &bench_dir,
+        &pretrain_dir,
+        &out_path,
+        query_file.as_deref(),
+        parse_threads(threads),
+    );
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -2268,6 +2299,7 @@ fn main() {
         "zero-depth-test" => cmd_zero_depth_test(&args[2..]),
         "zero-causal-test" => cmd_zero_causal_test(&args[2..]),
         "zero-world-test" => cmd_zero_world_test(&args[2..]),
+        "zero-neuro-export" => cmd_zero_neuro_export(&args[2..]),
         "hybrid-chat" => cmd_hybrid_chat(&args[2..]),
         "-h" | "--help" | "help" => print_usage(),
         cmd => {

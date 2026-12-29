@@ -19,15 +19,16 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::zero_v2::{
-    McItem, SparseMarginLearner, fnv1a64, fold_ascii, load_arc, mix64, pair_hash, split_sentences,
-    tokenize_words,
+    McItem, SparseMarginLearner, fnv1a64, fold_ascii, load_arc, load_babi, mix64, pair_hash,
+    split_sentences, tokenize_words,
 };
 use crate::zero_v4::Zero3Brain;
+use crate::zero_world::SymbolicWorldModel;
 
 // ============================================================================
 // 0. Op Counter, Inflectional Stemmer & Universal Discourse Cues (0 Hardcoded Physics!)
@@ -1899,6 +1900,376 @@ pub fn run_zero_causal_test(bench_dir: &str, pretrain_dir: &str, threads: usize)
         );
     }
     println!("===============================================================================================");
+}
+
+// ============================================================================
+// 5. Bài Test 4 Bridge: Fast `.zero3` (2.0M Docs) + Causal + World-Model Exporter
+// ============================================================================
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Streams a corpus `.txt` file ONCE and collects exact text lines for only the requested `doc_id`s (`~0.8s` for 1.25M lines!).
+/// Note: `.zero3` assigns `doc_id` sequentially to non-empty lines with `>= 4` folded tokens (`>= 2` chars).
+fn materialize_zero3_docs(corpus_path: &str, wanted: &HashSet<u32>, max_docs: usize) -> HashMap<u32, String> {
+    let mut out = HashMap::with_capacity(wanted.len());
+    if wanted.is_empty() {
+        return out;
+    }
+    let Ok(f) = File::open(corpus_path) else {
+        return out;
+    };
+    let reader = BufReader::with_capacity(1 << 20, f);
+    let mut doc_id = 0u32;
+    for ln in reader.lines().map_while(Result::ok) {
+        let t = ln.trim();
+        if t.is_empty() {
+            continue;
+        }
+        // Match Zero3Brain::build_streaming_and_open exact filtering (lines with >= 4 folded tokens!)
+        let tok_cnt = tokenize_words(t)
+            .into_iter()
+            .filter(|w| fold_ascii(w).len() >= 2)
+            .count();
+        if tok_cnt < 4 {
+            continue;
+        }
+        if wanted.contains(&doc_id) {
+            let trimmed: String = t.chars().take(360).collect();
+            out.insert(doc_id, trimmed);
+            if out.len() == wanted.len() {
+                break;
+            }
+        }
+        doc_id += 1;
+        if doc_id as usize >= max_docs {
+            break;
+        }
+    }
+    out
+}
+
+/// Queries one `Zero3Brain` for top-`k` document IDs matching `query_text`.
+fn query_brain_top_docs(brain: &Zero3Brain, query_text: &str, top_k: usize) -> Vec<u32> {
+    let ws: Vec<String> = tokenize_words(query_text)
+        .into_iter()
+        .map(|w| fold_ascii(&w))
+        .filter(|w| w.len() >= 2)
+        .collect();
+    let mut q: Vec<(u32, i32)> = Vec::new();
+    let mut seen = HashSet::new();
+    for w in &ws {
+        let h = uni32(w);
+        if seen.insert(h) && !brain.is_stop32(h) {
+            q.push((h, brain.idf32(h) * 2));
+        }
+    }
+    for p in ws.windows(2) {
+        let h1 = uni32(&p[0]);
+        let h2 = uni32(&p[1]);
+        if !brain.is_stop32(h1) || !brain.is_stop32(h2) {
+            q.push((bi32(&p[0], &p[1]), (brain.idf32(h1) + brain.idf32(h2)) * 2));
+        }
+    }
+    brain
+        .query_exact_weighted(&q, top_k)
+        .into_iter()
+        .map(|(did, _)| did)
+        .collect()
+}
+
+/// Computes Stage-3/4 BitLM-Zero score vector for all choices (for calibrated neuro-symbolic fusion!).
+fn stage_choice_scores(sigs: &[ChoiceSignals], stage: usize) -> Vec<i64> {
+    let n = sigs.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let neg_q = stage >= 4 && sigs[0].is_neg_q;
+    let why_q = sigs[0].is_why_q;
+    let eff_q = sigs[0].is_eff_q;
+
+    let r_wj1 = znorm_ranks(&sigs.iter().map(|s| s.w_j1).collect::<Vec<_>>());
+    let r_wj3 = znorm_ranks(&sigs.iter().map(|s| s.w_j3).collect::<Vec<_>>());
+    let r_wju = znorm_ranks(&sigs.iter().map(|s| s.w_ju).collect::<Vec<_>>());
+    let r_wjb = znorm_ranks(&sigs.iter().map(|s| s.w_jb).collect::<Vec<_>>());
+    let r_wh2 = znorm_ranks(&sigs.iter().map(|s| s.w_h2d).collect::<Vec<_>>());
+    let r_wpm = znorm_ranks(&sigs.iter().map(|s| s.w_pmi).collect::<Vec<_>>());
+    let r_wbi = znorm_ranks(&sigs.iter().map(|s| s.w_bip).collect::<Vec<_>>());
+    let r_sj1 = znorm_ranks(&sigs.iter().map(|s| s.s_j1).collect::<Vec<_>>());
+    let r_sj3 = znorm_ranks(&sigs.iter().map(|s| s.s_j3).collect::<Vec<_>>());
+    let r_sju = znorm_ranks(&sigs.iter().map(|s| s.s_ju).collect::<Vec<_>>());
+    let r_spm = znorm_ranks(&sigs.iter().map(|s| s.s_pmi).collect::<Vec<_>>());
+    let r_cj1 = znorm_ranks(&sigs.iter().map(|s| s.core_j1).collect::<Vec<_>>());
+    let r_cpm = znorm_ranks(&sigs.iter().map(|s| s.core_pmi).collect::<Vec<_>>());
+    let r_ctd = znorm_ranks(&sigs.iter().map(|s| s.choice_truth_doc).collect::<Vec<_>>());
+    let r_ctc = znorm_ranks(&sigs.iter().map(|s| s.choice_truth_cause).collect::<Vec<_>>());
+    let r_cf1 = znorm_ranks(&sigs.iter().map(|s| s.cause_1hop_fwd).collect::<Vec<_>>());
+    let r_cf2 = znorm_ranks(&sigs.iter().map(|s| s.cause_2hop_fwd).collect::<Vec<_>>());
+    let r_cr1 = znorm_ranks(&sigs.iter().map(|s| s.cause_1hop_rev).collect::<Vec<_>>());
+    let r_cr2 = znorm_ranks(&sigs.iter().map(|s| s.cause_2hop_rev).collect::<Vec<_>>());
+    let r_tx1 = znorm_ranks(&sigs.iter().map(|s| s.taxo_1hop).collect::<Vec<_>>());
+    let r_tx2 = znorm_ranks(&sigs.iter().map(|s| s.taxo_2hop).collect::<Vec<_>>());
+    let r_con = znorm_ranks(&sigs.iter().map(|s| s.contrast_pen).collect::<Vec<_>>());
+
+    let mut out = Vec::with_capacity(n);
+    for ci in 0..n {
+        let mut sc = r_wj1[ci] * 3
+            + r_wj3[ci] * 4
+            + r_wju[ci] * 4
+            + r_wjb[ci] * 2
+            + r_wh2[ci] * 2
+            + r_wpm[ci] * 3
+            + r_wbi[ci] * 2
+            + r_sj1[ci] * 2
+            + r_sj3[ci] * 2
+            + r_sju[ci] * 2
+            + r_spm[ci] * 2;
+        if stage >= 3 {
+            let fwd_w = if eff_q { 4 } else { 2 };
+            let rev_w = if why_q { 4 } else { 2 };
+            sc += r_cf1[ci] * fwd_w
+                + r_cf2[ci] * (fwd_w - 1)
+                + r_cr1[ci] * rev_w
+                + r_cr2[ci] * (rev_w - 1)
+                + r_tx1[ci] * 3
+                + r_tx2[ci] * 2
+                + r_cj1[ci] * 3
+                + r_cpm[ci] * 2
+                + r_ctd[ci] * 2
+                + r_ctc[ci] * 2
+                - r_con[ci];
+        }
+        if stage >= 4 {
+            sc += sigs[ci].signed_1hop_agree.clamp(-250, 250) * 3
+                + sigs[ci].signed_2hop_agree.clamp(-250, 250) * 2;
+        }
+        if neg_q {
+            sc = -sc;
+        }
+        out.push(sc);
+    }
+    out
+}
+
+/// Formats top concise causal & signed-polarity hints from `CausalConceptGraph` for question `q`.
+fn format_causal_hints(cg: &CausalConceptGraph, q: &str) -> String {
+    let (q_ids, _, _) = extract_clause_concepts(q);
+    let mut hints: Vec<String> = Vec::new();
+    for &uid in q_ids.iter().take(6) {
+        let Some(uw) = cg.id_to_word.get(&uid) else { continue };
+        if let Some(snbrs) = cg.signed_cause.get(&uid) {
+            if let Some(&(vid, _w, sgn)) = snbrs.first() {
+                if let Some(vw) = cg.id_to_word.get(&vid) {
+                    let rel = if sgn > 0 { "increases with" } else { "decreases as" };
+                    hints.push(format!("{vw} {rel} {uw}"));
+                }
+            }
+        } else if let Some(fnbrs) = cg.fwd_cause.get(&uid) {
+            if let Some(&(vid, _w)) = fnbrs.first() {
+                if let Some(vw) = cg.id_to_word.get(&vid) {
+                    hints.push(format!("{uw} causes/relates to {vw}"));
+                }
+            }
+        }
+        if hints.len() >= 4 {
+            break;
+        }
+    }
+    hints.join("; ")
+}
+
+/// Exports Neuro-Symbolic Packets (Mode A) or resolves a batch of neural-decomposed queries (Mode B)
+/// across the 2.0M-doc Dual-Brain `.zero3` in pure Rust CPU (`0` MatMul, `0` Backprop!).
+pub fn run_zero_neuro_export(
+    bench_dir: &str,
+    pretrain_dir: &str,
+    out_path: &str,
+    query_file: Option<&str>,
+    threads: usize,
+) {
+    let t0 = Instant::now();
+    let wiki_z3 = format!("{pretrain_dir}/en_million.zero3");
+    let stem_z3 = format!("{pretrain_dir}/stem_causal.zero3");
+    let wiki_txt = format!("{pretrain_dir}/en_million.txt");
+    let stem_txt = format!("{pretrain_dir}/stem_causal_corpus.txt");
+
+    let wiki_brain = Zero3Brain::open_zero3(&wiki_z3).expect("open en_million.zero3");
+    let stem_brain = Zero3Brain::open_zero3(&stem_z3).expect("open stem_causal.zero3");
+
+    // ---- Mode B: Fast batch `.zero3` text retrieval for Neural-Decomposed Queries (System 5!) ----
+    if let Some(qf) = query_file {
+        let f = File::open(qf).expect("open query_file");
+        let queries: Vec<String> = BufReader::new(f).lines().map_while(Result::ok).collect();
+        let mut per_q_wiki: Vec<Vec<u32>> = Vec::with_capacity(queries.len());
+        let mut per_q_stem: Vec<Vec<u32>> = Vec::with_capacity(queries.len());
+        let mut want_w = HashSet::new();
+        let mut want_s = HashSet::new();
+        for q in &queries {
+            let wd = query_brain_top_docs(&wiki_brain, q, 2);
+            let sd = query_brain_top_docs(&stem_brain, q, 2);
+            for &d in &wd { want_w.insert(d); }
+            for &d in &sd { want_s.insert(d); }
+            per_q_wiki.push(wd);
+            per_q_stem.push(sd);
+        }
+        let map_w = materialize_zero3_docs(&wiki_txt, &want_w, 1_300_000);
+        let map_s = materialize_zero3_docs(&stem_txt, &want_s, 1_000_000);
+        let out_f = File::create(out_path).expect("create out_path");
+        let mut bw = BufWriter::new(out_f);
+        for i in 0..queries.len() {
+            let mut facts: Vec<String> = Vec::new();
+            for &d in &per_q_wiki[i] {
+                if let Some(s) = map_w.get(&d) { facts.push(s.clone()); }
+            }
+            for &d in &per_q_stem[i] {
+                if let Some(s) = map_s.get(&d) { facts.push(s.clone()); }
+            }
+            let joined = facts.iter().map(|s| format!("\"{}\"", json_escape(s))).collect::<Vec<_>>().join(",");
+            writeln!(bw, "{{\"idx\":{i},\"facts\":[{joined}]}}").unwrap();
+        }
+        bw.flush().unwrap();
+        println!(
+            "[zero-neuro-export] Resolved {} neural-decomposed queries over 2.0M .zero3 docs in {:.2}s -> {out_path}",
+            queries.len(),
+            t0.elapsed().as_secs_f64()
+        );
+        return;
+    }
+
+    // ---- Mode A: Full Neuro-Symbolic Packet Export (ARC-C 300 + ARC-E 150 + bAbI Hard 150) ----
+    let causal_graph =
+        CausalConceptGraph::build_from_corpora(&[wiki_txt.as_str(), stem_txt.as_str()], threads)
+            .expect("build 2M causal graph");
+
+    let arc_c: Vec<McItem> = load_arc(&format!("{bench_dir}/arc_challenge_test.jsonl"))
+        .unwrap_or_default()
+        .into_iter()
+        .take(300)
+        .collect();
+    let arc_e: Vec<McItem> = load_arc(&format!("{bench_dir}/arc_easy_test.jsonl"))
+        .unwrap_or_default()
+        .into_iter()
+        .take(150)
+        .collect();
+
+    // Train SymbolicWorldModel on bAbI Hard train in 0.02s CPU!
+    let babi_tr = load_babi(&format!("{bench_dir}/babi_hard_train.jsonl")).unwrap_or_default();
+    let babi_te_all = load_babi(&format!("{bench_dir}/babi_hard_test.jsonl")).unwrap_or_default();
+    let mut wm = SymbolicWorldModel::new();
+    if !babi_tr.is_empty() {
+        wm.fit(&babi_tr, 6);
+    }
+    // Select balanced 30 test items per task (T4, T16, T17, T18, T19 = 150 bAbI Hard test items!)
+    let mut babi_sub = Vec::with_capacity(150);
+    let mut t_cnt: HashMap<usize, usize> = HashMap::new();
+    for it in &babi_te_all {
+        let c = t_cnt.entry(it.task).or_insert(0);
+        if *c < 30 {
+            *c += 1;
+            babi_sub.push(it.clone());
+        }
+    }
+
+    // Collect top doc IDs & zero scores for all MC items first
+    let mut want_w = HashSet::new();
+    let mut want_s = HashSet::new();
+    struct McPacket {
+        suite: &'static str,
+        item: McItem,
+        wiki_dids: Vec<u32>,
+        stem_dids: Vec<u32>,
+        zero_scores: Vec<i64>,
+        causal_hints: String,
+    }
+    let mut packets: Vec<McPacket> = Vec::with_capacity(arc_c.len() + arc_e.len());
+
+    for (suite, list) in [("arc_challenge", &arc_c), ("arc_easy", &arc_e)] {
+        for it in list {
+            let sigs = compute_dual_signals(&wiki_brain, &stem_brain, &causal_graph, it);
+            let z_sc = stage_choice_scores(&sigs, 3);
+            let core_q = extract_core_question_sentence(&it.question);
+            let combined_q = format!("{} {} {}", core_q, it.question, it.choices.join(" "));
+            let wd = query_brain_top_docs(&wiki_brain, &combined_q, 2);
+            let sd = query_brain_top_docs(&stem_brain, &combined_q, 2);
+            for &d in &wd { want_w.insert(d); }
+            for &d in &sd { want_s.insert(d); }
+            let hints = format_causal_hints(&causal_graph, &it.question);
+            packets.push(McPacket {
+                suite,
+                item: it.clone(),
+                wiki_dids: wd,
+                stem_dids: sd,
+                zero_scores: z_sc,
+                causal_hints: hints,
+            });
+        }
+    }
+
+    let map_w = materialize_zero3_docs(&wiki_txt, &want_w, 1_300_000);
+    let map_s = materialize_zero3_docs(&stem_txt, &want_s, 1_000_000);
+
+    let out_f = File::create(out_path).expect("create neuro_sym_packets.jsonl");
+    let mut bw = BufWriter::new(out_f);
+
+    for p in &packets {
+        let mut facts: Vec<String> = Vec::new();
+        for &d in &p.wiki_dids {
+            if let Some(s) = map_w.get(&d) { facts.push(s.clone()); }
+        }
+        for &d in &p.stem_dids {
+            if let Some(s) = map_s.get(&d) { facts.push(s.clone()); }
+        }
+        let ch_json = p.item.choices.iter().map(|c| format!("\"{}\"", json_escape(c))).collect::<Vec<_>>().join(",");
+        let f_json = facts.iter().map(|s| format!("\"{}\"", json_escape(s))).collect::<Vec<_>>().join(",");
+        let sc_json = p.zero_scores.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",");
+        writeln!(
+            bw,
+            "{{\"suite\":\"{}\",\"question\":\"{}\",\"choices\":[{}],\"answer_idx\":{},\"facts\":[{}],\"causal_hints\":\"{}\",\"zero_scores\":[{}]}}",
+            p.suite,
+            json_escape(&p.item.question),
+            ch_json,
+            p.item.answer_idx,
+            f_json,
+            json_escape(&p.causal_hints),
+            sc_json
+        )
+        .unwrap();
+    }
+
+    for it in &babi_sub {
+        let wm_pred = wm.predict(it);
+        writeln!(
+            bw,
+            "{{\"suite\":\"babi_hard\",\"task\":{},\"passage\":\"{}\",\"question\":\"{}\",\"answer\":\"{}\",\"wm_pred\":\"{}\"}}",
+            it.task,
+            json_escape(&it.passage),
+            json_escape(&it.question),
+            json_escape(&it.answer),
+            json_escape(&wm_pred)
+        )
+        .unwrap();
+    }
+    bw.flush().unwrap();
+    println!(
+        "[zero-neuro-export] Exported {} ARC-C + {} ARC-E + {} bAbI Hard Neuro-Symbolic packets in {:.2}s CPU -> {out_path}",
+        arc_c.len(),
+        arc_e.len(),
+        babi_sub.len(),
+        t0.elapsed().as_secs_f64()
+    );
 }
 
 #[cfg(test)]
