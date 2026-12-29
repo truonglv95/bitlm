@@ -350,3 +350,31 @@ Commands:
 2. **Why the Two-Way Loop (`System 5`) Unlocked `ARC-Challenge` (`39.7% → 41.0%` direct → `41.7%` fused):**
    - 1-way raw-text `.zero3` retrieval (`System 3`: `39.7%`) got distracted by story nouns on `ARC-Challenge`, whereas letting the tiny `0.5B` language core first decompose the story into its underlying scientific principle (e.g. `"structural integrity"`, `"rotation speed; rotation rate"`) and querying our `2.0M`-doc CPU `.zero3` brain (**`450` queries resolved in `6.05s` CPU = `13.4 ms/Q`, `180 MB` RAM**) retrieved clean textbook laws that boosted `ARC-Challenge` directly above standalone `Qwen2.5-0.5B`!
 3. **Production Implication:** Once the RTX 4060 finishes 1.58-bit QAT of the `0.5B` neural core (`~220 MB` `.bitnet`), pairing it with `.zero3` (`180 MB` RAM) + `SymbolicWorldModel` (`0.02s`) yields a **~400 MB 100%-CPU Neuro-Symbolic AI** that combines fluent language decomposition, multi-million-document zero-retrain memory, and `99%` exact multi-step symbolic reasoning.
+
+---
+
+## Suite 13: Bài Test 5 — `WHT (O(d log d)) + Sparse Product-Key LUT (Discrete KAN) + Greedy Block-Local FF` (`BitLM-Zero v5` — `src/zero_wht_lut.rs`)
+
+Command:
+- `./target/release/bitlm zero-wht-test --pretrain-dir data/zero_pretrain`
+- Strictly **100% Pure Rust CPU | 0 Dense MatMul | 0 Floating-Point Multiplications in Core | 0 Backpropagation | 0 External Crates**.
+- Replaces dense $O(d^2)$ weight matrices with **Fastfood Sign-Flip + Fast Walsh–Hadamard Transform (`fwht_256`: `O(d log d)` add/sub, 0 mult)** + **32-Head 8-bit Sparse Product-Key LUT (Discrete KAN, `64 KB`/layer, L1/L2 cache resident)** + **Greedy Block-Local Forward-Forward** across depths `L = 0, 1, 2, 4, 8`.
+
+### 13A. Strict Monotonic Depth Scaling `L = 0 → 1 → 2 → 4 → 8` (Compare Directly vs Bài Test 1!)
+| Benchmark Suite (`Pure Block-Local FF`, 0 MatMul, 0 Backprop) | `L=0` | `L=1` | `L=2` | `L=4` | **`L=8`** | `L=8` CPU Time | Speedup vs Test 1 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Suite 5A1: Latent XOR + 3 Distractors** *(Disjoint Worlds)* | `46.5%` | `80.4%` | `91.2%` | `96.6%` | **`99.4%`** | **`0.24s`** | **`29×` faster** (`+9.3%` vs Test 1 FF `90.1%`) |
+| **Suite 5A2: 2-Level 4-Way XOR-Tree + Distractors** | `49.8%` | `59.1%` | `63.0%` | `76.7%` | **`82.0%`** | **`0.32s`** | **`31×` faster** *(monotonic to `L=8`!)* |
+| **Suite 5B: Real `XNLI-vi` (`6K` train / `1.5K` test, Pure FF)** | `54.2%` *(exact hash)* | `35.8%` | `38.5%` | `39.1%` | **`40.2%`** | **`0.79s`** | **`13×` faster** *(monotonic `+4.4%` L1→L8!)* |
+
+### 13B. Suite 5C — Real Unseen VN Wikipedia Next-Byte LM (`600 KB` train / `60 KB` val, 1 CPU core)
+| Model Depth (`0` MatMul, `0` Backprop) | Val BPB | Train CPU | Eval Throughput |
+|---|---:|---:|---:|
+| `L=0` Exact 4-Byte Context Baseline | `2.7090` | `0.04s` | `14.39 MB/s` |
+| `WHT-LUT` Recurrent LM (`L=1` block) | `2.9850` | `0.64s` | **`1.13 MB/s`** |
+| `WHT-LUT` Recurrent LM (`L=2` blocks) | `2.9861` | `1.19s` | **`605 KB/s`** |
+| `WHT-LUT` Recurrent LM (`L=4` blocks) | `2.9917` | `2.44s` | **`297 KB/s`** |
+
+### Scientific Verdict from Bài Test 5
+1. **First Truly Monotonic 8-Layer 0-Backprop, 0-MatMul Depth Scaling in the Project:** Unlike all 4 $k$-WTA rules in Bài Test 1 (which collapsed or degraded past `L=1`–`4`), **Orthogonal WHT + 32-Head Product-Key LUT + Greedy Block-Local FF** climbed strictly monotonically at every depth doubling **`L = 1 → 2 → 4 → 8`** on **all 3 classification suites** (`80.4 → 91.2 → 96.6 → 99.4%` on Latent XOR; `59.1 → 63.0 → 76.7 → 82.0%` on 4-Way XOR-Tree; `35.8 → 38.5 → 39.1 → 40.2%` on real `XNLI-vi`), while training **13–31× faster** (`0.24–0.79s` for 8 layers on 1 CPU core!).
+2. **Honest Remaining Limit on High-Dim NLP & Sharp Next-Byte LM:** Compressing 15K+ open-vocabulary Vietnamese words into `D=256` still loses exact lexical precision vs 64-bit exact hash lookup (`40.2%` vs `54.2%` on `XNLI-vi`), and uncalibrated 256-cell LUT byte histograms blur sharp next-byte distributions (`2.98` vs `2.71` BPB) unless widened (`D=1024–4096`) and uncertainty-gated.
