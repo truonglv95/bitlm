@@ -25,6 +25,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::process::Command;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::thread;
 use std::time::Instant;
@@ -2445,6 +2446,57 @@ pub struct UnifiedTrainConfig {
     pub save_path: String,
     pub resume_path: Option<String>,
     pub filter_bot_stubs: bool,
+    pub hf_repo: Option<String>,
+    pub hf_run: String,
+    pub corpus_dir: Option<String>,
+}
+
+fn detect_python_bin() -> String {
+    if let Ok(p) = std::env::var("BITLM_PYTHON") {
+        if !p.trim().is_empty() {
+            return p;
+        }
+    }
+    for cand in [".venv/bin/python3", ".venv/Scripts/python.exe", "python3", "python"] {
+        if cand.contains('/') {
+            if Path::new(cand).exists() {
+                return cand.to_string();
+            }
+        } else if Command::new(cand).arg("--version").output().is_ok() {
+            return cand.to_string();
+        }
+    }
+    "python3".to_string()
+}
+
+fn sync_unified_hf(action: &str, repo: &str, ckpt_path: &str, run_name: &str, corpus_dir: Option<&str>, include_best: bool) -> bool {
+    let py = detect_python_bin();
+    let mut cmd = Command::new(&py);
+    cmd.arg("scripts/unified_sync.py")
+        .arg(action)
+        .arg("--repo")
+        .arg(repo)
+        .arg("--ckpt")
+        .arg(ckpt_path)
+        .arg("--run-name")
+        .arg(run_name);
+    if let Some(cd) = corpus_dir {
+        cmd.arg("--corpus-dir").arg(cd);
+    }
+    if action == "push" && include_best {
+        cmd.arg("--include-best");
+    }
+    match cmd.status() {
+        Ok(st) if st.success() => true,
+        Ok(st) => {
+            eprintln!("  [WARN] HF sync ({action}) exited with status {st} (training continues safely)");
+            false
+        }
+        Err(e) => {
+            eprintln!("  [WARN] Failed to launch HF sync ({py} scripts/unified_sync.py): {e}");
+            false
+        }
+    }
 }
 
 fn expand_corpus_paths(inputs: &[String]) -> Vec<String> {
@@ -2481,11 +2533,16 @@ fn load_mem_sft_docs(path: &str) -> Vec<String> {
         if b.is_empty() {
             continue;
         }
+        // Preserve already-grounded `[MEM] ... [/MEM]\nHỏi: ...\nĐáp: ...` blocks verbatim (e.g. UIT-ViQuAD2.0!)
+        if b.starts_with("[MEM]") && b.contains("[/MEM]") && b.contains("Đáp:") {
+            out.push(format!("{b}\n"));
+            continue;
+        }
         if let Some(ans_pos) = b.find("Đáp:") {
             let q_part = b[..ans_pos].trim();
             let a_part = b[ans_pos + "Đáp:".len()..].trim();
             if q_part.len() >= 8 && a_part.len() >= 4 {
-                // Grounded `[MEM]` version (teaches 2D WHT-DeltaNet to extract/synthesize from `[MEM]`!)
+                // Grounded `[MEM]` fallback for plain QA files without external context
                 let snippet: String = a_part.chars().take(240).collect();
                 out.push(format!("[MEM] {snippet} [/MEM]\n{q_part}\nĐáp: {a_part}\n"));
                 // Direct QA version
@@ -2581,8 +2638,33 @@ pub fn run_unified_train(cfg: &UnifiedTrainConfig) {
         t_load.elapsed().as_secs_f64()
     );
 
+    // Resolve `--resume hf` automatically by pulling latest checkpoint from HF Hub!
+    let effective_resume: Option<String> = match cfg.resume_path.as_deref() {
+        Some("hf") => {
+            if let Some(ref repo) = cfg.hf_repo {
+                println!(
+                    "Pulling latest checkpoint from HF Hub ({repo}/{}) -> {} ...",
+                    cfg.hf_run, cfg.save_path
+                );
+                if sync_unified_hf("pull", repo, &cfg.save_path, &cfg.hf_run, cfg.corpus_dir.as_deref(), false)
+                    && Path::new(&cfg.save_path).exists()
+                {
+                    Some(cfg.save_path.clone())
+                } else {
+                    println!("  No remote checkpoint found yet; starting fresh training run.");
+                    None
+                }
+            } else {
+                eprintln!("Error: --resume hf requires --hf-repo <USER/REPO>");
+                std::process::exit(1);
+            }
+        }
+        Some(other) => Some(other.to_string()),
+        None => None,
+    };
+
     // Build or resume checkpoint
-    let mut ckpt = if let Some(ref rpath) = cfg.resume_path {
+    let mut ckpt = if let Some(ref rpath) = effective_resume {
         let p = Path::new(rpath);
         let t_r = Instant::now();
         let loaded = UnifiedCheckpoint::load(p).unwrap_or_else(|e| {
@@ -2801,6 +2883,16 @@ pub fn run_unified_train(cfg: &UnifiedTrainConfig) {
                     gen_tps,
                     sample
                 );
+                if let Some(ref repo) = cfg.hf_repo {
+                    let _ = sync_unified_hf(
+                        "push",
+                        repo,
+                        &cfg.save_path,
+                        &cfg.hf_run,
+                        cfg.corpus_dir.as_deref(),
+                        !star.is_empty(),
+                    );
+                }
             }
             Err(e) => eprintln!("  [ERROR] Failed to save checkpoint {}: {e}", cfg.save_path),
         }

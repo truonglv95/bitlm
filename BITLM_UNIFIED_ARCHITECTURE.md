@@ -379,4 +379,83 @@ Các lệnh tương tác trong phiên chat:
 | `--lr-start` / `--lr-end` | `0.006` / `0.0005` | Lịch Cosine LR decay xuyên suốt `--tokens` |
 | `--skip-thr` | `0.70` | Ngưỡng xác suất Surprise-Gated Backprop |
 | `--keep-stubs` | *(lọc bật)* | Giữ nguyên bài bot-stub Wikipedia nếu cần |
-| `--save` / `--resume` | `checkpoints/bitlm_unified.unified` | Đường dẫn lưu / nạp tiếp checkpoint `.unified` |
+| `--save` / `--resume` | `checkpoints/bitlm_unified.unified` | Đường dẫn lưu / nạp tiếp checkpoint (hỗ trợ `--resume hf` để tự tải từ HF Hub!) |
+| `--hf-repo` / `--hf-run` | *(tắt)* / `d512_l4` | Tự động đẩy `.unified` + `.best.unified` + `unified_state.json` lên HF Hub sau mỗi chặng lưu |
+| `--corpus-dir` | *(tắt)* | Thư mục chứa `manifest.json` để gắn & kiểm tra `corpus_sha256` giữa các máy |
+
+---
+
+## 6. Bộ Dữ Liệu Tiếng Việt Sạch Từ Hugging Face & Đồng Bộ Đa Máy Tự Động
+
+Để tránh rác web crawl và bảo đảm **mọi máy (Mac / Linux / Windows) dùng đúng 100% cùng bộ dữ liệu & cùng `data_cursor` (khớp `SHA256`)**, repo đi kèm 2 script chuẩn hóa:
+
+### 6.1. Pipeline Lọc Dữ Liệu 6 Lớp ([`scripts/prepare_clean_vi_corpus.py`](scripts/prepare_clean_vi_corpus.py))
+
+Stream trực tiếp từng row-group Parquet qua HTTP Range-Request (`HfFileSystem` + `pyarrow`, không cần tải file 4–5 GB) từ các nguồn sạch mở công khai trên Hugging Face:
+- **`wikimedia/wikipedia` (`20231101.vi`)** + **`HuggingFaceFW/fineweb-2` (`vie_Latn`, lọc `language_score >= 0.92` & `minhash_cluster_size <= 5`)** → `train_clean.txt`
+- **`taidng/UIT-ViQuAD2.0` (`train` only)** + **`bkai-foundation-models/vi-alpaca`** → `mem_qa_clean.txt` (giữ nguyên định dạng đọc hiểu thật `[MEM] <đoạn văn gốc> [/MEM]\nHỏi: ...\nĐáp: ...`)
+- **6 lớp lọc chất lượng:** (1) Chống rò rỉ `val`/`Belebele`/`ViQuAD val` (Zero-Leakage), (2) Lọc bài bot-stub Wikipedia & spam quảng cáo/cá cược, (3) Kiểm định tỷ lệ dấu tiếng Việt UTF-8 thật (`12%–52%`), (4) Kiểm định cấu trúc câu & lọc lặp 4-gram SEO, (5) Khử trùng lặp 2 tầng (Exact + Shingle 9 từ), (6) Xuất `manifest.json` kèm `SHA256`.
+
+**Bản 120 MB + 43.5 MB QA sạch đã được build & đẩy sẵn lên HF Dataset riêng:**
+- `truonglv4/bitlm-clean-vi-corpus` (`train_clean.txt` = `120.00 MB` / `254,693` đoạn sạch / `~35.3M` unique BPE-4K token, `mem_qa_clean.txt` = `43.48 MB` gồm `18,697` `UIT-ViQuAD2.0` `[MEM]` + `25,000` `vi-alpaca`).
+- Muốn nâng quy mô lên `500 MB` hay `1.5 GB` sạch (và tự đẩy lên HF):
+  ```bash
+  python3 -u scripts/prepare_clean_vi_corpus.py \
+    --target-mb 500 --wiki-frac 0.25 --max-fw2-shards 6 \
+    --out-dir data/clean_vi_corpus \
+    --push-hf truonglv4/bitlm-clean-vi-corpus
+  ```
+
+### 6.2. Quy Trình Train & Chuyển Máy Trong 2 Lệnh (`--hf-repo` + `--resume hf`)
+
+**Trên Máy A (bắt đầu train & tự động push lên HF sau mỗi 5M token):**
+```bash
+# 1. Tải đúng bộ dữ liệu sạch (khớp SHA256)
+python3 scripts/prepare_clean_vi_corpus.py \
+  --pull-hf truonglv4/bitlm-clean-vi-corpus \
+  --out-dir data/clean_vi_corpus
+
+# 2. Chạy train (tự động lưu & đồng bộ lên truonglv4/bitlm-unified-vi sau mỗi chặng!)
+./target/release/bitlm unified-train \
+  --data data/clean_vi_corpus/train_clean.txt \
+  --val data/vi_wiki/val.txt \
+  --mem-sft data/clean_vi_corpus/mem_qa_clean.txt \
+  --mem-mix 0.15 \
+  --dim 512 --layers 4 --vocab 4096 \
+  --tokens 50000000 --stage-tokens 5000000 \
+  --lr-start 0.0060 --lr-end 0.0015 \
+  --threads 0 \
+  --save checkpoints/bitlm_unified_d512_l4.unified \
+  --hf-repo truonglv4/bitlm-unified-vi \
+  --hf-run d512_l4 \
+  --corpus-dir data/clean_vi_corpus
+```
+
+**Sang Máy B (Mac / Linux / Windows — chỉ cần đăng nhập `hf auth login` cùng tài khoản):**
+```bash
+# 1. Kéo đúng bộ dữ liệu sạch (tự kiểm tra SHA256 khớp tuyệt đối!)
+python3 scripts/prepare_clean_vi_corpus.py \
+  --pull-hf truonglv4/bitlm-clean-vi-corpus \
+  --out-dir data/clean_vi_corpus
+
+# 2. Tiếp tục train với `--resume hf` (tự kéo latest.unified, kiểm tra SHA256, nối đúng data_cursor & RMSProp!)
+./target/release/bitlm unified-train \
+  --data data/clean_vi_corpus/train_clean.txt \
+  --val data/vi_wiki/val.txt \
+  --mem-sft data/clean_vi_corpus/mem_qa_clean.txt \
+  --mem-mix 0.15 \
+  --resume hf \
+  --tokens 150000000 --stage-tokens 10000000 \
+  --lr-start 0.0015 --lr-end 0.0004 \
+  --threads 0 \
+  --save checkpoints/bitlm_unified_d512_l4.unified \
+  --hf-repo truonglv4/bitlm-unified-vi \
+  --hf-run d512_l4 \
+  --corpus-dir data/clean_vi_corpus
+```
+
+**Kiểm tra trạng thái hoặc tải tay bản tốt nhất (`best.unified`) bất kỳ lúc nào ([`scripts/unified_sync.py`](scripts/unified_sync.py)):**
+```bash
+python3 scripts/unified_sync.py status --repo truonglv4/bitlm-unified-vi --run-name d512_l4
+python3 scripts/unified_sync.py pull   --repo truonglv4/bitlm-unified-vi --run-name d512_l4 --best --ckpt checkpoints/best.unified
+```

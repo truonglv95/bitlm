@@ -63,11 +63,12 @@ USAGE:
   bitlm zero-wht-scale-test [--wiki-train data/vi_wiki/train.txt] [--wiki-val data/vi_wiki/val.txt] [--threads 0]
   bitlm zero-wht-delta-test [--wiki-train data/vi_wiki/train.txt] [--wiki-val data/vi_wiki/val.txt] [--threads 0]
   bitlm zero-wht-unified-test [--wiki-train data/vi_wiki/train.txt] [--wiki-val data/vi_wiki/val.txt] [--threads 0]
-  bitlm unified-train  --data <FILES_OR_DIR> [--val data/vi_wiki/val.txt] [--mem-sft data/vi_sft/train.txt]
+  bitlm unified-train  --data <FILES_OR_DIR> [--val data/vi_wiki/val.txt] [--mem-sft data/clean_vi_corpus/mem_qa_clean.txt]
                        [--mem-mix 0.12] [--dim 512] [--layers 2] [--vocab 4096] [--tokens 50000000]
                        [--stage-tokens 5000000] [--lr-start 0.006] [--lr-end 0.0005] [--wd 1e-5]
                        [--skip-thr 0.70] [--threads 0] [--save checkpoints/bitlm.unified]
-                       [--resume checkpoints/bitlm.unified]
+                       [--resume <FILE.unified|hf>] [--hf-repo <USER/REPO>] [--hf-run d512_l4]
+                       [--corpus-dir data/clean_vi_corpus] [--keep-stubs]
   bitlm unified-chat   --load <FILE.unified> [--zero3 data/zero_pretrain/vi_large.zero3]
                        [--zero3-corpus data/zero_pretrain/vi_large.txt] [--doc <DOC.txt>]
                        [--top-mem 2] [--len 80] [--temp 0.45] [--fw] [--raw] [--prompt <STR>]
@@ -2474,6 +2475,9 @@ fn cmd_unified_train(args: &[String]) {
     let mut save_path = "checkpoints/bitlm_unified.unified".to_string();
     let mut resume_path: Option<String> = None;
     let mut filter_bot_stubs: bool = true;
+    let mut hf_repo: Option<String> = None;
+    let mut hf_run = "d512_l4".to_string();
+    let mut corpus_dir: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -2506,6 +2510,14 @@ fn cmd_unified_train(args: &[String]) {
                 }
             }
             "--keep-stubs" => filter_bot_stubs = false,
+            "--hf-repo" => {
+                let r = next_arg(args, &mut i, "--hf-repo");
+                if !r.is_empty() && r != "none" {
+                    hf_repo = Some(r);
+                }
+            }
+            "--hf-run" => hf_run = next_arg(args, &mut i, "--hf-run"),
+            "--corpus-dir" => corpus_dir = Some(next_arg(args, &mut i, "--corpus-dir")),
             other => {
                 eprintln!("Unknown flag for unified-train: {other}");
                 process::exit(1);
@@ -2535,6 +2547,9 @@ fn cmd_unified_train(args: &[String]) {
         save_path,
         resume_path,
         filter_bot_stubs,
+        hf_repo,
+        hf_run,
+        corpus_dir,
     };
     bitlm::zero_wht_unified::run_unified_train(&cfg);
 }
