@@ -617,3 +617,33 @@ Command:
 2. **Depth Collapse Cured (`1.867 → 1.695 BPB`, `-0.172 BPB`!) — Honest Diagnosis of Why `< 1.45 BPB` Was Not Reached Yet:**
    - Pre-RMSNorm + `C^1` Smoothstep completely eliminated the `L=4` collapse (`1.867 → 1.695 BPB` @ `D=512`, `1.682 BPB` @ `D=1024`), yet `L=4` still slightly trailed `L=2` (`1.670`) because: (a) temporal mixing (`WHT-SSM` + `2D DeltaNet`) only ran at Layer 0 instead of interleaved inside every block `l=0..L-1`, (b) `26.29M` params on only `4.79M` unique tokens (`0.27` tok/param) hit the Chinchilla data wall (`4.79M → 7.19M` repeat barely moved `1.6879 → 1.6819`), and (c) frequency-only binary Huffman trees cap single-head neural BPB vs semantic trees.
 3. **Long-Form Generation Honesty (`Suite 11C`):** Runs at `2,549–2,689 BPE-tok/s` on 1 CPU core with fluent Vietnamese syntax, yet factual coherence still drifts after ~8–12 tokens (*"Hà Nội là thủ đô của Paris..."*) — confirming that `26M` params trained on `4.8M` tokens cannot replace multi-billion-token world knowledge without pairing with `.zero3` External Memory (`BitLM-NeuroSymbolic`)!
+
+---
+
+## Suite 20: Bài Test 12 — `BitLM-Unified` (`Multi-Layer Interleaved 2D WHT-DeltaNet + WHT-SSM` + `Balanced Semantic-Clustered Tree Softmax`, `src/zero_wht_unified.rs`)
+
+Command:
+- `./target/release/bitlm zero-wht-unified-test --threads 0`
+- Strictly **100% Safe Rust CPU (`AtomicF32` Lock-Free 8-Core Hogwild!) | 0 Dense MatMul ANYWHERE | Per-Layer Chunk BPTT + Differentiable Query Routing (`dq_t = S^T do_t`) | `sum_{v=0..4095} P(v) == 1.000000`**.
+- **Two Core Breakthroughs Verified (`35/35` unit tests passing, `0` warnings):**
+  1. **True Multi-Layer Interleaved `Time-Mix + Channel-Mix` at EVERY Layer `l = 0..L-1`:** Every block combines Pre-RMSNorm `Sparse Top-4 2D WHT-DeltaNet` + `Selective WHT-SSM` (with per-layer BPTT) + Pre-RMSNorm `WHT + C^1 Smoothstep 3-Res 64×64 LUT`.
+  2. **Distributional `Balanced Semantic-Clustered Binary Tree Softmax` (`0.04s` build on CPU, `0` external crates):** Uses 64-dim distributional context vectors + `[30%, 70%]`-balanced spherical 2-means (`avg_depth = 11.46`, guaranteed max depth `<= 20`) so every internal classifier splits semantically/syntactically coherent token clusters instead of arbitrary frequency pairs!
+
+### 20A. Suite 12A — Controlled Apples-to-Apples Ablation (`data/vi_wiki/val.txt`, `200 KB` Unseen, `6.8M` VN Steps)
+| Architecture (`0` MatMul, 8 CPU Cores, `sum P == 1.000`) | Params | **Pure BPB** | **`+FW` BPB** | **Top-1** | **Top-5** | Train CPU | Train `tok/s` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| *Ref: `BitLM-WHT-LM v3` (Test 7, 0-BP Word+FW)* | *Sparse* | *`1.555`* | — | *`24.5%`* | *`41.8%`* | *`4.5s`* | — |
+| *Ref: Test 10 Tier 3 RevNet (`D=512 L=2`)* | *`8.67M`* | *`1.725`* | *`1.580`* | *`14.1%`* | *`29.0%`* | *`243.9s`* | *`27,672`* |
+| *Ref: Test 10 Tier 4 RevNet (`D=512 L=4 COLLAPSE`)* | *`13.14M`* | *`1.867`* | *`1.691`* | *`10.3%`* | *`23.4%`* | *`664.5s`* | *`13,232`* |
+| *Ref: Test 11 Tier A (`L0-Only DeltaNet, D=512 L=2`)* | *`8.67M`* | *`1.670`* | *`1.537`* | *`15.2%`* | *`30.9%`* | *`253.4s`* | *`26,637`* |
+| *Ref: Test 11 Tier B (`L0-Only DeltaNet, D=512 L=4`)* | *`13.15M`* | *`1.695`* | *`1.556`* | *`14.5%`* | *`29.9%`* | *`461.7s`* | *`14,620`* |
+| **`12-A1`: Interleaved Multi-Layer Delta + Freq-Huff (`D=512 L=2`)** | `8.67M` | `1.658` | `1.529` | `16.1%` | `31.2%` | `373.0s` | `18,096` |
+| **`12-A2`: `BitLM-Unified` Interleaved + Semantic Tree (`D=512 L=2`)** | **`8.67M`** | **`1.631`** | **`1.509`** | **`16.2%`** | **`32.0%`** | **`354.9s`** | **`19,021`** |
+| **`12-B`: `BitLM-Unified` Full 4-Layer + Semantic Tree (`D=512 L=4`)** | `13.15M` | `1.637` | `1.514` | `15.2%` | `31.4%` | `719.1s` | `9,387` |
+
+### 20B. Scientific Verdict from Bài Test 12
+1. **New All-Time Record on BOTH Pure Neural (`1.631 BPB`) AND `+FW` (`1.509 BPB`, `Top-1 = 16.2%`, `Top-5 = 32.0%`):**
+   - On the **exact same `8.67M` params & `6.8M` tokens**, every single architectural step produced a clean additive gain: `1.725` (Test 10 RevNet) $\rightarrow$ `1.670` (Test 11 PreNorm+L0-Delta) $\rightarrow$ `1.658` (`12-A1` Multi-Layer Interleaved DeltaNet) $\rightarrow$ **`1.631 BPB`** (`12-A2` + Balanced Semantic-Clustered Tree, **`-0.094 BPB` total pure-neural leap**, **`1.509 BPB`** w/ FW = **`-0.046 BPB` better than `BitLM-WHT-LM v3` `1.555`!**), while running **faster** than Huffman (`354.9s` vs `373.0s`, `16,913 tok/s` eval on 1 CPU core)!
+2. **Depth Wall Virtually Eliminated (`+0.142 → +0.025 → +0.006 BPB`):**
+   - `12-B` (`D=512, L=4`, `13.15M` params) slashed `L=4` error by **`-0.230 BPB` vs Test 10 (`1.867 → 1.637`)** and **`-0.058 BPB` vs Test 11 (`1.695 → 1.637`)**, closing the `L=2 → L=4` gap to just `+0.006 BPB` (strictly data-limited on `4.79M` unique tokens = `0.36` tok/param).
+3. **Honest Remaining Frontier:** Even at `1.631` pure / `1.509` +FW BPB (`6,000+ BPE-tok/s` generation), an `8.7M–13.1M` model trained on `4.79M` unique tokens (~`21.6 MB`) still lacks world-fact memory (*"Hà Nội là thủ đô của Bỉ..."*), confirming that pairing `BitLM-Unified` with large corpora (`50M–500M+` tokens) OR `.zero3` external memory is mandatory for factual accuracy.

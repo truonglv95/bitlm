@@ -195,8 +195,9 @@ def main() -> None:
         mem = " ".join(top_s) if top_s else r["context"][:400]
         pred = gen_one(model, tokenizer, format_chatml(mem, r["question"]), device, max_new=24)
         golds = r.get("all_answers") or [r["answer"]]
-        vq_f1s.append(max(token_f1(pred, g) for g in golds))
-        vq_ems.append(1.0 if any(norm_answer(pred) == norm_answer(g) for g in golds) else 0.0)
+        em, f1 = token_f1(pred, golds)
+        vq_f1s.append(f1)
+        vq_ems.append(em)
     print(f"  [2] UIT-ViQuAD 2.0 (120 VN val, SDM -> 1.58b)       : F1={100*np.mean(vq_f1s):5.1f}% | EM={100*np.mean(vq_ems):5.1f}%", flush=True)
 
     # 4. Meta bAbI Core QA (120 unseen test)

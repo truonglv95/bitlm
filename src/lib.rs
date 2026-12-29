@@ -28,6 +28,7 @@ pub mod zero_wht_deltanet;
 pub mod zero_wht_lm;
 pub mod zero_wht_lut;
 pub mod zero_wht_scale;
+pub mod zero_wht_unified;
 pub mod zero_wht_v2;
 pub mod zero_world;
 
