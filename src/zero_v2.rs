@@ -549,11 +549,11 @@ pub(crate) struct McItem {
 }
 
 #[derive(Clone)]
-struct BabiItem {
-    task: usize,
-    passage: String,
-    question: String,
-    answer: String,
+pub(crate) struct BabiItem {
+    pub(crate) task: usize,
+    pub(crate) passage: String,
+    pub(crate) question: String,
+    pub(crate) answer: String,
 }
 
 #[derive(Clone)]
@@ -592,7 +592,7 @@ pub(crate) fn load_belebele(path: &str) -> Result<Vec<McItem>, String> {
         .collect())
 }
 
-fn load_babi(path: &str) -> Result<Vec<BabiItem>, String> {
+pub(crate) fn load_babi(path: &str) -> Result<Vec<BabiItem>, String> {
     Ok(load_jsonl(path)?
         .into_iter()
         .filter_map(|v| {
