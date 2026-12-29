@@ -23,6 +23,7 @@ pub mod zero_step1;
 pub mod zero_v2;
 pub mod zero_v4;
 pub mod zero_wht_lut;
+pub mod zero_wht_v2;
 pub mod zero_world;
 
 pub use bitnet::{BitNetConfig, BitNetV7};

@@ -56,6 +56,7 @@ USAGE:
   bitlm zero-world-test  [--bench-dir data/benchmarks]
   bitlm zero-neuro-export [--bench-dir data/benchmarks] [--pretrain-dir data/zero_pretrain] [--out data/zero_pretrain/neuro_sym_packets.jsonl] [--query-file <TXT>] [--threads 0]
   bitlm zero-wht-test     [--pretrain-dir data/zero_pretrain]
+  bitlm zero-wht-v2-test  [--pretrain-dir data/zero_pretrain]
   bitlm hybrid-chat    --load <FILE.bitnet> [--doc <DOC.txt>] [--len 120] [--temp 0.2] [--threads 4]
 "#
     );
@@ -2287,6 +2288,22 @@ fn cmd_zero_wht_test(args: &[String]) {
     bitlm::zero_wht_lut::run_zero_wht_lut_test(&pretrain_dir);
 }
 
+fn cmd_zero_wht_v2_test(args: &[String]) {
+    let mut pretrain_dir = "data/zero_pretrain".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pretrain-dir" => pretrain_dir = next_arg(args, &mut i, "--pretrain-dir"),
+            other => {
+                eprintln!("Unknown flag for zero-wht-v2-test: {other}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+    bitlm::zero_wht_v2::run_zero_wht_v2_test(&pretrain_dir);
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -2318,6 +2335,7 @@ fn main() {
         "zero-world-test" => cmd_zero_world_test(&args[2..]),
         "zero-neuro-export" => cmd_zero_neuro_export(&args[2..]),
         "zero-wht-test" => cmd_zero_wht_test(&args[2..]),
+        "zero-wht-v2-test" => cmd_zero_wht_v2_test(&args[2..]),
         "hybrid-chat" => cmd_hybrid_chat(&args[2..]),
         "-h" | "--help" | "help" => print_usage(),
         cmd => {

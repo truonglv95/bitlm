@@ -395,3 +395,39 @@ Command:
    - **Wide Orthogonal WHT (`D = 1024` & `D = 4096`):** preserve full open-vocabulary Vietnamese/English lexical separation in `O(D log D)` add/sub (`0` multiplications) so Pure Block-Local WHT-LUT beats exact 64-bit hash baseline (`54.2%`) on `XNLI-vi` while keeping strict monotonic `L = 1 → 2 → 4 → 8` depth scaling.
    - **Uncertainty-Gated Multi-Scale Product-Key LUT LM:** apply entropy/uncertainty gating + multi-bit product keys (10–12 bit / 1,024–4,096 cells per head) to beat the `L=0` exact 4-byte baseline (`2.7090 BPB`) monotonically across `L = 1 → 2 → 4` on unseen VN Wikipedia at `> 200 KB/s` on 1 CPU core.
    - **Block-Local InfoNCE / Supervised Contrastive Objective:** test replacing single-negative FF margin with multi-negative InfoNCE inside each WHT-LUT block for richer open-domain semantic clustering without Backprop or MatMul.
+
+---
+
+## Suite 14: Bài Test 6 — `BitLM-WHT-LUT v2` (`Wide D=1024/2048 WHT + Block-Local InfoNCE + Uncertainty-Gated 12-Bit Multi-Timescale LM`, `src/zero_wht_v2.rs`)
+
+Command:
+- `./target/release/bitlm zero-wht-v2-test --pretrain-dir data/zero_pretrain`
+- Strictly **100% Pure Rust CPU | 0 Dense MatMul | 0 Float Mult in Core | 0 Backpropagation | 0 External Crates**.
+
+### 14A. Suite 6A — Width (`D = 256 → 1024`) × Depth (`L = 1 → 8`) Scaling on 4-Way Compositional XOR-Tree (`L=0` & 2-Way = `49.8%`)
+| Width & Rule (`Pure Block-Local InfoNCE`, 0 MatMul, 0 Backprop) | `L=1` | `L=2` | **`L=4`** | `L=8` | `L=8` CPU Time |
+|---|---:|---:|---:|---:|---:|
+| `Wide WHT-LUT InfoNCE (D=256)` | `59.5%` | `64.5%` | `72.6%` | `69.6%` | `0.43s` |
+| **`Wide WHT-LUT InfoNCE (D=1024)`** | `66.2%` | **`85.6%`** | **`93.6%`** (`+21.0%` vs `D=256`!) | `92.4%` | **`1.69s`** |
+
+### 14B. Suite 6B — Width Scaling on Real Vietnamese NLI (`XNLI-vi`, `6,000` train / `1,500` test, 3-Class)
+| Width & Mode (`0` MatMul, `0` Backprop) | `L=1` | `L=2` | `L=4` | `L=8` | `L=8` CPU Time |
+|---|---:|---:|---:|---:|---:|
+| `L=0` Exact 64-Bit Linear Sparse Baseline | `55.3%` | — | — | — | `0.06s` |
+| `WHT-LUT InfoNCE Pure (D=256)` | `35.4%` | `37.1%` | `36.4%` | `35.7%` | `0.86s` |
+| **`WHT-LUT InfoNCE Pure (D=1024)`** | `37.2%` | `38.6%` | `40.3%` | **`40.4%`** *(monotonic!)* | `3.23s` |
+| `WHT-LUT + L=0 Ensemble (D=256/1024/2048)` | `54.7%` | `54.6%` | `55.1%` | `54.9%` | `0.86s–6.53s` |
+
+### 14C. Suite 6C — Uncertainty-Gated 3-Timescale Product-Key (`byte × WHT`) Recurrent LM on Unseen VN Wikipedia (`600 KB` train / `60 KB` val, 1 CPU core)
+| Model Depth (`0` MatMul, `0` Float Mult, `0` Backprop) | **Val BPB** | **Delta vs `L=0`** | Train CPU | **Eval Throughput** |
+|---|---:|---:|---:|---:|
+| `L=0` Exact 4-Byte Context Baseline | `2.7090` | `+0.0000` | `0.07s` | `20.80 MB/s` |
+| `Gated 3-Scale Product-Key WHT-LUT LM (L=1)` | **`2.6111`** | **`-0.0979`** | `0.73s` | **`892 KB/s`** |
+| **`Gated 3-Scale Product-Key WHT-LUT LM (L=2)`** | **`2.6097`** | **`-0.0994`** | **`1.47s`** | **`438 KB/s`** |
+| `Gated 3-Scale Product-Key WHT-LUT LM (L=4)` | `2.6113` | `-0.0977` | `3.61s` | `202 KB/s` |
+
+### Scientific Verdict from Bài Test 6
+1. **Two Clear MatMul-Free, Backprop-Free Breakthroughs:**
+   - **Width × Depth Scaling (`Suite 6A`):** Widening orthogonal `WHT` from `D=256 → 1024` with Block-Local InfoNCE vaulted 4-Way Compositional XOR-Tree accuracy from `72.6% → 93.6%` at `L=4` in `1.69s` CPU!
+   - **MatMul-Free Recurrent Language Modeling (`Suite 6C`):** Combining a 3-timescale bitshift recurrent state (`1/2, 3/4, 7/8`) + `fwht_512` + `byte × WHT` Product-Key LUT + Uncertainty Gate **shattered the exact 4-byte baseline by `-0.0994 BPB` (`2.7090 → 2.6111 → 2.6097 BPB`) at `438 KB/s` (`~110K tok/s`) on 1 CPU core**!
+2. **Honest Takeaway on `XNLI-vi` (`Suite 6B`):** Pure Block-Local InfoNCE at `D=1024` scaled monotonically (`37.2% → 40.4%`), but random-hash projection into `D=1024–2048` still cannot replace exact 64-bit lexical lookup (`55.3%`) on sparse bag-of-words NLI.
