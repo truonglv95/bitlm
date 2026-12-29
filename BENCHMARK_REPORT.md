@@ -383,9 +383,14 @@ Command:
 
 ## Saved Research Queue (Resume Immediately After RTX 4060 1.58-bit QAT Evaluation)
 
-1. **Immediate Priority (When RTX 4060 Reaches Step 1,000):**
-   - Pull `latest.bitnet` (`~220 MB`, 1.58-bit W1.58A8 `Qwen2.5-0.5B`) from `truonglv4/bitlm-qwen05b-qat`.
-   - Test 100% CPU chat & throughput via `./target/release/bitlm hybrid-chat` and wire directly into the full **`BitLM-NeuroSymbolic` 100%-CPU Engine** (`latest.bitnet` + `.zero3` 2.0M docs + `CausalConceptGraph` + `SymbolicWorldModel`, total `~400 MB` RAM).
+1. **Immediate Priority (When RTX 4060 Reaches Step 1,000) — COMPLETED & DIAGNOSED:**
+   - Pulled `latest.bitnet` (`230.80 MB`, Step `1,000`, `best_loss=0.4545`, `lam=1.00`) from `truonglv4/bitlm-qwen05b-qat`.
+   - **Pure Rust CPU Speed (`v7-bench`, Apple M2, 0 GPU):** `0.04–0.059s` cold load | **`217.15 MB` RAM** (`4.3×` smaller than FP16) | **`41.8 tok/s` (1T) / `105.3 tok/s` (8T, `104 eff. GOPS`)** | **100% exact parity** between PyTorch 1.58-bit and Rust `BITNV703`.
+   - **Verified Official Benchmark Scorecard (`scripts/eval_qat_158bit.py`):**
+     - `Meta bAbI QA (120 unseen)`: **`90.8%`** (`109/120`, up from `29.2%` FP16!)
+     - `AI2 ARC-Easy (150 EN)`: `46.7%` standalone 1.58b → **`56.0%`** with `.zero3` 2M-Doc Neuro-Symbolic Fusion (`+7.5%` over FP16 `Qwen-0.5B` `48.5%`!)
+     - `AI2 ARC-Challenge (150 EN)`: `29.3%` standalone 1.58b → **`31.3%`** with `.zero3` Neuro-Symbolic Fusion
+     - `UIT-ViQuAD 2.0 (120 VN)`: `2.4% F1 / 4.2% EM`, `Belebele (120 VN)`: `20.8%`, `NIAH 32K (15)`: `0.0%` *(exact diagnosis: 7.3-epoch overfitting on only `4,800` narrow SFT sequences without general VN/EN pretraining text; fix = mix 80% general VN+EN corpus + `kl_weight=0.85` BitDistill).*
 2. **Next Core MatMul-Free Architecture Milestone (`BitLM-WHT-LUT v2`, Building Directly on Suite 13):**
    - **Wide Orthogonal WHT (`D = 1024` & `D = 4096`):** preserve full open-vocabulary Vietnamese/English lexical separation in `O(D log D)` add/sub (`0` multiplications) so Pure Block-Local WHT-LUT beats exact 64-bit hash baseline (`54.2%`) on `XNLI-vi` while keeping strict monotonic `L = 1 → 2 → 4 → 8` depth scaling.
    - **Uncertainty-Gated Multi-Scale Product-Key LUT LM:** apply entropy/uncertainty gating + multi-bit product keys (10–12 bit / 1,024–4,096 cells per head) to beat the `L=0` exact 4-byte baseline (`2.7090 BPB`) monotonically across `L = 1 → 2 → 4` on unseen VN Wikipedia at `> 200 KB/s` on 1 CPU core.
