@@ -49,6 +49,7 @@ USAGE:
   bitlm zero-v2-chat   [--data data/vi_sft/train.txt] [--max-pairs 4000] [--epochs 2]
   bitlm zero-v3-bench  [--wiki-train data/vi_wiki/train.txt] [--wiki-val data/vi_wiki/val.txt] [--sft-train data/vi_sft/train.txt] [--sft-val data/vi_sft/val.txt]
   bitlm zero-v3-chat   [--wiki-train data/vi_wiki/train.txt] [--sft-train data/vi_sft/train.txt]
+  bitlm zero-step1-bench [--bench-dir data/benchmarks] [--pretrain-dir data/zero_pretrain]
   bitlm hybrid-chat    --load <FILE.bitnet> [--doc <DOC.txt>] [--len 120] [--temp 0.2] [--threads 4]
 "#
     );
@@ -2142,6 +2143,24 @@ fn cmd_zero_v3_chat(args: &[String]) {
     bitlm::zero_gen::run_zero_v3_chat(&wiki_train, &sft_train);
 }
 
+fn cmd_zero_step1_bench(args: &[String]) {
+    let mut bench_dir = "data/benchmarks".to_string();
+    let mut pretrain_dir = "data/zero_pretrain".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bench-dir" => bench_dir = next_arg(args, &mut i, "--bench-dir"),
+            "--pretrain-dir" => pretrain_dir = next_arg(args, &mut i, "--pretrain-dir"),
+            other => {
+                eprintln!("Unknown flag for zero-step1-bench: {other}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+    bitlm::zero_step1::run_zero_step1_bench(&bench_dir, &pretrain_dir);
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -2166,6 +2185,7 @@ fn main() {
         "zero-v2-chat" => cmd_zero_v2_chat(&args[2..]),
         "zero-v3-bench" => cmd_zero_v3_bench(&args[2..]),
         "zero-v3-chat" => cmd_zero_v3_chat(&args[2..]),
+        "zero-step1-bench" => cmd_zero_step1_bench(&args[2..]),
         "hybrid-chat" => cmd_hybrid_chat(&args[2..]),
         "-h" | "--help" | "help" => print_usage(),
         cmd => {

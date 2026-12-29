@@ -150,3 +150,23 @@ Trained **100% on CPU (0 MatMul, 0 Backprop)** in **`12.18s`** (`vocab = 30,000`
 - **Unseen `vi_sft/val.txt` (`200` Q):** `Avg Token F1 = 14.9%` | `Latency = 2.37 ms/Q` | **`10,457 tok/s`** | `86,682 int-ops/Q`.
 - **Open-Vocab 1-Shot Multi-Fact Synthesis (`zero-v3-chat`):** Memorizes 2 brand-new unseen facts in `0.08 ms` + `0.03 ms` (`0` GPU) and synthesizes a compound answer weaving both facts in **`1.88 ms`** (`57,969 int-ops`, `0` MatMul).
 - **Honest Scientific Boundary:** Local within-sentence Vietnamese syntax & grounded multi-fact synthesis work smoothly at `44,000+ tok/s` on 1 CPU core (`1.675 BPB`), whereas **open-ended multi-sentence creative topic coherence** (without episodic grounding) still trails deep dense-attention Transformers — confirming the architectural complementarity between `BitLM-Zero v3` (0-GPU memory, structured reasoning, fast local coding) and `BitLM-Hybrid`.
+
+---
+
+## Suite 7: Step 1 Toward 3B — Polarity/NLI Cortical Binding & 2-Layer $k$-WTA Hidden Cortex (`BitLM-Zero v3.5` — `src/zero_step1.rs`)
+
+Commands:
+- `python3 -u scripts/download_nli_train.py` *(7,500 gold human-translated XNLI `vi` + 7,500 `en` pairs)*
+- `./target/release/bitlm zero-step1-bench --bench-dir data/benchmarks --pretrain-dir data/zero_pretrain`
+
+| Benchmark / Component (`100% CPU, 0 MatMul, 0 Backprop`) | Previous Best (`Zero v2/v2.5`) | `Qwen2.5-0.5B` (500M BF16) | **`BitLM-Zero v3.5` (Step 1)** | Compute (CPU) |
+|---|---:|---:|---:|---|
+| **UIT-ViQuAD 2.0** (`500` unseen VN Wiki val) | `29.0%` F1 / `11.0%` EM (`R@2=71.4%`) | `21.9%` F1 | **`35.8%` F1 / `14.2%` EM (`R@4=95.0%`)** | `7.36s` train / `0.44s` eval |
+| **XNLI Held-Out 3-Class** (`vi` / `en`, Rand=`33.3%`) | — | — | **`50.9%` (`vi`) / `52.5%` (`en`)** | `0.29s` / `0.22s` train |
+| **Meta Belebele `vie_Latn`** (`900` VN, Zero-Shot) | `37.2%` | `38.0%` | **`37.0%`** (**Inverted/Negation Qs: `41.2%–44.3%`** on `131` Qs!) | `0.30s` eval |
+| **AI2 ARC-Easy** (`500` EN science test) | **`55.2%`** (`v2.5`) | `48.5%` | `54.6%` (`Zero-Shot+NLI = 54.4%`) | `0.16s` eval |
+
+### Scientific Takeaways from Step 1
+1. **2-Hop PMI SDM + 2-Layer `LocalKwtaHiddenCortex` (Local Forward-Forward / Hebbian, 0 Backprop) delivered a major leap on Vietnamese Reading Comprehension:** `UIT-ViQuAD 2.0` jumped to **`95.0%` Recall@4** and **`35.8%` Token F1 / `14.2%` EM** (**`+13.9%` F1 above 500M `Qwen2.5-0.5B`!**) in `7.36s` CPU.
+2. **Polarity-Scoped Role-Binding broke the negation bottleneck:** On the `131` inverted/negation questions in `Belebele`, accuracy jumped to **`41.2%–44.3%`** using XNLI-discovered negation triggers.
+3. **Clear Next Bottleneck (Step 2):** On `ARC-Easy` (`55.2%`) and affirmative `Belebele` (`37.2%`), surface NLI from `7.5K` pairs saturates around `52%` 3-class accuracy — pushing toward 3B-class (`65%+` `ARC-Easy`) now requires **Step 2: Sharded `mmap` `.zero3` Brain scaling (`270K → 3M–10M` factual Wikipedia/Science docs)** + **Clause-Level Subject-Object Binding** for contrastive distractor elimination!
