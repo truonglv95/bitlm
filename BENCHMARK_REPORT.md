@@ -206,7 +206,7 @@ Commands:
 | **AI2 ARC-Challenge (`1,172` EN)** | — | — | `~32–35%` | **`26.7%`** *(adversarial ceiling mapped!)* | ⚠️ **Needs World-Model Binding** |
 | **UIT-ViQuAD 2.0 (`500` VN val)** | `16.4%` F1 | `1.0%` F1 | `21.9%` F1 | **`35.8%` F1 / `14.2%` EM** (`95.0% R@4`, `7.4s` CPU) | ✅ **Beats 0.5B (+13.9%)** |
 | **Meta Belebele (`900` VN, ZS)** | `29.0%` | `23.3%` | `38.0%` | **`38.3%`** (`343K .zero3` Clause-SVO, `2.1s` CPU) | ✅ **Beats 0.5B (+0.3%)** |
-| **VN Wiki LM (`40K` unseen)** | — | — | — | **`1.675 BPB` (`567 PPL`, `44.8K tok/s`, `12s` CPU)** | ✅ **3-Level Ablation Proven** |
+| **VN Wiki LM (`40K` unseen)** | — | — | — | **`1.555 BPB`** (`361.6 PPL`, `34K tok/s`, `4.9s` CPU, `v5` WHT-LM) | ✅ **Beats v3 by `-205 PPL`!** |
 
 ### Scientific Conclusion on Scaling Toward 3B (`72%+ ARC`, `65%+ Belebele`)
 - Scaling general Wikipedia from `300K → 1.25M` docs proved `.zero3` stays ultra-compact (`126 MB` RAM, `0.19s` reload) and lifts `ARC-Easy` slightly (`54.2% → 54.8%`), while revealing an **honest algorithmic saturation point around `~55%` on `ARC-Easy` and `~38.3%` on `Belebele`** for retrieval+PMI+shallow local margin alone.
@@ -431,3 +431,31 @@ Command:
    - **Width × Depth Scaling (`Suite 6A`):** Widening orthogonal `WHT` from `D=256 → 1024` with Block-Local InfoNCE vaulted 4-Way Compositional XOR-Tree accuracy from `72.6% → 93.6%` at `L=4` in `1.69s` CPU!
    - **MatMul-Free Recurrent Language Modeling (`Suite 6C`):** Combining a 3-timescale bitshift recurrent state (`1/2, 3/4, 7/8`) + `fwht_512` + `byte × WHT` Product-Key LUT + Uncertainty Gate **shattered the exact 4-byte baseline by `-0.0994 BPB` (`2.7090 → 2.6111 → 2.6097 BPB`) at `438 KB/s` (`~110K tok/s`) on 1 CPU core**!
 2. **Honest Takeaway on `XNLI-vi` (`Suite 6B`):** Pure Block-Local InfoNCE at `D=1024` scaled monotonically (`37.2% → 40.4%`), but random-hash projection into `D=1024–2048` still cannot replace exact 64-bit lexical lookup (`55.3%`) on sparse bag-of-words NLI.
+
+---
+
+## Suite 15: Bài Test 7 — `BitLM-WHT-LM v3` (`Selective WHT-SSM + Strictly Normalized Local Delta-LUT + O(1) Fast-Weight WHT Induction Head`, `src/zero_wht_lm.rs`)
+
+Command:
+- `./target/release/bitlm zero-wht-lm-test --wiki-train data/vi_wiki/train.txt --wiki-val data/vi_wiki/val.txt`
+- Strictly **100% Pure Rust CPU | 0 MatMul | 0 Float Mult in Core | 0 Backprop | Strictly Normalized Probabilities (`sum_v P(v) <= 1.0`, zero lookahead, per-article causal reset!)**.
+- Trained on `51,823` VN Wikipedia docs (`1.8M` tokens, `vocab=30,000`) in **`4.87s` CPU**.
+
+### 15A. Suite 7A — Strict 4-Stage Ablation on `40,000` Unseen VN Wikipedia Tokens (Apples-to-Apples vs `BitLM-Zero v3`)
+| Stage (`0` MatMul, `0` Backprop, `sum P <= 1.0`) | **Word PPL** | **Val BPB** | **Top-1** | **Top-5** | **CPU Speed** | `int-ops/tok` |
+|---|---:|---:|---:|---:|---:|---:|
+| **Stage 1:** `L=0` Sparse Syntax Baseline | `929.66` | `1.804` | `20.5%` | `35.8%` | `456,501 t/s` | `529` |
+| **Stage 2:** `+` Selective WHT-SSM + Product-Key LUT | `919.51` | `1.801` | `20.9%` | `36.7%` | `85,879 t/s` | `49,512` |
+| **Stage 3:** `+` Strictly Normalized Local Delta-LUT | `797.23` (`-122 PPL`!) | `1.764` | `21.0%` | `36.5%` | `36,531 t/s` | `49,513` |
+| **Stage 4:** `+` `O(1)` Fast-Weight WHT Induction Head | **`361.62`** | **`1.555`** | **`24.6%`** | **`41.4%`** | **`33,982 t/s`** | `50,219` |
+| *Previous Record: `BitLM-Zero v3` (Suite 6, 3-Level PC)* | *`566.97`* | *`1.675`* | — | — | *`44,780 t/s`* | — |
+
+### 15B. Suite 7B — Classic Transformer Induction Head Suite (Anthropic `Olsson et al. 2022`, `200` Unseen Open-Vocab Tests, `0` MatMul)
+| In-Context Induction Task (`50` trials each) | Without FW-WHT | **`+ O(1)` Fast-Weight WHT** | Latency / Test |
+|---|---:|---:|---:|
+| Associative Key→Value Recall (`Distance = 100` toks) | `0.0%` | **`100.0%`** | `0.14 ms` |
+| Associative Key→Value Recall (`Distance = 500` toks) | `0.0%` | **`100.0%`** | `0.45 ms` |
+| Associative Key→Value Recall (`Distance = 2,000` toks) | `0.0%` | **`100.0%`** | `1.74 ms` |
+| 2-Token Phrase Induction (`Distance = 400` toks) | `0.0%` | **`100.0%`** | `0.35 ms` |
+
+- **Live 1-Shot Open-Vocab Generation (`Suite 7C`):** Autoregressively emitted unseen code `VN-77419` on token #1 from an unseen prompt at **`7,465 tok/s`** on 1 CPU core (`0` MatMul, `0` Attention, `0` Backprop).

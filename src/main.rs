@@ -57,6 +57,7 @@ USAGE:
   bitlm zero-neuro-export [--bench-dir data/benchmarks] [--pretrain-dir data/zero_pretrain] [--out data/zero_pretrain/neuro_sym_packets.jsonl] [--query-file <TXT>] [--threads 0]
   bitlm zero-wht-test     [--pretrain-dir data/zero_pretrain]
   bitlm zero-wht-v2-test  [--pretrain-dir data/zero_pretrain]
+  bitlm zero-wht-lm-test  [--wiki-train data/vi_wiki/train.txt] [--wiki-val data/vi_wiki/val.txt]
   bitlm hybrid-chat    --load <FILE.bitnet> [--doc <DOC.txt>] [--len 120] [--temp 0.2] [--threads 4]
 "#
     );
@@ -2304,6 +2305,24 @@ fn cmd_zero_wht_v2_test(args: &[String]) {
     bitlm::zero_wht_v2::run_zero_wht_v2_test(&pretrain_dir);
 }
 
+fn cmd_zero_wht_lm_test(args: &[String]) {
+    let mut wiki_train = "data/vi_wiki/train.txt".to_string();
+    let mut wiki_val = "data/vi_wiki/val.txt".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--wiki-train" => wiki_train = next_arg(args, &mut i, "--wiki-train"),
+            "--wiki-val" => wiki_val = next_arg(args, &mut i, "--wiki-val"),
+            other => {
+                eprintln!("Unknown flag for zero-wht-lm-test: {other}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+    bitlm::zero_wht_lm::run_zero_wht_lm_test(&wiki_train, &wiki_val);
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -2336,6 +2355,7 @@ fn main() {
         "zero-neuro-export" => cmd_zero_neuro_export(&args[2..]),
         "zero-wht-test" => cmd_zero_wht_test(&args[2..]),
         "zero-wht-v2-test" => cmd_zero_wht_v2_test(&args[2..]),
+        "zero-wht-lm-test" => cmd_zero_wht_lm_test(&args[2..]),
         "hybrid-chat" => cmd_hybrid_chat(&args[2..]),
         "-h" | "--help" | "help" => print_usage(),
         cmd => {
