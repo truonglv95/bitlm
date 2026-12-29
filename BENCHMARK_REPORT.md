@@ -71,5 +71,27 @@ Command: `python3 -u scripts/run_benchmarks.py`
 
 ## Scientific Takeaways
 1. **`BitLM-Zero` excels at $O(1)$ Long-Term & Long-Context Memory (0 MatMul):** 100% Exact R@1 / 95.5% Noisy R@1 across 23,530 real VN Q&A items in 7.7 MB RAM (`26 µs/Q`), 100% NIAH at 32K tokens (`12.5 µs`), 69.6% Recall@2 on unseen Vietnamese Wikipedia reading comprehension (`UIT-ViQuAD`), and 68.0% on `bAbI Task 1` with zero training.
-2. **Pure `BitLM-Zero` hits a clear ceiling on abstract multi-step deduction without surface lexical overlap:** On `bAbI Task 3` (3-hop: `6.4%` vs `18.8%`) and `Task 15` (Basic Deduction: `16.4%` vs `30.4%`), gradient-trained 1.58-bit neural weights (`BitLM v7`) clearly outperform surface SDR matching.
-3. **`BitLM-Hybrid (Zero SDM + 1.58-bit Neural Core)` is the strongest path forward:** It eliminates fixed context windows (`NIAH 32K`: `5% → 100%` in flat `3.71 ms`) and already beats BOTH standalone candidates on `AI2 ARC-Easy` (`32.2%` vs `28.0%` and `29.4%`). Pairing `Zero SDM` with a pretrained/QAT `135M–1.5B` 1.58-bit `BitNetV7` core (via `scripts/train_v7_gpu.py convert-hf`) directly solves the scratch-training ceiling seen on `ViQuAD` and `Belebele`.
+2. **Pure `BitLM-Zero v1` hit a clear ceiling on abstract multi-step deduction without surface lexical overlap:** On `bAbI Task 3` (3-hop: `6.4%` vs `18.8%`) and `Task 15` (Basic Deduction: `16.4%` vs `30.4%`), gradient-trained 1.58-bit neural weights (`BitLM v7`) outperformed static bag-of-words SDRs.
+3. **`BitLM-Zero v2` (Pure CPU, 0 MatMul, 0 Backprop, 0 Task Rules) BREAKS the v1 Ceiling Across ALL 4 Official Suites!**
+
+---
+
+## Suite 4: `BitLM-Zero v2` — 100% CPU, 0-MatMul, 0-Backprop Breakthrough (`src/zero_v2.rs`)
+
+Command: `./target/release/bitlm zero-v2-bench --bench-dir data/benchmarks`
+
+Architecture (zero external crates, strictly integer sparse ops, zero task-specific rules/words):
+- **Pillar 1 (`SparseCorticalEncoder`):** `D=2048, k=16` morphological + Local Predictive Coding cortical SDRs (`k`-WTA homeostasis, strictly active-synapse updates).
+- **Pillar 2 (`RelationalWorkingSdm`):** Unsupervised structural `(Arg0, Pred, Arg1, Time)` event-graph + Pillar 1 semantic bridging + universal attach/detach parity trajectories + Averaged Sparse Margin Local Learning.
+- **Pillar 3 (`SparseConjunctionHead` & `LocalPredictiveSpanExtractor` & `SparseZeroV2ChatEngine`):** 2nd-order sparse conjunctions `Bind(q_bit, c_bit)`, local boundary predictive coding (`START/END/SPAN`) over Kanerva SDM evidence, and error-driven sparse autoregressive CPU decoding.
+
+| Official Benchmark | **Zero v1** (CPU) | **v7 1.58b** (GPU) | **Hybrid** (GPU) | **Qwen2.5-0.5B** (500M BF16) | **BitLM-Zero v2** (100% CPU, 0 MatMul, 0 Backprop) | CPU Train / Eval |
+|---|---:|---:|---:|---:|---:|---|
+| **Meta bAbI QA** (`1,000` test, 0 task IDs) | `27.9%` | `20.5%` | `18.3%` | `29.2%` *(60 sub)* | **`97.3%`** (`T1=100%`, `T2=96.4%`, `T3=96.4%`, `T15=96.4%`) | `8.06s` train / `0.06 ms/Q` (`3,936` int-ops) |
+| **UIT-ViQuAD 2.0** (`500` unseen VN val) | `16.4%` F1 (`0.2%` EM) | `1.0%` F1 | `1.1%` F1 | `21.9%` F1 *(60 sub)* | **`29.0%` F1 / `11.0%` EM** (`SDM R@2=71.4%`) | `12.71s` train / `0.44 ms/Q` (`12,908` int-ops) |
+| **AI2 ARC-Easy** (`500` EN science, Rand=`25%`) | `28.0%` | `29.4%` | `32.2%` | `48.5%` *(120 sub)* | **`41.0%`** (`205/500`) | `3.95s` train / `0.14 ms/Q` (`5,422` int-ops) |
+| **Meta Belebele `vie_Latn`** (`900` VN, Zero-Shot) | `29.0%` | `23.3%` | `28.1%` | `38.0%` *(120 sub)* | **`34.3%`** (`309/900`) | `0s` (zero-shot) / `0.62 ms/Q` (`9,767` int-ops) |
+
+### Honest Remaining Gaps for `BitLM-Zero v3`
+- **World Knowledge Scale (`ARC-Easy` `41.0%` vs pretrained `Qwen2.5-0.5B` `48.5%`):** `Zero v2` trained ONLY on `2,241` ARC train questions (`3.95s` CPU). Pretraining `SparseCorticalEncoder` + sparse cortical association tables on 100M+ tokens of Wikipedia/textbooks on CPU will directly test how far 0-MatMul world-knowledge scaling goes.
+- **Open-Ended Creative Generation (`zero-v2-chat`):** Error-driven local autoregressive decoding handles grounded memory recall cleanly, whereas multi-paragraph creative synthesis/paraphrasing remains the next frontier for hierarchical predictive coding.

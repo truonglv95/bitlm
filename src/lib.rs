@@ -15,6 +15,7 @@ pub mod scratchpad;
 pub mod state;
 pub mod stream;
 pub mod zero;
+pub mod zero_v2;
 
 pub use bitnet::{BitNetConfig, BitNetV7};
 pub use bpe::BpeTokenizer;

@@ -41,10 +41,12 @@ USAGE:
                  [--threads 0] [--qa]
   bitlm v7-bench [--load <FILE.bitnet>] [--d-model 2048] [--layers 16] [--heads 16] [--kv-heads 4]
                  [--ffn 1024] [--experts 16] [--top-k 2] [--vocab 4096] [--tokens 128] [--threads 0]
-  bitlm zero-bench  [--data data/vi_qa_v7/train.txt] [--val data/vi_qa_v7/val.txt] [--v7 data/vi_qa_v7.bitnet]
-  bitlm zero-scale  [--sft data/vi_sft/train.txt] [--wiki data/vi_wiki/train.txt] [--v7 data/vi_qa_v7.bitnet]
-  bitlm zero-chat   --data <QA_TXT> [--epochs 3]
-  bitlm hybrid-chat --load <FILE.bitnet> [--doc <DOC.txt>] [--len 120] [--temp 0.2] [--threads 4]
+  bitlm zero-bench     [--data data/vi_qa_v7/train.txt] [--val data/vi_qa_v7/val.txt] [--v7 data/vi_qa_v7.bitnet]
+  bitlm zero-scale     [--sft data/vi_sft/train.txt] [--wiki data/vi_wiki/train.txt] [--v7 data/vi_qa_v7.bitnet]
+  bitlm zero-chat      --data <QA_TXT> [--epochs 3]
+  bitlm zero-v2-bench  [--bench-dir data/benchmarks]
+  bitlm zero-v2-chat   [--data data/vi_sft/train.txt] [--max-pairs 4000] [--epochs 2]
+  bitlm hybrid-chat    --load <FILE.bitnet> [--doc <DOC.txt>] [--len 120] [--temp 0.2] [--threads 4]
 "#
     );
 }
@@ -2041,6 +2043,42 @@ fn cmd_hybrid_chat(args: &[String]) {
     println!("Bye!");
 }
 
+fn cmd_zero_v2_bench(args: &[String]) {
+    let mut bench_dir = "data/benchmarks".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bench-dir" => bench_dir = next_arg(args, &mut i, "--bench-dir"),
+            other => {
+                eprintln!("Unknown flag for zero-v2-bench: {other}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+    bitlm::zero_v2::run_zero_v2_benchmarks(&bench_dir);
+}
+
+fn cmd_zero_v2_chat(args: &[String]) {
+    let mut data_path = "data/vi_qa_v7/train.txt".to_string();
+    let mut max_pairs: usize = 4000;
+    let mut epochs: usize = 2;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data" => data_path = next_arg(args, &mut i, "--data"),
+            "--max-pairs" => max_pairs = next_arg(args, &mut i, "--max-pairs").parse().unwrap(),
+            "--epochs" => epochs = next_arg(args, &mut i, "--epochs").parse().unwrap(),
+            other => {
+                eprintln!("Unknown flag for zero-v2-chat: {other}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+    bitlm::zero_v2::run_zero_v2_chat(&data_path, max_pairs, epochs);
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -2060,6 +2098,8 @@ fn main() {
         "zero-bench" => cmd_zero_bench(&args[2..]),
         "zero-scale" => cmd_zero_scale(&args[2..]),
         "zero-chat" => cmd_zero_chat(&args[2..]),
+        "zero-v2-bench" => cmd_zero_v2_bench(&args[2..]),
+        "zero-v2-chat" => cmd_zero_v2_chat(&args[2..]),
         "hybrid-chat" => cmd_hybrid_chat(&args[2..]),
         "-h" | "--help" | "help" => print_usage(),
         cmd => {
