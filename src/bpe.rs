@@ -352,3 +352,274 @@ impl BpeTokenizer {
         Ok(Self::from_merges(merges))
     }
 }
+
+const MAGIC_U32: &[u8; 8] = b"BLMBPE02";
+
+/// Universal `u32` Byte-Level BPE Tokenizer (`BLMBPE02`) supporting up to millions of tokens
+/// (e.g. Qwen2.5 `151,936`, Llama-3 `128,256`, SmolLM2 `49,152`) with zero external crates.
+#[derive(Clone, Debug)]
+pub struct U32BpeTokenizer {
+    pub vocab_size: usize,
+    pub eos_id: u32,
+    pub byte_to_id: [u32; 256],
+    pub vocab_bytes: Vec<Vec<u8>>,
+    /// `(left, right) -> (rank, merged_id)`
+    merge_rank: HashMap<(u32, u32), (u32, u32)>,
+    pub merges: Vec<(u32, u32, u32)>,
+    pub special_tokens: Vec<(u32, Vec<u8>)>,
+}
+
+impl U32BpeTokenizer {
+    pub fn from_parts(
+        vocab_size: usize,
+        eos_id: u32,
+        byte_to_id: [u32; 256],
+        vocab_bytes: Vec<Vec<u8>>,
+        merges: Vec<(u32, u32, u32)>,
+        special_tokens: Vec<(u32, Vec<u8>)>,
+    ) -> Self {
+        let mut merge_rank = HashMap::with_capacity(merges.len() * 2);
+        for (rank, &(a, b, m)) in merges.iter().enumerate() {
+            merge_rank.insert((a, b), (rank as u32, m));
+        }
+        Self {
+            vocab_size,
+            eos_id,
+            byte_to_id,
+            vocab_bytes,
+            merge_rank,
+            merges,
+            special_tokens,
+        }
+    }
+
+    fn encode_chunk(&self, chunk: &[u8], out: &mut Vec<u32>) {
+        if chunk.is_empty() {
+            return;
+        }
+        let mut work: Vec<u32> = chunk.iter().map(|&b| self.byte_to_id[b as usize]).collect();
+        while work.len() >= 2 {
+            let mut best_pos = usize::MAX;
+            let mut best_rank = u32::MAX;
+            let mut best_merged = 0u32;
+            for i in 0..work.len() - 1 {
+                if let Some(&(rank, merged)) = self.merge_rank.get(&(work[i], work[i + 1])) {
+                    if rank < best_rank {
+                        best_rank = rank;
+                        best_pos = i;
+                        best_merged = merged;
+                    }
+                }
+            }
+            if best_pos == usize::MAX {
+                break;
+            }
+            work[best_pos] = best_merged;
+            work.remove(best_pos + 1);
+        }
+        out.extend_from_slice(&work);
+    }
+
+    /// Encodes arbitrary UTF-8 bytes including ChatML special tokens (`<|im_start|>`, `<|im_end|>`).
+    pub fn encode(&self, text: &[u8]) -> Vec<u32> {
+        let mut out = Vec::with_capacity(text.len() / 3 + 16);
+        let mut i = 0usize;
+        let mut plain_start = 0usize;
+
+        while i < text.len() {
+            let mut matched_special: Option<(u32, usize)> = None;
+            if text[i] == b'<' {
+                for (sid, sbytes) in &self.special_tokens {
+                    if !sbytes.is_empty() && text[i..].starts_with(sbytes) {
+                        matched_special = Some((*sid, sbytes.len()));
+                        break;
+                    }
+                }
+            }
+            if let Some((sid, slen)) = matched_special {
+                if plain_start < i {
+                    for chunk in BpeTokenizer::pretokenize(&text[plain_start..i]) {
+                        self.encode_chunk(chunk, &mut out);
+                    }
+                }
+                out.push(sid);
+                i += slen;
+                plain_start = i;
+            } else {
+                i += 1;
+            }
+        }
+        if plain_start < text.len() {
+            for chunk in BpeTokenizer::pretokenize(&text[plain_start..]) {
+                self.encode_chunk(chunk, &mut out);
+            }
+        }
+        out
+    }
+
+    #[inline(always)]
+    pub fn token_bytes(&self, token_id: u32) -> &[u8] {
+        self.vocab_bytes
+            .get(token_id as usize)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn write_to<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        w.write_all(MAGIC_U32)?;
+        w.write_all(&(self.vocab_size as u32).to_le_bytes())?;
+        w.write_all(&self.eos_id.to_le_bytes())?;
+        w.write_all(&(self.merges.len() as u32).to_le_bytes())?;
+        w.write_all(&(self.special_tokens.len() as u32).to_le_bytes())?;
+        for &bid in &self.byte_to_id {
+            w.write_all(&bid.to_le_bytes())?;
+        }
+        for vb in &self.vocab_bytes {
+            let l = vb.len().min(u16::MAX as usize) as u16;
+            w.write_all(&l.to_le_bytes())?;
+            w.write_all(&vb[..l as usize])?;
+        }
+        for &(a, b, m) in &self.merges {
+            w.write_all(&a.to_le_bytes())?;
+            w.write_all(&b.to_le_bytes())?;
+            w.write_all(&m.to_le_bytes())?;
+        }
+        for (sid, sbytes) in &self.special_tokens {
+            w.write_all(&sid.to_le_bytes())?;
+            let l = sbytes.len().min(u16::MAX as usize) as u16;
+            w.write_all(&l.to_le_bytes())?;
+            w.write_all(&sbytes[..l as usize])?;
+        }
+        Ok(())
+    }
+
+    pub fn read_body<R: Read>(r: &mut R) -> io::Result<Self> {
+        let read_u32 = |r: &mut R| -> io::Result<u32> {
+            let mut b = [0u8; 4];
+            r.read_exact(&mut b)?;
+            Ok(u32::from_le_bytes(b))
+        };
+        let read_u16 = |r: &mut R| -> io::Result<u16> {
+            let mut b = [0u8; 2];
+            r.read_exact(&mut b)?;
+            Ok(u16::from_le_bytes(b))
+        };
+        let vocab_size = read_u32(r)? as usize;
+        let eos_id = read_u32(r)?;
+        let num_merges = read_u32(r)? as usize;
+        let num_special = read_u32(r)? as usize;
+
+        let mut byte_to_id = [0u32; 256];
+        for bid in &mut byte_to_id {
+            *bid = read_u32(r)?;
+        }
+        let mut vocab_bytes = Vec::with_capacity(vocab_size);
+        for _ in 0..vocab_size {
+            let l = read_u16(r)? as usize;
+            let mut buf = vec![0u8; l];
+            if l > 0 {
+                r.read_exact(&mut buf)?;
+            }
+            vocab_bytes.push(buf);
+        }
+        let mut merges = Vec::with_capacity(num_merges);
+        let mut m_raw = vec![0u8; num_merges * 12];
+        r.read_exact(&mut m_raw)?;
+        for i in 0..num_merges {
+            let off = i * 12;
+            let a = u32::from_le_bytes([m_raw[off], m_raw[off + 1], m_raw[off + 2], m_raw[off + 3]]);
+            let b = u32::from_le_bytes([m_raw[off + 4], m_raw[off + 5], m_raw[off + 6], m_raw[off + 7]]);
+            let m = u32::from_le_bytes([m_raw[off + 8], m_raw[off + 9], m_raw[off + 10], m_raw[off + 11]]);
+            merges.push((a, b, m));
+        }
+        let mut special_tokens = Vec::with_capacity(num_special);
+        for _ in 0..num_special {
+            let sid = read_u32(r)?;
+            let l = read_u16(r)? as usize;
+            let mut buf = vec![0u8; l];
+            if l > 0 {
+                r.read_exact(&mut buf)?;
+            }
+            special_tokens.push((sid, buf));
+        }
+        Ok(Self::from_parts(
+            vocab_size,
+            eos_id,
+            byte_to_id,
+            vocab_bytes,
+            merges,
+            special_tokens,
+        ))
+    }
+}
+
+/// Unified tokenizer wrapper for `BitNetV7` supporting both `BLMBPE01` (`u16`) and `BLMBPE02` (`u32`).
+#[derive(Clone, Debug)]
+pub enum V7Tokenizer {
+    Legacy(BpeTokenizer),
+    Universal(U32BpeTokenizer),
+}
+
+impl V7Tokenizer {
+    pub fn vocab_size(&self) -> usize {
+        match self {
+            Self::Legacy(t) => t.vocab_size,
+            Self::Universal(t) => t.vocab_size,
+        }
+    }
+
+    pub fn eos_id(&self) -> Option<u32> {
+        match self {
+            Self::Legacy(_) => None,
+            Self::Universal(t) => Some(t.eos_id),
+        }
+    }
+
+    pub fn encode_u32(&self, text: &[u8]) -> Vec<u32> {
+        match self {
+            Self::Legacy(t) => t.encode(text).into_iter().map(|x| x as u32).collect(),
+            Self::Universal(t) => t.encode(text),
+        }
+    }
+
+    #[inline(always)]
+    pub fn token_bytes_u32(&self, id: u32) -> &[u8] {
+        match self {
+            Self::Legacy(t) => t.token_bytes(id as u16),
+            Self::Universal(t) => t.token_bytes(id),
+        }
+    }
+
+    pub fn write_to<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        match self {
+            Self::Legacy(t) => t.write_to(w),
+            Self::Universal(t) => t.write_to(w),
+        }
+    }
+
+    pub fn read_auto<R: Read>(r: &mut R) -> io::Result<Self> {
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic)?;
+        if &magic == MAGIC {
+            let mut u32_b = [0u8; 4];
+            r.read_exact(&mut u32_b)?;
+            let len = u32::from_le_bytes(u32_b) as usize;
+            let mut merges = Vec::with_capacity(len);
+            let mut pair_b = [0u8; 4];
+            for _ in 0..len {
+                r.read_exact(&mut pair_b)?;
+                let a = u16::from_le_bytes([pair_b[0], pair_b[1]]);
+                let b = u16::from_le_bytes([pair_b[2], pair_b[3]]);
+                merges.push((a, b));
+            }
+            Ok(Self::Legacy(BpeTokenizer::from_merges(merges)))
+        } else if &magic == MAGIC_U32 {
+            Ok(Self::Universal(U32BpeTokenizer::read_body(r)?))
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid tokenizer magic (expected BLMBPE01 or BLMBPE02)",
+            ))
+        }
+    }
+}

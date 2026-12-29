@@ -41,6 +41,10 @@ USAGE:
                  [--threads 0] [--qa]
   bitlm v7-bench [--load <FILE.bitnet>] [--d-model 2048] [--layers 16] [--heads 16] [--kv-heads 4]
                  [--ffn 1024] [--experts 16] [--top-k 2] [--vocab 4096] [--tokens 128] [--threads 0]
+  bitlm zero-bench  [--data data/vi_qa_v7/train.txt] [--val data/vi_qa_v7/val.txt] [--v7 data/vi_qa_v7.bitnet]
+  bitlm zero-scale  [--sft data/vi_sft/train.txt] [--wiki data/vi_wiki/train.txt] [--v7 data/vi_qa_v7.bitnet]
+  bitlm zero-chat   --data <QA_TXT> [--epochs 3]
+  bitlm hybrid-chat --load <FILE.bitnet> [--doc <DOC.txt>] [--len 120] [--temp 0.2] [--threads 4]
 "#
     );
 }
@@ -1253,6 +1257,7 @@ fn cmd_v7_bench(args: &[String]) {
         top_k: 2,
         max_seq_len: 512,
         seed: 2026,
+        ..BitNetConfig::default()
     };
 
     let mut i = 0;
@@ -1349,10 +1354,10 @@ fn cmd_v7_bench(args: &[String]) {
 
     for &th in &thread_modes {
         cache.clear();
-        let mut next_tok: u16 = 1;
+        let mut next_tok: u32 = 1;
         let t0 = Instant::now();
         for _ in 0..tokens_to_gen {
-            model.forward_one_token_fast(next_tok, &mut cache, &mut sc, &mut logits, th);
+            model.forward_one_token_fast_u32(next_tok, &mut cache, &mut sc, &mut logits, th);
             // Greedy argmax to prevent dead-code elimination
             let mut best_i = 0usize;
             let mut best_v = f32::NEG_INFINITY;
@@ -1362,7 +1367,7 @@ fn cmd_v7_bench(args: &[String]) {
                     best_i = idx;
                 }
             }
-            next_tok = best_i as u16;
+            next_tok = best_i as u32;
         }
         let dt = t0.elapsed().as_secs_f64().max(1e-9);
         let tok_s = tokens_to_gen as f64 / dt;
@@ -1373,6 +1378,667 @@ fn cmd_v7_bench(args: &[String]) {
             th, tokens_to_gen, dt, tok_s, ms_tok, active_gops
         );
     }
+}
+
+fn cmd_zero_bench(args: &[String]) {
+    use bitlm::zero::{
+        MultiHopCircuit, SparsePredictiveLm, parse_qa_pairs, read_zero_ops, reset_zero_ops,
+        run_gauntlet1_associative_recall, run_gauntlet2_multihop,
+    };
+
+    let mut data_path = String::from("data/vi_qa_v7/train.txt");
+    let mut val_path = String::from("data/vi_qa_v7/val.txt");
+    let mut v7_path = String::from("data/vi_qa_v7.bitnet");
+    let mut epochs: usize = 3;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data" => data_path = next_arg(args, &mut i, "--data"),
+            "--val" => val_path = next_arg(args, &mut i, "--val"),
+            "--v7" => v7_path = next_arg(args, &mut i, "--v7"),
+            "--epochs" => epochs = next_arg(args, &mut i, "--epochs").parse().unwrap(),
+            other => {
+                eprintln!("Unknown flag: {other}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+
+    println!("==========================================================================================");
+    println!("  BitLM-Zero Feasibility Gauntlet (Non-Transformer | 0 Dense MatMuls | 0 Backprop)");
+    println!("==========================================================================================\n");
+
+    // --- GAUNTLET 1: 1-Shot Associative Recall ---
+    println!("--- [GAUNTLET 1] One-Shot Associative Recall (SDR + Kanerva SDM Inverted Index) ---");
+    println!(
+        "{:<10} | {:<10} | {:>8} | {:>11} | {:>13} | {:>15}",
+        "Pairs (N)", "Noise Bits", "Acc (%)", "Latency/Q", "Int Ops/Q", "Dense Attn MACs"
+    );
+    println!("{}", "-".repeat(82));
+    for &(n_pairs, noise) in &[(16usize, 0usize), (64, 0), (64, 6), (256, 0), (256, 6)] {
+        let r = run_gauntlet1_associative_recall(n_pairs, 10, noise, 2026 + n_pairs as u64);
+        let ratio = r.dense_attn_muls_equiv as f64 / r.avg_ops_per_query.max(1.0);
+        println!(
+            "{:<10} | {:<10} | {:>7.2}% | {:>8.2} us | {:>13.0} | {:>9} ({:.1}x fewer)",
+            r.num_pairs, noise, r.accuracy_pct, r.avg_query_us, r.avg_ops_per_query, r.dense_attn_muls_equiv, ratio
+        );
+    }
+
+    // --- GAUNTLET 2: Multi-Hop Transitive Reasoning ---
+    println!("\n--- [GAUNTLET 2] Multi-Hop Reasoning (R-Tick Spreading Activation + k-WTA, 0 MatMuls) ---");
+    println!(
+        "{:<8} | {:<12} | {:>10} | {:>12} | {:>12} | {:>12}",
+        "Hops", "Distractors", "H-Hop Acc", "Transitive", "Extremum", "Int Ops/Q"
+    );
+    println!("{}", "-".repeat(82));
+    for &(hops, dist) in &[(2usize, 10usize), (3, 20), (5, 30), (8, 50)] {
+        let r = run_gauntlet2_multihop(hops, dist, 50, 900 + hops as u64);
+        println!(
+            "{:<8} | {:<12} | {:>9.1}% | {:>11.1}% | {:>11.1}% | {:>12.0}",
+            r.hops, r.distractors, r.hop_acc_pct, r.transitive_acc_pct, r.extremum_acc_pct, r.avg_ops_per_query
+        );
+    }
+
+    // Concrete Vietnamese natural-language relational demo
+    let mut vn_circ = MultiHopCircuit::new(2048, 32);
+    vn_circ.assert_fact("An", "LON_HON", "Bình");
+    vn_circ.assert_fact("Bình", "LON_HON", "Cường");
+    vn_circ.assert_fact("Cường", "LON_HON", "Dũng");
+    vn_circ.assert_fact("Bình", "NHO_HON", "An");
+    vn_circ.assert_fact("Cường", "NHO_HON", "Bình");
+    vn_circ.assert_fact("Dũng", "NHO_HON", "Cường");
+    let min_e = vn_circ.find_terminal("An", "LON_HON", 6);
+    let max_e = vn_circ.find_terminal("Dũng", "NHO_HON", 6);
+    let an_gt_dung = vn_circ.check_transitive("An", "LON_HON", "Dũng", 6);
+    println!(
+        "  Demo VN: An > Bình > Cường > Dũng => Nhỏ nhất: {:?} | Lớn nhất: {:?} | An > Dũng?: {:?} hops\n",
+        min_e.map(|(n, _)| n),
+        max_e.map(|(n, _)| n),
+        an_gt_dung
+    );
+
+    // --- GAUNTLET 3: Head-to-Head vs BitLM v7 on real Vietnamese Q&A (`data/vi_qa_v7`) ---
+    println!("--- [GAUNTLET 3] Head-to-Head vs BitLM v7 on Real Vietnamese Q&A ({data_path}) ---");
+    let train_text = match fs::read_to_string(&data_path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("Skipping Gauntlet 3: could not read {data_path}: {e}");
+            return;
+        }
+    };
+    let val_text = fs::read_to_string(&val_path).unwrap_or_default();
+    let train_pairs = parse_qa_pairs(&train_text);
+    let val_pairs = parse_qa_pairs(&val_text);
+
+    let bpe = BpeTokenizer::train(train_text.as_bytes(), 2048);
+    let mut zero_lm = SparsePredictiveLm::new(bpe);
+
+    reset_zero_ops();
+    let t_tr = Instant::now();
+    zero_lm.train_qa_pairs(&train_pairs, epochs);
+    let train_dt = t_tr.elapsed().as_secs_f64();
+    let train_ops = read_zero_ops();
+
+    println!(
+        "BitLM-Zero trained on {} Q&A pairs ({epochs} Predictive Coding epochs) in {:.3}s | total_int_ops={:.2}M (0 float MatMuls!)",
+        train_pairs.len(),
+        train_dt,
+        train_ops as f64 / 1e6
+    );
+    println!(
+        "  Memory slots: {} concept episodes ({} unique answers) | {} sparse decoder slots",
+        zero_lm.concept_sdm.len(),
+        zero_lm.episode_sdrs.len(),
+        zero_lm.token_sdm.len()
+    );
+
+    // Evaluate Exact-Match on Train subset (first 100) and Full Val set (unseen paraphrases & unseen topics!)
+    let mut train_em = 0usize;
+    let eval_train_n = train_pairs.len().min(100);
+    for (q, expected) in &train_pairs[..eval_train_n] {
+        let (pred, _, _) = zero_lm.generate_answer(q, 64);
+        if pred.trim() == expected.trim() {
+            train_em += 1;
+        }
+    }
+
+    let mut val_em = 0usize;
+    let mut val_toks = 0usize;
+    reset_zero_ops();
+    let t_inf = Instant::now();
+    for (q, expected) in &val_pairs {
+        let (pred, ntok, _) = zero_lm.generate_answer(q, 64);
+        val_toks += ntok;
+        if pred.trim() == expected.trim() {
+            val_em += 1;
+        }
+    }
+    let inf_dt = t_inf.elapsed().as_secs_f64().max(1e-9);
+    let inf_ops = read_zero_ops();
+
+    println!(
+        "BitLM-Zero Eval: Train EM (100 samples) = {}/{} ({:.1}%) | Val EM (all {} unseen) = {}/{} ({:.1}%)",
+        train_em,
+        eval_train_n,
+        100.0 * train_em as f64 / eval_train_n.max(1) as f64,
+        val_pairs.len(),
+        val_em,
+        val_pairs.len(),
+        100.0 * val_em as f64 / val_pairs.len().max(1) as f64,
+    );
+    println!(
+        "BitLM-Zero Infer Speed: {} tok in {:.4}s -> {:.0} tok/s | {:.0} int_ops/tok (0 MatMuls!)\n",
+        val_toks,
+        inf_dt,
+        val_toks as f64 / inf_dt,
+        inf_ops as f64 / val_toks.max(1) as f64
+    );
+
+    // Side-by-side comparison on unseen Vietnamese paraphrases AND novel compositional probes!
+    let probes = [
+        ("Paraphrase (val #1)", "Việt Nam có thủ đô là thành phố nào?"),
+        ("Paraphrase (val #2)", "Đâu là thủ đô của nước Nhật Bản?"),
+        ("No-diacritic query", "thu do viet nam la gi"),
+        ("Paraphrase (val #3)", "Ở áp suất thường nước sôi tại bao nhiêu độ?"),
+        ("Paraphrase (val #4)", "Cho biết công thức hóa học của nước."),
+        ("Paraphrase (val #5)", "Hành tinh nào to nhất trong Hệ Mặt Trời?"),
+        ("Paraphrase (val #6)", "Xin chào bạn nhé!"),
+        ("Novel math (unseen)", "Tính 10% của 180"),
+        ("Novel reasoning", "Nhóm các động vật sau thành hai loại - động vật có vú và chim: Chim Sẻ, Chó, Chim Cánh Cụt, Mèo"),
+        ("Novel KV 1-shot", "Mã A là 749, mã B là 203, mã C là 881. Hỏi mã B là gì?"),
+        ("Novel NL Multi-Hop", "Lan cao hơn Mai. Mai cao hơn Hoa. Hoa cao hơn Trúc. Ai thấp nhất?"),
+        ("Novel Transitive VN", "An lớn hơn Bình. Bình lớn hơn Cường. An có lớn hơn Cường không?"),
+        ("Novel Arithmetic 2", "Nhân các số 17 và 23"),
+    ];
+
+    // Teach compact 1-shot semantic attributes into Long-Term `knowledge_sdm` (0 MatMul, 0 training!)
+    // so Compositional Grouping can classify brand-new unseen combinations like "Chim Sẻ, Chó, Chim Cánh Cụt, Mèo"!
+    for &(ent, cat) in &[
+        ("Chó", "Động vật có vú"),
+        ("Mèo", "Động vật có vú"),
+        ("Voi", "Động vật có vú"),
+        ("Cá Heo", "Động vật có vú"),
+        ("Chim Sẻ", "Chim"),
+        ("Chim Cánh Cụt", "Chim"),
+        ("Đại Bàng", "Chim"),
+        ("Cú Mèo", "Chim"),
+    ] {
+        zero_lm.teach_category_fact(ent, cat);
+    }
+
+    println!(
+        "  Knowledge SDM facts: {} one-shot (Entity IS_A Category) bindings across {} categories\n",
+        zero_lm.knowledge_sdm.len(),
+        zero_lm.knowledge_categories.len()
+    );
+
+    let v7_model = BitNetV7::load_packed(&v7_path).ok();
+    let v7_scfg = SamplingConfig {
+        temperature: 0.0,
+        top_k: 1,
+        top_p: 1.0,
+        rep_penalty: 1.05,
+        seed: 2026,
+    };
+    let mut rng = XorShift64::new(2026);
+
+    println!("--- Side-by-Side Output: BitLM-Zero (0 MatMul) vs BitLM v7 (1.58-bit Transformer) ---");
+    for (label, q) in probes {
+        let (z_ans, _, ov) = zero_lm.generate_answer(q, 48);
+        println!("[{label}] Q: {q}");
+        println!("  Zero (ov={ov:>2}): {z_ans}");
+        if let Some(ref m7) = v7_model {
+            let prompt = format!("Hỏi: {q}\nĐáp:");
+            let mut out = Vec::new();
+            let _ = m7.generate_stream(prompt.as_bytes(), 48, &v7_scfg, &mut rng, 4, |b| {
+                out.extend_from_slice(b);
+            });
+            println!("  v7 (1.58b): {}", String::from_utf8_lossy(&out).trim());
+        }
+    }
+}
+
+fn cmd_zero_chat(args: &[String]) {
+    use bitlm::zero::{SparsePredictiveLm, parse_qa_pairs};
+    let mut data_path = String::from("data/vi_qa_v7/train.txt");
+    let mut epochs: usize = 3;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data" => data_path = next_arg(args, &mut i, "--data"),
+            "--epochs" => epochs = next_arg(args, &mut i, "--epochs").parse().unwrap(),
+            other => {
+                eprintln!("Unknown flag: {other}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+
+    let text = fs::read_to_string(&data_path).unwrap_or_else(|e| {
+        eprintln!("Error reading {data_path}: {e}");
+        process::exit(1);
+    });
+    let pairs = parse_qa_pairs(&text);
+    let bpe = BpeTokenizer::train(text.as_bytes(), 2048);
+    let mut lm = SparsePredictiveLm::new(bpe);
+    let t0 = Instant::now();
+    lm.train_qa_pairs(&pairs, epochs);
+    println!(
+        "=== BitLM-Zero v2 Interactive Chat (0 MatMul | trained {} pairs in {:.3}s) ===",
+        pairs.len(),
+        t0.elapsed().as_secs_f64()
+    );
+    println!("Commands: /teach <entity> = <category> (1-shot Knowledge SDM), /quit\n");
+
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    loop {
+        print!("you> ");
+        let _ = stdout.flush();
+        let mut line = String::new();
+        match stdin.lock().read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let q = line.trim();
+        if q.is_empty() {
+            continue;
+        }
+        if q == "/quit" || q == "/exit" {
+            break;
+        }
+        if let Some(rest) = q.strip_prefix("/teach ") {
+            if let Some((ent, cat)) = rest.split_once('=') {
+                lm.teach_category_fact(ent.trim(), cat.trim());
+                println!(
+                    "[1-shot learned into Knowledge SDM (0 MatMul): {} IS_A {}]",
+                    ent.trim(),
+                    cat.trim()
+                );
+            } else {
+                println!("Usage: /teach <entity> = <category>");
+            }
+            continue;
+        }
+        let tg = Instant::now();
+        let (ans, ntok, ov) = lm.generate_answer(q, 64);
+        let dt = tg.elapsed().as_secs_f64().max(1e-9);
+        println!(
+            "bitlm-zero> {ans}\n  [{} tok in {:.4}s = {:.0} tok/s | concept_ov={}]\n",
+            ntok,
+            dt,
+            ntok as f64 / dt,
+            ov
+        );
+    }
+    println!("Bye!");
+}
+
+fn cmd_zero_scale(args: &[String]) {
+    use bitlm::zero::{parse_qa_pairs, run_suite1_niah, run_suite1_visft_scaling};
+
+    let mut sft_path = String::from("data/vi_sft/train.txt");
+    let mut wiki_path = String::from("data/vi_wiki/train.txt");
+    let mut v7_path = String::from("data/vi_qa_v7.bitnet");
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sft" => sft_path = next_arg(args, &mut i, "--sft"),
+            "--wiki" => wiki_path = next_arg(args, &mut i, "--wiki"),
+            "--v7" => v7_path = next_arg(args, &mut i, "--v7"),
+            other => {
+                eprintln!("Unknown flag: {other}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+
+    println!("==========================================================================================");
+    println!("  SUITE 1: Large-Scale Stress-Test (vi_sft 1K -> 45K) & NIAH (1K -> 32K) — Zero Heuristics");
+    println!("==========================================================================================\n");
+
+    if let Ok(sft_text) = fs::read_to_string(&sft_path) {
+        let pairs = parse_qa_pairs(&sft_text);
+        println!(
+            "--- [SUITE 1A] Kanerva SDM Capacity & Cross-Talk Scaling on {sft_path} ({} real VN Q&A pairs) ---",
+            pairs.len()
+        );
+        let sizes = [1_000usize, 5_000, 15_000, pairs.len()];
+        for &(dim, k) in &[(4096usize, 48usize), (8192usize, 48usize)] {
+            println!("\nConfig: SDR dim={dim}, k={k} ({:.2}% sparsity)", 100.0 * k as f64 / dim as f64);
+            println!(
+                "{:<10} | {:>9} | {:>8} | {:>10} | {:>10} | {:>10} | {:>11}",
+                "Samples", "Index ms", "RAM MB", "Exact R@1", "Noisy R@1", "Latency", "Int Ops/Q"
+            );
+            println!("{}", "-".repeat(86));
+            for r in run_suite1_visft_scaling(&pairs, &sizes, dim, k) {
+                println!(
+                    "{:<10} | {:>9.1} | {:>8.2} | {:>9.1}% | {:>9.1}% | {:>7.1} us | {:>11.0}",
+                    r.n_samples,
+                    r.index_ms,
+                    r.ram_mb,
+                    r.exact_recall_pct,
+                    r.noisy_recall_pct,
+                    r.avg_query_us,
+                    r.avg_int_ops
+                );
+            }
+        }
+    }
+
+    if let Ok(wiki_text) = fs::read_to_string(&wiki_path) {
+        let v7_model = BitNetV7::load_packed(&v7_path).ok();
+        println!(
+            "\n--- [SUITE 1B] Needle-in-a-Haystack (1K -> 32K tokens on Vietnamese Wikipedia) ---"
+        );
+        println!(
+            "Candidates: Zero (0-MatMul SDM) vs v7 (1.58b fixed window={}) vs Hybrid (Zero SDM -> v7)",
+            v7_model.as_ref().map_or(128, |m| m.cfg.max_seq_len)
+        );
+        println!(
+            "{:<10} | {:>6} | {:>11} | {:>10} | {:>10} | {:>12} | {:>12} | {:>10}",
+            "Ctx Toks", "Sents", "Zero R@1", "Zero us", "Zero Ops", "v7 Win Cov", "Hybrid R@2", "Hybrid ms"
+        );
+        println!("{}", "-".repeat(98));
+        for r in run_suite1_niah(&wiki_text, v7_model.as_ref(), &[1024, 4096, 16384, 32768], 20) {
+            println!(
+                "{:<10} | {:>6} | {:>10.1}% | {:>7.1} us | {:>10.0} | {:>11.1}% | {:>11.1}% | {:>7.2} ms",
+                r.context_tokens,
+                r.num_sentences,
+                r.zero_recall1_pct,
+                r.zero_latency_us,
+                r.zero_ops,
+                r.v7_window_recall_pct,
+                r.hybrid_recall_pct,
+                r.hybrid_latency_ms
+            );
+        }
+    }
+}
+
+fn cmd_hybrid_chat(args: &[String]) {
+    use bitlm::zero::{KanervaSdm, encode_text_sdr_with_df};
+    use std::collections::HashMap;
+
+    let mut load_path = String::new();
+    let mut doc_paths: Vec<String> = Vec::new();
+    let mut max_len: usize = 128;
+    let mut threads: usize = 4;
+    let mut top_mem: usize = 3;
+    let mut scfg = SamplingConfig {
+        temperature: 0.2,
+        top_k: 20,
+        top_p: 0.9,
+        rep_penalty: 1.08,
+        seed: 2026,
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--load" => load_path = next_arg(args, &mut i, "--load"),
+            "--doc" => doc_paths.push(next_arg(args, &mut i, "--doc")),
+            "--len" => max_len = next_arg(args, &mut i, "--len").parse().unwrap(),
+            "--temp" => scfg.temperature = next_arg(args, &mut i, "--temp").parse().unwrap(),
+            "--top-k" => scfg.top_k = next_arg(args, &mut i, "--top-k").parse().unwrap(),
+            "--top-p" => scfg.top_p = next_arg(args, &mut i, "--top-p").parse().unwrap(),
+            "--top-mem" => top_mem = next_arg(args, &mut i, "--top-mem").parse().unwrap(),
+            "--threads" => threads = parse_threads(next_arg(args, &mut i, "--threads").parse().unwrap()),
+            other => {
+                eprintln!("Unknown flag: {other}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+
+    if load_path.is_empty() {
+        eprintln!("Error: --load is required for hybrid-chat");
+        process::exit(1);
+    }
+
+    let t0 = Instant::now();
+    let model = BitNetV7::load_packed(&load_path).unwrap_or_else(|e| {
+        eprintln!("Failed to load {load_path}: {e}");
+        process::exit(1);
+    });
+    let is_chatml = model.u32_tokenizer.is_some();
+
+    let sdm_dim = 4096usize;
+    let sdm_k = 48usize;
+    let mut mem_sents: Vec<String> = Vec::new();
+    let mut df_map: HashMap<u64, u32> = HashMap::new();
+    let mut sdm: KanervaSdm<usize> = KanervaSdm::new(sdm_dim);
+
+    let rebuild_sdm = |sents: &[String], df: &mut HashMap<u64, u32>, sdm: &mut KanervaSdm<usize>| {
+        df.clear();
+        sdm.clear();
+        for s in sents {
+            let mut seen = Vec::new();
+            for (fh, _) in bitlm::zero::SparsePredictiveLm::extract_features_pub(s) {
+                if !seen.contains(&fh) {
+                    seen.push(fh);
+                    *df.entry(fh).or_insert(0) += 1;
+                }
+            }
+        }
+        let n = sents.len().max(1) as u32;
+        for (idx, s) in sents.iter().enumerate() {
+            let sdr = encode_text_sdr_with_df(s, df, n, sdm_dim, sdm_k);
+            sdm.write(sdr, idx);
+        }
+    };
+
+    for dp in &doc_paths {
+        if let Ok(txt) = fs::read_to_string(dp) {
+            for s in txt
+                .split(|c| c == '\n' || c == '.')
+                .map(|x| x.trim())
+                .filter(|x| x.len() >= 12)
+            {
+                mem_sents.push(format!("{s}."));
+            }
+        }
+    }
+    if !mem_sents.is_empty() {
+        let tm = Instant::now();
+        rebuild_sdm(&mem_sents, &mut df_map, &mut sdm);
+        println!(
+            "Indexed {} memory facts/sentences into Kanerva SDM in {:.2} ms (0 MatMul!)",
+            mem_sents.len(),
+            tm.elapsed().as_secs_f64() * 1e3
+        );
+    }
+
+    println!(
+        "=== BitLM-Hybrid Chat (Kanerva SDM 0-MatMul + 1.58-bit BitNetV7 | loaded in {:.2}s) ===",
+        t0.elapsed().as_secs_f64()
+    );
+    println!(
+        "Core: d={} L={} H={}/{} FFN={} SwiGLU={} | Params: {:.1}M | 2-bit+INT8 RAM: {:.1} MB | threads={} | mem_slots={}",
+        model.cfg.d_model,
+        model.cfg.n_layers,
+        model.cfg.n_heads,
+        model.cfg.kv_heads(),
+        model.cfg.ffn_dim,
+        model.cfg.use_swiglu,
+        model.total_params() as f64 / 1e6,
+        model.packed_inference_bytes() as f64 / (1024.0 * 1024.0),
+        threads,
+        sdm.len()
+    );
+    println!("Commands: /add <fact> (1-shot memory), /load-doc <file>, /mem, /clear-mem, /temp <f>, /quit\n");
+
+    let mut rng = XorShift64::new(scfg.seed);
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+
+    loop {
+        print!("you> ");
+        let _ = stdout.flush();
+        let mut line = String::new();
+        match stdin.lock().read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let q = line.trim();
+        if q.is_empty() {
+            continue;
+        }
+        if q == "/quit" || q == "/exit" {
+            break;
+        }
+        if let Some(fact) = q.strip_prefix("/add ") {
+            let f = fact.trim();
+            if !f.is_empty() {
+                let tm = Instant::now();
+                mem_sents.push(f.to_string());
+                rebuild_sdm(&mem_sents, &mut df_map, &mut sdm);
+                println!(
+                    "[1-shot stored into Kanerva SDM in {:.2} ms | total={} facts]",
+                    tm.elapsed().as_secs_f64() * 1e3,
+                    mem_sents.len()
+                );
+            }
+            continue;
+        }
+        if let Some(path) = q.strip_prefix("/load-doc ") {
+            match fs::read_to_string(path.trim()) {
+                Ok(txt) => {
+                    let tm = Instant::now();
+                    let before = mem_sents.len();
+                    for s in txt
+                        .split(|c| c == '\n' || c == '.')
+                        .map(|x| x.trim())
+                        .filter(|x| x.len() >= 12)
+                    {
+                        mem_sents.push(format!("{s}."));
+                    }
+                    rebuild_sdm(&mem_sents, &mut df_map, &mut sdm);
+                    println!(
+                        "[Loaded {} new sentences from {} in {:.2} ms | total={}]",
+                        mem_sents.len() - before,
+                        path.trim(),
+                        tm.elapsed().as_secs_f64() * 1e3,
+                        mem_sents.len()
+                    );
+                }
+                Err(e) => eprintln!("[Error reading {}: {e}]", path.trim()),
+            }
+            continue;
+        }
+        if q == "/mem" {
+            println!("[Kanerva SDM holds {} memory sentences (dim={sdm_dim}, k={sdm_k})]", mem_sents.len());
+            continue;
+        }
+        if q == "/clear-mem" {
+            mem_sents.clear();
+            df_map.clear();
+            sdm.clear();
+            println!("[Kanerva SDM cleared.]");
+            continue;
+        }
+        if let Some(ts) = q.strip_prefix("/temp ") {
+            if let Ok(v) = ts.trim().parse::<f32>() {
+                scfg.temperature = v.max(0.0);
+                println!("[Temperature = {:.2}]", scfg.temperature);
+            }
+            continue;
+        }
+
+        // Step 1: O(1) 0-MatMul Kanerva SDM memory retrieval!
+        let mut mem_block = String::new();
+        let mut sdm_us = 0.0f64;
+        if !mem_sents.is_empty() {
+            let tm = Instant::now();
+            let q_sdr = encode_text_sdr_with_df(q, &df_map, mem_sents.len() as u32, sdm_dim, sdm_k);
+            let hits = sdm.query_overlaps(&q_sdr, 4, top_mem);
+            sdm_us = tm.elapsed().as_secs_f64() * 1e6;
+            if !hits.is_empty() {
+                let mut ids: Vec<usize> = hits.iter().map(|&(sid, _)| sdm.slots[sid as usize].payload).collect();
+                ids.sort_unstable();
+                for id in ids {
+                    mem_block.push_str(&mem_sents[id]);
+                    mem_block.push(' ');
+                }
+            }
+        }
+
+        let prompt = if is_chatml {
+            if mem_block.is_empty() {
+                format!(
+                    "<|im_start|>system\nBạn là BitLM-Hybrid 1.58-bit chạy trên CPU. Trả lời ngắn gọn, chính xác.<|im_end|>\n<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n"
+                )
+            } else {
+                format!(
+                    "<|im_start|>system\nBạn là BitLM-Hybrid 1.58-bit chạy trên CPU. Hãy dựa vào [MEM] dưới đây để trả lời ngắn gọn và chính xác.<|im_end|>\n<|im_start|>user\n[MEM] {}[/MEM]\nCâu hỏi: {q}<|im_end|>\n<|im_start|>assistant\n",
+                    mem_block
+                )
+            }
+        } else if mem_block.is_empty() {
+            format!("Hỏi: {q}\nĐáp:")
+        } else {
+            format!("[MEM] {}[/MEM]\nHỏi: {q}\nĐáp:", mem_block)
+        };
+
+        print!("bitlm-hybrid> ");
+        let _ = stdout.flush();
+        let tg = Instant::now();
+        let mut utf8_pending: Vec<u8> = Vec::new();
+        let (ntok, nbytes) = model.generate_stream(
+            prompt.as_bytes(),
+            max_len,
+            &scfg,
+            &mut rng,
+            threads,
+            |chunk| {
+                utf8_pending.extend_from_slice(chunk);
+                match std::str::from_utf8(&utf8_pending) {
+                    Ok(valid) => {
+                        print!("{valid}");
+                        let _ = stdout.flush();
+                        utf8_pending.clear();
+                    }
+                    Err(e) => {
+                        let valid_up_to = e.valid_up_to();
+                        if valid_up_to > 0 {
+                            if let Ok(valid) = std::str::from_utf8(&utf8_pending[..valid_up_to]) {
+                                print!("{valid}");
+                                let _ = stdout.flush();
+                            }
+                            utf8_pending.drain(..valid_up_to);
+                        }
+                        if e.error_len().is_some() {
+                            print!("{}", String::from_utf8_lossy(&utf8_pending));
+                            let _ = stdout.flush();
+                            utf8_pending.clear();
+                        }
+                    }
+                }
+            },
+        );
+        if !utf8_pending.is_empty() {
+            print!("{}", String::from_utf8_lossy(&utf8_pending));
+        }
+        let dt = tg.elapsed().as_secs_f64().max(1e-9);
+        println!(
+            "\n  [SDM: {:.1} us | Gen: {} tok / {} B in {:.3}s = {:.1} tok/s]\n",
+            sdm_us,
+            ntok,
+            nbytes,
+            dt,
+            ntok as f64 / dt
+        );
+    }
+    println!("Bye!");
 }
 
 fn main() {
@@ -1391,6 +2057,10 @@ fn main() {
         "v7-train" => cmd_v7_train(&args[2..]),
         "v7-chat" => cmd_v7_chat(&args[2..]),
         "v7-bench" => cmd_v7_bench(&args[2..]),
+        "zero-bench" => cmd_zero_bench(&args[2..]),
+        "zero-scale" => cmd_zero_scale(&args[2..]),
+        "zero-chat" => cmd_zero_chat(&args[2..]),
+        "hybrid-chat" => cmd_hybrid_chat(&args[2..]),
         "-h" | "--help" | "help" => print_usage(),
         cmd => {
             eprintln!("Unknown subcommand: {cmd}");

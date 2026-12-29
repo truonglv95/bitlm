@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-use crate::bpe::BpeTokenizer;
+use crate::bpe::{BpeTokenizer, U32BpeTokenizer, V7Tokenizer};
 use crate::rng::XorShift64;
 use crate::sampler::{SamplingConfig, sample_token};
 
@@ -31,6 +31,13 @@ const MAGIC_V7_1: &[u8; 8] = b"BITNV701";
 const VERSION_V7_1: u32 = 1;
 const MAGIC_V7_2: &[u8; 8] = b"BITNV702";
 const VERSION_V7_2: u32 = 2;
+const MAGIC_V7_3: &[u8; 8] = b"BITNV703";
+const VERSION_V7_3: u32 = 3;
+
+const FLAG_SWIGLU: u32 = 1 << 0;
+const FLAG_QKV_BIAS: u32 = 1 << 1;
+const FLAG_PER_ROW_GAMMA: u32 = 1 << 2;
+const FLAG_I8_EMB: u32 = 1 << 3;
 
 /// Minimum matrix elements (`out_dim * in_dim`) before dispatching across persistent worker threads.
 const PARALLEL_MATVEC_THRESHOLD: usize = 65_536;
@@ -44,11 +51,23 @@ enum JobKind {
         out_dim: usize,
         in_dim: usize,
         row_stride_bytes: usize,
-        combined_scale: f32,
+        x_scale: f32,
+        scalar_gamma: f32,
+        gamma_row_ptr: *const f32,
+        bias_ptr: *const f32,
     },
     LmHeadF32 {
         emb_ptr: *const f32,
         h_ptr: *const f32,
+        logits_ptr: *mut f32,
+        vocab_size: usize,
+        d_model: usize,
+    },
+    LmHeadI8 {
+        emb_q_ptr: *const i8,
+        emb_scale_ptr: *const f32,
+        h_q_ptr: *const i8,
+        h_scale: f32,
         logits_ptr: *mut f32,
         vocab_size: usize,
         d_model: usize,
@@ -149,7 +168,10 @@ impl MatvecPool {
                 out_dim,
                 in_dim,
                 row_stride_bytes,
-                combined_scale,
+                x_scale,
+                scalar_gamma,
+                gamma_row_ptr,
+                bias_ptr,
             } => {
                 let start = (tid * out_dim) / n_threads;
                 let end = ((tid + 1) * out_dim) / n_threads;
@@ -159,6 +181,9 @@ impl MatvecPool {
                 unsafe {
                     let x_q = std::slice::from_raw_parts(x_q_ptr, in_dim);
                     let y = std::slice::from_raw_parts_mut(y_ptr.add(start), end - start);
+                    let has_row_g = !gamma_row_ptr.is_null();
+                    let has_bias = !bias_ptr.is_null();
+                    let combined_scalar = scalar_gamma * x_scale;
                     for (local_o, out_val) in y.iter_mut().enumerate() {
                         let o = start + local_o;
                         let p_row = std::slice::from_raw_parts(
@@ -166,7 +191,16 @@ impl MatvecPool {
                             row_stride_bytes,
                         );
                         let acc = dot_packed_ternary_i8(p_row, x_q, in_dim);
-                        *out_val = (acc as f32) * combined_scale;
+                        let scale = if has_row_g {
+                            *gamma_row_ptr.add(o) * x_scale
+                        } else {
+                            combined_scalar
+                        };
+                        let mut v = (acc as f32) * scale;
+                        if has_bias {
+                            v += *bias_ptr.add(o);
+                        }
+                        *out_val = v;
                     }
                 }
             }
@@ -189,6 +223,31 @@ impl MatvecPool {
                         let c = start + local_c;
                         let row = std::slice::from_raw_parts(emb_ptr.add(c * d_model), d_model);
                         *out_l = dot_f32(row, h);
+                    }
+                }
+            }
+            JobKind::LmHeadI8 {
+                emb_q_ptr,
+                emb_scale_ptr,
+                h_q_ptr,
+                h_scale,
+                logits_ptr,
+                vocab_size,
+                d_model,
+            } => {
+                let start = (tid * vocab_size) / n_threads;
+                let end = ((tid + 1) * vocab_size) / n_threads;
+                if start >= end {
+                    return;
+                }
+                unsafe {
+                    let h_q = std::slice::from_raw_parts(h_q_ptr, d_model);
+                    let logits = std::slice::from_raw_parts_mut(logits_ptr.add(start), end - start);
+                    for (local_c, out_l) in logits.iter_mut().enumerate() {
+                        let c = start + local_c;
+                        let row = std::slice::from_raw_parts(emb_q_ptr.add(c * d_model), d_model);
+                        let acc = dot_i8_i8(row, h_q);
+                        *out_l = (acc as f32) * (*emb_scale_ptr.add(c) * h_scale);
                     }
                 }
             }
@@ -261,6 +320,14 @@ pub struct BitNetConfig {
     pub top_k: usize,
     pub max_seq_len: usize,
     pub seed: u64,
+    /// RMSNorm epsilon (`1e-5` default, `1e-6` for Qwen2.5).
+    pub rms_norm_eps: f32,
+    /// RoPE base frequency (`10_000.0` default, `1_000_000.0` for Qwen2.5).
+    pub rope_theta: f32,
+    /// When `true`, FFN uses SwiGLU `w_down(silu(w_gate(x)) * w_up(x))` instead of `ReLU²`.
+    pub use_swiglu: bool,
+    /// When `true`, `w_q`, `w_k`, `w_v` carry `f32` biases (Qwen2 architecture).
+    pub has_qkv_bias: bool,
 }
 
 impl Default for BitNetConfig {
@@ -276,6 +343,10 @@ impl Default for BitNetConfig {
             top_k: 1,
             max_seq_len: 128,
             seed: 42,
+            rms_norm_eps: 1e-5,
+            rope_theta: 10_000.0,
+            use_swiglu: false,
+            has_qkv_bias: false,
         }
     }
 }
@@ -478,6 +549,51 @@ pub fn dot_packed_ternary_i8(packed_row: &[u8], x_q: &[i8], in_dim: usize) -> i3
     }
 }
 
+/// Exact overflow-free INT8 × INT8 dot product (ARM64 NEON `vmull_s8` + `vpadalq_s16` on aarch64).
+/// Powers 4x faster & 4x smaller INT8 Tied LM Head for 152K-vocab models like Qwen2.5!
+#[inline]
+pub fn dot_i8_i8(a: &[i8], b: &[i8]) -> i32 {
+    debug_assert_eq!(a.len(), b.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let n = a.len();
+        let chunks16 = n / 16;
+        let mut sum = 0i32;
+        if chunks16 > 0 {
+            unsafe {
+                let mut acc32 = vdupq_n_s32(0);
+                let ap = a.as_ptr();
+                let bp = b.as_ptr();
+                for c in 0..chunks16 {
+                    let off = c * 16;
+                    let va = vld1q_s8(ap.add(off));
+                    let vb = vld1q_s8(bp.add(off));
+                    let p_lo = vmull_s8(vget_low_s8(va), vget_low_s8(vb));
+                    let p_hi = vmull_high_s8(va, vb);
+                    acc32 = vpadalq_s16(acc32, p_lo);
+                    acc32 = vpadalq_s16(acc32, p_hi);
+                }
+                sum = vaddvq_s32(acc32);
+            }
+        }
+        let mut idx = chunks16 * 16;
+        while idx < n {
+            sum += (a[idx] as i32) * (b[idx] as i32);
+            idx += 1;
+        }
+        sum
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut sum = 0i32;
+        for i in 0..a.len() {
+            sum += (a[i] as i32) * (b[i] as i32);
+        }
+        sum
+    }
+}
+
 /// Fast f32 dot product (4x-unrolled NEON FMA on aarch64, clean scalar fallback elsewhere).
 #[inline]
 pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
@@ -547,8 +663,12 @@ pub struct BitLinear {
     /// True 2-bit packed ternary weights (`out_dim * row_stride_bytes`, 4 weights/byte).
     /// Code: `00=0, 01=+1, 10=-1`.
     pub packed: Vec<u8>,
-    /// Absmean scale factor `gamma = mean(|W|)`.
+    /// Absmean scale factor `gamma = mean(|W|)` (used when `gamma_per_row` is empty).
     pub gamma: f32,
+    /// Optional per-row absmean scale factors (`out_dim` floats for `BITNV703` HF QAT models).
+    pub gamma_per_row: Vec<f32>,
+    /// Optional output bias (`out_dim` floats, e.g. Qwen2 `q_proj`/`k_proj`/`v_proj`).
+    pub bias: Vec<f32>,
 }
 
 impl BitLinear {
@@ -571,6 +691,8 @@ impl BitLinear {
             q: vec![0i8; n],
             packed: vec![0u8; out_dim * row_stride_bytes],
             gamma: 1.0,
+            gamma_per_row: Vec::new(),
+            bias: Vec::new(),
         };
         layer.quantize();
         layer
@@ -614,6 +736,8 @@ impl BitLinear {
             q: Vec::new(),
             packed,
             gamma: (1.0f32 / in_dim as f32).sqrt(),
+            gamma_per_row: Vec::new(),
+            bias: Vec::new(),
         }
     }
 
@@ -659,7 +783,7 @@ impl BitLinear {
         self.sync_packed_from_q();
     }
 
-    /// Ultra-fast W1.58A8 inference matvec: `y[o] = (gamma * x_scale) * dot(packed[o], x_q)`.
+    /// Ultra-fast W1.58A8 inference matvec: `y[o] = (gamma[o] * x_scale) * dot(packed[o], x_q) + bias[o]`.
     /// Uses ARM64 NEON 64-weight/iter kernel + persistent `MatvecPool` when provided.
     #[inline]
     pub fn forward_vec_i8_pool(
@@ -671,15 +795,20 @@ impl BitLinear {
     ) {
         debug_assert!(x_q.len() >= self.in_dim);
         debug_assert_eq!(y.len(), self.out_dim);
-        let combined_scale = self.gamma * x_scale;
-        if combined_scale == 0.0 {
-            y.fill(0.0);
+        let has_bias = !self.bias.is_empty();
+        if x_scale == 0.0 {
+            if has_bias {
+                y.copy_from_slice(&self.bias);
+            } else {
+                y.fill(0.0);
+            }
             return;
         }
 
         let in_d = self.in_dim;
         let rs = self.row_stride_bytes;
         let work = self.out_dim * in_d;
+        let has_row_g = !self.gamma_per_row.is_empty();
 
         if let Some(p) = pool {
             if p.n_threads() > 1 && work >= PARALLEL_MATVEC_THRESHOLD {
@@ -690,17 +819,38 @@ impl BitLinear {
                     out_dim: self.out_dim,
                     in_dim: in_d,
                     row_stride_bytes: rs,
-                    combined_scale,
+                    x_scale,
+                    scalar_gamma: self.gamma,
+                    gamma_row_ptr: if has_row_g {
+                        self.gamma_per_row.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
+                    bias_ptr: if has_bias {
+                        self.bias.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
                 });
                 return;
             }
         }
 
         let packed = &self.packed;
+        let combined_scalar = self.gamma * x_scale;
         for o in 0..self.out_dim {
             let p_row = &packed[o * rs..(o + 1) * rs];
             let acc = dot_packed_ternary_i8(p_row, x_q, in_d);
-            y[o] = (acc as f32) * combined_scale;
+            let scale = if has_row_g {
+                self.gamma_per_row[o] * x_scale
+            } else {
+                combined_scalar
+            };
+            let mut v = (acc as f32) * scale;
+            if has_bias {
+                v += self.bias[o];
+            }
+            y[o] = v;
         }
     }
 
@@ -858,9 +1008,15 @@ impl BitLinear {
         self.out_dim * self.in_dim
     }
 
-    /// True packed 1.58-bit inference footprint in RAM (2 bits/weight + 4 bytes `gamma`).
+    /// True packed 1.58-bit inference footprint in RAM (2 bits/weight + scale(s) + optional bias).
     pub fn packed_inference_bytes(&self) -> usize {
-        self.packed.len() + 4
+        self.packed.len()
+            + if self.gamma_per_row.is_empty() {
+                4
+            } else {
+                self.gamma_per_row.len() * 4
+            }
+            + self.bias.len() * 4
     }
 
     /// Writes `[gamma: f32 LE]` followed by tightly 2-bit packed flattened weights (`(out*in).div_ceil(4)` bytes).
@@ -887,12 +1043,38 @@ impl BitLinear {
         }
     }
 
-    /// Reads tightly packed 2-bit weights directly into inference-only 2-bit runtime RAM
-    /// (zero `f32` or `i8` weight expansion!).
+    /// Reads tightly packed 2-bit weights (`BITNV701`/`BITNV702` scalar gamma).
     pub fn read_packed<R: Read>(r: &mut R, out_dim: usize, in_dim: usize) -> io::Result<Self> {
-        let mut f_buf = [0u8; 4];
-        r.read_exact(&mut f_buf)?;
-        let gamma = f32::from_le_bytes(f_buf);
+        Self::read_packed_ex(r, out_dim, in_dim, false, false)
+    }
+
+    /// Reads tightly packed 2-bit weights with optional per-row `gamma` and optional `f32` bias (`BITNV703`).
+    pub fn read_packed_ex<R: Read>(
+        r: &mut R,
+        out_dim: usize,
+        in_dim: usize,
+        per_row_gamma: bool,
+        has_bias: bool,
+    ) -> io::Result<Self> {
+        let (gamma, gamma_per_row) = if per_row_gamma {
+            let mut raw = vec![0u8; out_dim * 4];
+            r.read_exact(&mut raw)?;
+            let mut gv = vec![0.0f32; out_dim];
+            for i in 0..out_dim {
+                gv[i] = f32::from_le_bytes([
+                    raw[i * 4],
+                    raw[i * 4 + 1],
+                    raw[i * 4 + 2],
+                    raw[i * 4 + 3],
+                ]);
+            }
+            (1.0f32, gv)
+        } else {
+            let mut f_buf = [0u8; 4];
+            r.read_exact(&mut f_buf)?;
+            (f32::from_le_bytes(f_buf), Vec::new())
+        };
+
         let n = out_dim * in_dim;
         let row_stride_bytes = in_dim.div_ceil(4);
 
@@ -916,6 +1098,23 @@ impl BitLinear {
             row_packed
         };
 
+        let bias = if has_bias {
+            let mut raw = vec![0u8; out_dim * 4];
+            r.read_exact(&mut raw)?;
+            let mut bv = vec![0.0f32; out_dim];
+            for i in 0..out_dim {
+                bv[i] = f32::from_le_bytes([
+                    raw[i * 4],
+                    raw[i * 4 + 1],
+                    raw[i * 4 + 2],
+                    raw[i * 4 + 3],
+                ]);
+            }
+            bv
+        } else {
+            Vec::new()
+        };
+
         Ok(Self {
             out_dim,
             in_dim,
@@ -926,6 +1125,8 @@ impl BitLinear {
             q: Vec::new(),
             packed,
             gamma,
+            gamma_per_row,
+            bias,
         })
     }
 }
@@ -933,6 +1134,7 @@ impl BitLinear {
 #[derive(Clone, Debug)]
 pub struct RmsNorm {
     pub dim: usize,
+    pub eps: f32,
     pub scale: Vec<f32>,
     pub m: Vec<f32>,
     pub v: Vec<f32>,
@@ -942,6 +1144,7 @@ impl RmsNorm {
     pub fn new(dim: usize) -> Self {
         Self {
             dim,
+            eps: 1e-5,
             scale: vec![1.0; dim],
             m: vec![0.0; dim],
             v: vec![0.0; dim],
@@ -951,6 +1154,7 @@ impl RmsNorm {
     pub fn new_inference(dim: usize) -> Self {
         Self {
             dim,
+            eps: 1e-5,
             scale: vec![1.0; dim],
             m: Vec::new(),
             v: Vec::new(),
@@ -960,7 +1164,7 @@ impl RmsNorm {
     #[inline]
     pub fn forward_vec(&self, x: &[f32], y: &mut [f32]) -> f32 {
         let ss = dot_f32(x, x);
-        let inv_rms = 1.0 / (ss / self.dim as f32 + 1e-5).sqrt();
+        let inv_rms = 1.0 / (ss / self.dim as f32 + self.eps).sqrt();
         for i in 0..self.dim {
             y[i] = x[i] * inv_rms * self.scale[i];
         }
@@ -1037,10 +1241,14 @@ pub struct RopeTable {
 
 impl RopeTable {
     pub fn new(head_dim: usize, max_seq_len: usize) -> Self {
+        Self::new_with_theta(head_dim, max_seq_len, 10_000.0)
+    }
+
+    pub fn new_with_theta(head_dim: usize, max_seq_len: usize, theta: f32) -> Self {
         let half = head_dim / 2;
         let mut inv_freq = Vec::with_capacity(half);
         for i in 0..half {
-            inv_freq.push(10_000.0f32.powf(-((2 * i) as f32) / head_dim as f32));
+            inv_freq.push((theta as f64).powf(-((2 * i) as f64) / head_dim as f64) as f32);
         }
         let mut cos = vec![0.0f32; max_seq_len * half];
         let mut sin = vec![0.0f32; max_seq_len * half];
@@ -1133,6 +1341,8 @@ pub struct BitNetBlock {
     pub router_v: Vec<f32>,
     /// One `(w_up, w_down)` pair per expert (`len() == num_experts`).
     pub experts: Vec<(BitLinear, BitLinear)>,
+    /// Optional SwiGLU `w_gate` per expert (empty when `use_swiglu == false`, `len() == num_experts` when `true`).
+    pub gate_experts: Vec<BitLinear>,
 }
 
 impl BitNetBlock {
@@ -1155,8 +1365,12 @@ impl BitNetBlock {
         };
 
         let mut experts = Vec::with_capacity(n_exp);
+        let mut gate_experts = Vec::new();
         for _ in 0..n_exp {
             experts.push((BitLinear::new(f, d, rng), BitLinear::new(d, f, rng)));
+            if cfg.use_swiglu {
+                gate_experts.push(BitLinear::new(f, d, rng));
+            }
         }
 
         Self {
@@ -1170,6 +1384,7 @@ impl BitNetBlock {
             router_m,
             router_v,
             experts,
+            gate_experts,
         }
     }
 
@@ -1192,11 +1407,15 @@ impl BitNetBlock {
         };
 
         let mut experts = Vec::with_capacity(n_exp);
+        let mut gate_experts = Vec::new();
         for _ in 0..n_exp {
             experts.push((
                 BitLinear::new_inference_random(f, d, rng),
                 BitLinear::new_inference_random(d, f, rng),
             ));
+            if cfg.use_swiglu {
+                gate_experts.push(BitLinear::new_inference_random(f, d, rng));
+            }
         }
 
         Self {
@@ -1210,6 +1429,7 @@ impl BitNetBlock {
             router_m: Vec::new(),
             router_v: Vec::new(),
             experts,
+            gate_experts,
         }
     }
 
@@ -1219,11 +1439,13 @@ impl BitNetBlock {
             .iter()
             .map(|(u, d)| u.param_count() + d.param_count())
             .sum();
+        let gate_p: usize = self.gate_experts.iter().map(|g| g.param_count()).sum();
         self.w_q.param_count()
             + self.w_k.param_count()
             + self.w_v.param_count()
             + self.w_o.param_count()
             + exp_p
+            + gate_p
             + self.router_w.len()
             + self.norm1.dim
             + self.norm2.dim
@@ -1232,7 +1454,8 @@ impl BitNetBlock {
     pub fn active_param_count(&self, top_k: usize) -> usize {
         let k = top_k.clamp(1, self.experts.len());
         let exp_p = if let Some((u, d)) = self.experts.first() {
-            k * (u.param_count() + d.param_count())
+            let gp = self.gate_experts.first().map_or(0, |g| g.param_count());
+            k * (u.param_count() + d.param_count() + gp)
         } else {
             0
         };
@@ -1252,11 +1475,13 @@ impl BitNetBlock {
             .iter()
             .map(|(u, d)| u.param_count() + d.param_count())
             .sum();
+        let gate_p: usize = self.gate_experts.iter().map(|g| g.param_count()).sum();
         self.w_q.param_count()
             + self.w_k.param_count()
             + self.w_v.param_count()
             + self.w_o.param_count()
             + exp_p
+            + gate_p
     }
 
     pub fn packed_inference_bytes(&self) -> usize {
@@ -1265,11 +1490,17 @@ impl BitNetBlock {
             .iter()
             .map(|(u, d)| u.packed_inference_bytes() + d.packed_inference_bytes())
             .sum();
+        let gate_b: usize = self
+            .gate_experts
+            .iter()
+            .map(|g| g.packed_inference_bytes())
+            .sum();
         self.w_q.packed_inference_bytes()
             + self.w_k.packed_inference_bytes()
             + self.w_v.packed_inference_bytes()
             + self.w_o.packed_inference_bytes()
             + exp_b
+            + gate_b
             + self.router_w.len() * 4
             + (self.norm1.dim + self.norm2.dim) * 4
     }
@@ -1400,13 +1631,18 @@ fn sum_sq(s: &[f32]) -> f32 {
     dot_f32(s, s)
 }
 
-/// Complete Pure Neural 1.58-bit BitLM v7 Model (GQA + Sparse MoE + W1.58A8 SIMD).
+/// Complete Pure Neural 1.58-bit BitLM v7 Model (GQA + Sparse MoE + SwiGLU + W1.58A8 SIMD).
 #[derive(Clone, Debug)]
 pub struct BitNetV7 {
     pub cfg: BitNetConfig,
     pub tokenizer: BpeTokenizer,
-    /// Tied token embedding & output LM head (`vocab_size x d_model`).
+    /// Optional universal `u32` BPE tokenizer (`BLMBPE02`, e.g. Qwen2.5 `151,936` vocab).
+    pub u32_tokenizer: Option<U32BpeTokenizer>,
+    /// Tied token embedding & output LM head (`vocab_size x d_model`, f32; empty if `emb_q` is used).
     pub emb: Vec<f32>,
+    /// Optional per-row INT8 tied embedding (`4×` smaller & faster LM head for 152K-vocab models!).
+    pub emb_q: Vec<i8>,
+    pub emb_scale: Vec<f32>,
     pub emb_m: Vec<f32>,
     pub emb_v: Vec<f32>,
     pub blocks: Vec<BitNetBlock>,
@@ -1451,6 +1687,7 @@ pub struct V7Scratch {
     pub attn_out: Vec<f32>,
     pub o_proj: Vec<f32>,
     pub n2: Vec<f32>,
+    pub gate: Vec<f32>,
     pub up: Vec<f32>,
     pub ffn_out: Vec<f32>,
     pub expert_out: Vec<f32>,
@@ -1481,6 +1718,7 @@ impl V7Scratch {
             attn_out: vec![0.0; d],
             o_proj: vec![0.0; d],
             n2: vec![0.0; d],
+            gate: if cfg.use_swiglu { vec![0.0; f] } else { Vec::new() },
             up: vec![0.0; f],
             ffn_out: vec![0.0; d],
             expert_out: vec![0.0; d],
@@ -1531,10 +1769,13 @@ impl BitNetV7 {
 
         Self {
             final_norm: RmsNorm::new(cfg.d_model),
-            rope: RopeTable::new(hd, cfg.max_seq_len),
+            rope: RopeTable::new_with_theta(hd, cfg.max_seq_len, cfg.rope_theta),
             cfg,
             tokenizer,
+            u32_tokenizer: None,
             emb,
+            emb_q: Vec::new(),
+            emb_scale: Vec::new(),
             emb_m: vec![0.0; emb_n],
             emb_v: vec![0.0; emb_n],
             blocks,
@@ -1565,10 +1806,13 @@ impl BitNetV7 {
 
         Self {
             final_norm: RmsNorm::new_inference(cfg.d_model),
-            rope: RopeTable::new(hd, cfg.max_seq_len),
+            rope: RopeTable::new_with_theta(hd, cfg.max_seq_len, cfg.rope_theta),
             cfg,
             tokenizer,
+            u32_tokenizer: None,
             emb,
+            emb_q: Vec::new(),
+            emb_scale: Vec::new(),
             emb_m: Vec::new(),
             emb_v: Vec::new(),
             blocks,
@@ -1576,15 +1820,19 @@ impl BitNetV7 {
         }
     }
 
+    pub fn emb_param_count(&self) -> usize {
+        self.cfg.vocab_size * self.cfg.d_model
+    }
+
     pub fn total_params(&self) -> usize {
-        self.emb.len()
+        self.emb_param_count()
             + self.final_norm.dim
             + self.blocks.iter().map(|b| b.param_count()).sum::<usize>()
     }
 
     pub fn active_params(&self) -> usize {
         let k = self.cfg.effective_top_k();
-        self.emb.len()
+        self.emb_param_count()
             + self.final_norm.dim
             + self
                 .blocks
@@ -1599,7 +1847,34 @@ impl BitNetV7 {
 
     pub fn packed_inference_bytes(&self) -> usize {
         let block_b: usize = self.blocks.iter().map(|b| b.packed_inference_bytes()).sum();
-        block_b + self.emb.len() * 4 + self.final_norm.dim * 4
+        let emb_b = if !self.emb_q.is_empty() {
+            self.emb_q.len() + self.emb_scale.len() * 4
+        } else {
+            self.emb.len() * 4
+        };
+        block_b + emb_b + self.final_norm.dim * 4
+    }
+
+    pub fn encode_u32(&self, text: &[u8]) -> Vec<u32> {
+        if let Some(ref ut) = self.u32_tokenizer {
+            ut.encode(text)
+        } else {
+            self.tokenizer.encode(text).into_iter().map(|x| x as u32).collect()
+        }
+    }
+
+    #[inline]
+    pub fn token_bytes_u32(&self, id: u32) -> &[u8] {
+        if let Some(ref ut) = self.u32_tokenizer {
+            ut.token_bytes(id)
+        } else {
+            self.tokenizer.token_bytes(id as u16)
+        }
+    }
+
+    #[inline]
+    pub fn eos_id(&self) -> Option<u32> {
+        self.u32_tokenizer.as_ref().map(|t| t.eos_id)
     }
 
     /// Forward + Exact STE Backward on ONE sequence `tokens[0..=t_len]`, accumulating gradients into `grads`.
@@ -2150,10 +2425,11 @@ impl BitNetV7 {
         )
     }
 
-    /// Ultra-fast zero-allocation W1.58A8 single-token inference step (ARM64 NEON + multi-threaded + GQA + Sparse MoE).
-    pub fn forward_one_token_fast(
+    /// Ultra-fast zero-allocation W1.58A8 single-token inference step (supports `u32` vocab, SwiGLU,
+    /// QKV bias, per-row gamma, GQA, Sparse MoE, and INT8 Tied LM Head on ARM64 NEON + `MatvecPool`).
+    pub fn forward_one_token_fast_u32(
         &self,
-        token_id: u16,
+        token_id: u32,
         cache: &mut KvCache,
         sc: &mut V7Scratch,
         logits_out: &mut [f32],
@@ -2179,7 +2455,15 @@ impl BitNetV7 {
         cache.len += 1;
 
         let tid = (token_id as usize).min(self.cfg.vocab_size - 1);
-        sc.x.copy_from_slice(&self.emb[tid * d..(tid + 1) * d]);
+        if !self.emb_q.is_empty() {
+            let s = self.emb_scale[tid];
+            let qrow = &self.emb_q[tid * d..(tid + 1) * d];
+            for j in 0..d {
+                sc.x[j] = (qrow[j] as f32) * s;
+            }
+        } else {
+            sc.x.copy_from_slice(&self.emb[tid * d..(tid + 1) * d]);
+        }
 
         for (l, blk) in self.blocks.iter().enumerate() {
             // 1. Pre-Attention RMSNorm + W1.58A8 Q/K/V projections (quantize `n1` ONCE!)
@@ -2240,16 +2524,26 @@ impl BitNetV7 {
                 sc.x[i] += sc.o_proj[i];
             }
 
-            // 5. Pre-FFN RMSNorm + Dense or Sparse MoE 1.58-bit FFN
+            // 5. Pre-FFN RMSNorm + Dense or Sparse MoE 1.58-bit FFN (ReLU² or SwiGLU)
             blk.norm2.forward_vec(&sc.x, &mut sc.n2);
             let n2_scale = quantize_activations_i8(&sc.n2, &mut sc.x_q[..d]);
+            let use_swiglu = self.cfg.use_swiglu && !blk.gate_experts.is_empty();
 
             if n_exp == 1 {
                 let (ref w_up, ref w_down) = blk.experts[0];
                 w_up.forward_vec_i8_pool(&sc.x_q[..d], n2_scale, &mut sc.up, pool);
-                for u in &mut sc.up {
-                    let r = u.max(0.0);
-                    *u = r * r;
+                if use_swiglu {
+                    blk.gate_experts[0].forward_vec_i8_pool(&sc.x_q[..d], n2_scale, &mut sc.gate, pool);
+                    for i in 0..sc.up.len() {
+                        let g = sc.gate[i];
+                        let silu = g / (1.0 + (-g).exp());
+                        sc.up[i] *= silu;
+                    }
+                } else {
+                    for u in &mut sc.up {
+                        let r = u.max(0.0);
+                        *u = r * r;
+                    }
                 }
                 let up_scale = quantize_activations_i8(&sc.up, &mut sc.x_q[..sc.up.len()]);
                 w_down.forward_vec_i8_pool(
@@ -2275,9 +2569,23 @@ impl BitNetV7 {
                     }
                     let (ref w_up, ref w_down) = blk.experts[e_idx];
                     w_up.forward_vec_i8_pool(&sc.x_q[..d], n2_scale, &mut sc.up, pool);
-                    for u in &mut sc.up {
-                        let r = u.max(0.0);
-                        *u = r * r;
+                    if use_swiglu {
+                        blk.gate_experts[e_idx].forward_vec_i8_pool(
+                            &sc.x_q[..d],
+                            n2_scale,
+                            &mut sc.gate,
+                            pool,
+                        );
+                        for i in 0..sc.up.len() {
+                            let g = sc.gate[i];
+                            let silu = g / (1.0 + (-g).exp());
+                            sc.up[i] *= silu;
+                        }
+                    } else {
+                        for u in &mut sc.up {
+                            let r = u.max(0.0);
+                            *u = r * r;
+                        }
                     }
                     let up_scale = quantize_activations_i8(&sc.up, &mut sc.x_q[..sc.up.len()]);
                     w_down.forward_vec_i8_pool(
@@ -2296,9 +2604,33 @@ impl BitNetV7 {
             }
         }
 
-        // 6. Final RMSNorm + NEON (and persistent-pool parallel) Tied LM Head
+        // 6. Final RMSNorm + NEON (and persistent-pool parallel) Tied LM Head (INT8 or F32)
         self.final_norm.forward_vec(&sc.x, &mut sc.h_final);
         let v_size = self.cfg.vocab_size;
+        if !self.emb_q.is_empty() {
+            let h_scale = quantize_activations_i8(&sc.h_final, &mut sc.x_q[..d]);
+            if let Some(p) = pool {
+                if p.n_threads() > 1 && v_size * d >= PARALLEL_MATVEC_THRESHOLD {
+                    p.run_job(JobKind::LmHeadI8 {
+                        emb_q_ptr: self.emb_q.as_ptr(),
+                        emb_scale_ptr: self.emb_scale.as_ptr(),
+                        h_q_ptr: sc.x_q.as_ptr(),
+                        h_scale,
+                        logits_ptr: logits_out.as_mut_ptr(),
+                        vocab_size: v_size,
+                        d_model: d,
+                    });
+                    return;
+                }
+            }
+            let h_q = &sc.x_q[..d];
+            for c in 0..v_size {
+                let acc = dot_i8_i8(&self.emb_q[c * d..(c + 1) * d], h_q);
+                logits_out[c] = (acc as f32) * (self.emb_scale[c] * h_scale);
+            }
+            return;
+        }
+
         if let Some(p) = pool {
             if p.n_threads() > 1 && v_size * d >= PARALLEL_MATVEC_THRESHOLD {
                 p.run_job(JobKind::LmHeadF32 {
@@ -2316,6 +2648,19 @@ impl BitNetV7 {
         for c in 0..v_size {
             logits_out[c] = dot_f32(&emb[c * d..(c + 1) * d], h_final);
         }
+    }
+
+    /// Fast single-token inference step (`u16` compatibility wrapper).
+    #[inline]
+    pub fn forward_one_token_fast(
+        &self,
+        token_id: u16,
+        cache: &mut KvCache,
+        sc: &mut V7Scratch,
+        logits_out: &mut [f32],
+        threads: usize,
+    ) {
+        self.forward_one_token_fast_u32(token_id as u32, cache, sc, logits_out, threads);
     }
 
     /// Convenience single-token inference wrapper.
@@ -2378,7 +2723,8 @@ impl BitNetV7 {
         (avg_nats, bpb, acc)
     }
 
-    /// Streams autoregressive generation from `prompt`, stopping cleanly at `<|endoftext|>` or `\nHỏi:`.
+    /// Streams autoregressive generation from `prompt` (supports both `u16` and `u32` vocabularies,
+    /// including Qwen2.5 `151,936` vocab & `<|im_end|>` EOS!).
     pub fn generate_stream<F>(
         &self,
         prompt: &[u8],
@@ -2392,15 +2738,18 @@ impl BitNetV7 {
         F: FnMut(&[u8]),
     {
         let mut cache = KvCache::new(&self.cfg);
-        let mut sc = V7Scratch::new(&self.cfg);
+        let mut sc = V7Scratch::with_threads(&self.cfg, threads);
         let mut logits = vec![0.0f32; self.cfg.vocab_size];
-        let prompt_toks = self.tokenizer.encode(prompt);
-        let mut history: Vec<u16> = Vec::with_capacity(prompt_toks.len() + max_new_tokens);
+        let prompt_toks = self.encode_u32(prompt);
+        let mut history: Vec<u32> = Vec::with_capacity(prompt_toks.len() + max_new_tokens);
+        let eos = self.eos_id();
 
-        let start = prompt_toks.len().saturating_sub(self.cfg.max_seq_len.saturating_sub(16));
+        let start = prompt_toks
+            .len()
+            .saturating_sub(self.cfg.max_seq_len.saturating_sub(16));
         for &tok in &prompt_toks[start..] {
             history.push(tok);
-            self.forward_one_token_fast(tok, &mut cache, &mut sc, &mut logits, threads);
+            self.forward_one_token_fast_u32(tok, &mut cache, &mut sc, &mut logits, threads);
         }
 
         let mut gen_toks = 0usize;
@@ -2411,12 +2760,20 @@ impl BitNetV7 {
             if cache.len >= self.cfg.max_seq_len {
                 break;
             }
-            let rstart = history.len().saturating_sub(24);
-            let next_tok = sample_token(&logits, &history[rstart..], cfg, rng);
+            let rstart = history.len().saturating_sub(32);
+            let next_tok = if self.cfg.vocab_size <= u16::MAX as usize {
+                let h16: Vec<u16> = history[rstart..].iter().map(|&x| x as u16).collect();
+                sample_token(&logits, &h16, cfg, rng) as u32
+            } else {
+                sample_token_u32(&logits, &history[rstart..], cfg, rng)
+            };
             history.push(next_tok);
 
-            let piece = self.tokenizer.token_bytes(next_tok);
-            if piece == b"<|endoftext|>" {
+            if eos == Some(next_tok) {
+                break;
+            }
+            let piece = self.token_bytes_u32(next_tok);
+            if piece == b"<|endoftext|>" || piece == b"<|im_end|>" {
                 break;
             }
             tail.extend_from_slice(piece);
@@ -2424,14 +2781,17 @@ impl BitNetV7 {
                 let drop_n = tail.len() - 24;
                 tail.drain(..drop_n);
             }
-            if tail.ends_with(b"<|endoftext|>") || tail.ends_with(b"\nH\xe1\xbb\x8fi:") {
+            if tail.ends_with(b"<|endoftext|>")
+                || tail.ends_with(b"<|im_end|>")
+                || tail.ends_with(b"\nH\xe1\xbb\x8fi:")
+            {
                 break;
             }
 
             on_bytes(piece);
             gen_toks += 1;
             gen_bytes += piece.len();
-            self.forward_one_token_fast(next_tok, &mut cache, &mut sc, &mut logits, threads);
+            self.forward_one_token_fast_u32(next_tok, &mut cache, &mut sc, &mut logits, threads);
         }
 
         (gen_toks, gen_bytes)
@@ -2488,22 +2848,25 @@ impl BitNetV7 {
         Ok(w.into_inner()?.metadata()?.len())
     }
 
-    /// Loads both `BITNV701` (v1 dense) and `BITNV702` (v2 GQA + Sparse MoE + PyTorch GPU export)
-    /// directly into 2-bit packed inference RAM.
+    /// Loads `BITNV701` (v1 dense), `BITNV702` (v2 GQA + Sparse MoE), and `BITNV703`
+    /// (v3 Qwen2.5/Llama SwiGLU + QKV bias + per-row gamma + INT8 tied emb + `BLMBPE02` u32 vocab)
+    /// directly into compact 2-bit packed inference RAM.
     pub fn load_packed<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let file = File::open(path)?;
         let mut r = BufReader::new(file);
 
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
-        let is_v2 = if &magic == MAGIC_V7_2 {
-            true
+        let fmt_ver: u32 = if &magic == MAGIC_V7_3 {
+            3
+        } else if &magic == MAGIC_V7_2 {
+            2
         } else if &magic == MAGIC_V7_1 {
-            false
+            1
         } else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Invalid BitLM v7 checkpoint header (expected BITNV701 or BITNV702)",
+                "Invalid BitLM v7 checkpoint header (expected BITNV701, BITNV702, or BITNV703)",
             ));
         };
 
@@ -2511,6 +2874,11 @@ impl BitNetV7 {
             let mut b = [0u8; 4];
             r.read_exact(&mut b)?;
             Ok(u32::from_le_bytes(b))
+        };
+        let read_f32 = |r: &mut BufReader<File>| -> io::Result<f32> {
+            let mut b = [0u8; 4];
+            r.read_exact(&mut b)?;
+            Ok(f32::from_le_bytes(b))
         };
         let read_f32_vec = |r: &mut BufReader<File>, n: usize| -> io::Result<Vec<f32>> {
             let mut out = vec![0.0f32; n];
@@ -2528,7 +2896,10 @@ impl BitNetV7 {
         };
 
         let ver = read_u32(&mut r)?;
-        if (is_v2 && ver != VERSION_V7_2) || (!is_v2 && ver != VERSION_V7_1) {
+        if (fmt_ver == 1 && ver != VERSION_V7_1)
+            || (fmt_ver == 2 && ver != VERSION_V7_2)
+            || (fmt_ver == 3 && ver != VERSION_V7_3)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("Unsupported v7 version {ver}"),
@@ -2539,16 +2910,24 @@ impl BitNetV7 {
         let d_model = read_u32(&mut r)? as usize;
         let n_layers = read_u32(&mut r)? as usize;
         let n_heads = read_u32(&mut r)? as usize;
-        let n_kv_heads = if is_v2 { read_u32(&mut r)? as usize } else { n_heads };
+        let n_kv_heads = if fmt_ver >= 2 { read_u32(&mut r)? as usize } else { n_heads };
         let ffn_dim = read_u32(&mut r)? as usize;
-        let num_experts = if is_v2 { (read_u32(&mut r)? as usize).max(1) } else { 1 };
-        let top_k = if is_v2 {
+        let num_experts = if fmt_ver >= 2 { (read_u32(&mut r)? as usize).max(1) } else { 1 };
+        let top_k = if fmt_ver >= 2 {
             (read_u32(&mut r)? as usize).clamp(1, num_experts)
         } else {
             1
         };
         let max_seq_len = read_u32(&mut r)? as usize;
         let opt_step = read_u32(&mut r)?;
+        let flags = if fmt_ver >= 3 { read_u32(&mut r)? } else { 0 };
+        let rms_norm_eps = if fmt_ver >= 3 { read_f32(&mut r)? } else { 1e-5 };
+        let rope_theta = if fmt_ver >= 3 { read_f32(&mut r)? } else { 10_000.0 };
+
+        let use_swiglu = (flags & FLAG_SWIGLU) != 0;
+        let has_qkv_bias = (flags & FLAG_QKV_BIAS) != 0;
+        let per_row_gamma = (flags & FLAG_PER_ROW_GAMMA) != 0;
+        let i8_emb = (flags & FLAG_I8_EMB) != 0;
 
         let cfg = BitNetConfig {
             vocab_size,
@@ -2561,36 +2940,63 @@ impl BitNetV7 {
             top_k,
             max_seq_len,
             seed: 42,
+            rms_norm_eps,
+            rope_theta,
+            use_swiglu,
+            has_qkv_bias,
         };
         let kv_dim = cfg.kv_dim();
         let head_dim = cfg.head_dim();
 
-        let tokenizer = BpeTokenizer::read_from(&mut r)?;
-        let emb = read_f32_vec(&mut r, vocab_size * d_model)?;
+        let (tokenizer, u32_tokenizer) = match V7Tokenizer::read_auto(&mut r)? {
+            V7Tokenizer::Legacy(t) => (t, None),
+            V7Tokenizer::Universal(ut) => (BpeTokenizer::byte_level(), Some(ut)),
+        };
+
+        let (emb, emb_q, emb_scale) = if i8_emb {
+            let scales = read_f32_vec(&mut r, vocab_size)?;
+            let mut raw_u8 = vec![0u8; vocab_size * d_model];
+            r.read_exact(&mut raw_u8)?;
+            let q_i8: Vec<i8> = raw_u8.into_iter().map(|b| b as i8).collect();
+            (Vec::new(), q_i8, scales)
+        } else {
+            (read_f32_vec(&mut r, vocab_size * d_model)?, Vec::new(), Vec::new())
+        };
         let final_scale = read_f32_vec(&mut r, d_model)?;
 
         let mut blocks = Vec::with_capacity(n_layers);
         for _ in 0..n_layers {
             let n1_scale = read_f32_vec(&mut r, d_model)?;
-            let w_q = BitLinear::read_packed(&mut r, d_model, d_model)?;
-            let w_k = BitLinear::read_packed(&mut r, kv_dim, d_model)?;
-            let w_v = BitLinear::read_packed(&mut r, kv_dim, d_model)?;
-            let w_o = BitLinear::read_packed(&mut r, d_model, d_model)?;
+            let w_q = BitLinear::read_packed_ex(&mut r, d_model, d_model, per_row_gamma, has_qkv_bias)?;
+            let w_k = BitLinear::read_packed_ex(&mut r, kv_dim, d_model, per_row_gamma, has_qkv_bias)?;
+            let w_v = BitLinear::read_packed_ex(&mut r, kv_dim, d_model, per_row_gamma, has_qkv_bias)?;
+            let w_o = BitLinear::read_packed_ex(&mut r, d_model, d_model, per_row_gamma, false)?;
             let n2_scale = read_f32_vec(&mut r, d_model)?;
             let router_w = if num_experts > 1 {
                 read_f32_vec(&mut r, num_experts * d_model)?
             } else {
                 Vec::new()
             };
+            let mut gate_experts = Vec::new();
             let mut experts = Vec::with_capacity(num_experts);
             for _ in 0..num_experts {
-                let w_up = BitLinear::read_packed(&mut r, ffn_dim, d_model)?;
-                let w_down = BitLinear::read_packed(&mut r, d_model, ffn_dim)?;
+                if use_swiglu {
+                    gate_experts.push(BitLinear::read_packed_ex(
+                        &mut r,
+                        ffn_dim,
+                        d_model,
+                        per_row_gamma,
+                        false,
+                    )?);
+                }
+                let w_up = BitLinear::read_packed_ex(&mut r, ffn_dim, d_model, per_row_gamma, false)?;
+                let w_down = BitLinear::read_packed_ex(&mut r, d_model, ffn_dim, per_row_gamma, false)?;
                 experts.push((w_up, w_down));
             }
             blocks.push(BitNetBlock {
                 norm1: RmsNorm {
                     dim: d_model,
+                    eps: rms_norm_eps,
                     scale: n1_scale,
                     m: Vec::new(),
                     v: Vec::new(),
@@ -2601,6 +3007,7 @@ impl BitNetV7 {
                 w_o,
                 norm2: RmsNorm {
                     dim: d_model,
+                    eps: rms_norm_eps,
                     scale: n2_scale,
                     m: Vec::new(),
                     v: Vec::new(),
@@ -2609,19 +3016,24 @@ impl BitNetV7 {
                 router_m: Vec::new(),
                 router_v: Vec::new(),
                 experts,
+                gate_experts,
             });
         }
 
         Ok(Self {
-            rope: RopeTable::new(head_dim, max_seq_len),
+            rope: RopeTable::new_with_theta(head_dim, max_seq_len, rope_theta),
             cfg,
             tokenizer,
+            u32_tokenizer,
             emb,
+            emb_q,
+            emb_scale,
             emb_m: Vec::new(),
             emb_v: Vec::new(),
             blocks,
             final_norm: RmsNorm {
                 dim: d_model,
+                eps: rms_norm_eps,
                 scale: final_scale,
                 m: Vec::new(),
                 v: Vec::new(),
@@ -2629,4 +3041,76 @@ impl BitNetV7 {
             opt_step,
         })
     }
+}
+
+/// Top-K / Top-P / Greedy sampler for `u32` vocabularies (up to 152K+ tokens).
+fn sample_token_u32(logits: &[f32], history: &[u32], cfg: &SamplingConfig, rng: &mut XorShift64) -> u32 {
+    if cfg.temperature <= 1e-4 || cfg.top_k == 1 {
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &raw) in logits.iter().enumerate() {
+            let mut v = raw;
+            if cfg.rep_penalty > 1.0 && history.contains(&(i as u32)) {
+                v = if v > 0.0 { v / cfg.rep_penalty } else { v * cfg.rep_penalty };
+            }
+            if v > best_v {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        return best_i as u32;
+    }
+
+    let inv_t = 1.0 / cfg.temperature;
+    let k = cfg.top_k.clamp(1, 128).min(logits.len());
+    let mut top: Vec<(f32, u32)> = Vec::with_capacity(k + 1);
+    let mut min_in_top = f32::NEG_INFINITY;
+
+    for (i, &raw) in logits.iter().enumerate() {
+        let mut v = raw;
+        if cfg.rep_penalty > 1.0 && history.contains(&(i as u32)) {
+            v = if v > 0.0 { v / cfg.rep_penalty } else { v * cfg.rep_penalty };
+        }
+        v *= inv_t;
+        if top.len() < k || v > min_in_top {
+            top.push((v, i as u32));
+            if top.len() > k {
+                top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+                top.truncate(k);
+                min_in_top = top.last().unwrap().0;
+            }
+        }
+    }
+    top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+
+    let max_v = top[0].0;
+    let mut probs: Vec<(f32, u32)> = Vec::with_capacity(top.len());
+    let mut sum_p = 0.0f32;
+    for &(v, id) in &top {
+        let p = (v - max_v).exp();
+        probs.push((p, id));
+        sum_p += p;
+    }
+    let inv_sum = 1.0 / sum_p.max(1e-30);
+    let mut cum = 0.0f32;
+    let mut cut = probs.len();
+    for (idx, (p, _)) in probs.iter_mut().enumerate() {
+        *p *= inv_sum;
+        cum += *p;
+        if cum >= cfg.top_p {
+            cut = idx + 1;
+            break;
+        }
+    }
+    probs.truncate(cut.max(1));
+    let renorm: f32 = probs.iter().map(|(p, _)| *p).sum();
+    let r = rng.next_f32() * renorm;
+    let mut acc = 0.0f32;
+    for &(p, id) in &probs {
+        acc += p;
+        if r <= acc {
+            return id;
+        }
+    }
+    probs[0].1
 }

@@ -1,4 +1,13 @@
 /target
 /data
+/checkpoints
 *.bitlm
+*.bitnet
+*.safetensors
+*.pt
+*.tmp
+__pycache__/
+*.py[cod]
+.DS_Store
+
 

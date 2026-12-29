@@ -14,6 +14,7 @@ pub mod sampler;
 pub mod scratchpad;
 pub mod state;
 pub mod stream;
+pub mod zero;
 
 pub use bitnet::{BitNetConfig, BitNetV7};
 pub use bpe::BpeTokenizer;
@@ -300,6 +301,7 @@ mod tests {
             top_k: 1,
             max_seq_len: 64,
             seed: 123,
+            ..BitNetConfig::default()
         };
         let mut model = BitNetV7::new(cfg, bpe);
         let samples: Vec<(Vec<u16>, Option<Vec<bool>>)> = qa
@@ -384,6 +386,7 @@ mod tests {
             top_k: 2,
             max_seq_len: 64,
             seed: 777,
+            ..BitNetConfig::default()
         };
         let mut model = BitNetV7::new(cfg, bpe);
         assert!(model.active_params() < model.total_params());
@@ -418,5 +421,70 @@ mod tests {
         let (rel_loss, _, rel_acc) = reloaded.evaluate_sequences(&samples);
         assert!((rel_loss - final_loss).abs() < 1e-5);
         assert!((rel_acc - acc).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_bitlm_zero_gauntlets_1_2_and_3() {
+        use crate::zero::{
+            SparsePredictiveLm, parse_qa_pairs, run_gauntlet1_associative_recall,
+            run_gauntlet2_multihop,
+        };
+
+        // Gauntlet 1: One-shot Associative Recall of 64 brand-new random bindings (with noise!)
+        let g1 = run_gauntlet1_associative_recall(64, 5, 4, 42);
+        assert!(
+            g1.accuracy_pct >= 99.0,
+            "Gauntlet 1 SDM recall must be ~100% even with 4 corrupted bits: got {:.2}%",
+            g1.accuracy_pct
+        );
+
+        // Gauntlet 2: 5-hop transitive reasoning amid 20 distractors (0 matrix multiplications!)
+        let g2 = run_gauntlet2_multihop(5, 20, 20, 77);
+        assert!(
+            g2.hop_acc_pct >= 95.0 && g2.transitive_acc_pct >= 95.0 && g2.extremum_acc_pct >= 95.0,
+            "Gauntlet 2 5-hop reasoning failed: hop={:.1}%, trans={:.1}%, ext={:.1}%",
+            g2.hop_acc_pct,
+            g2.transitive_acc_pct,
+            g2.extremum_acc_pct
+        );
+
+        // Gauntlet 3: Zero-MatMul Predictive Coding Q&A paraphrase test
+        let qa = "Hỏi: Thủ đô của Việt Nam là gì?\nĐáp: Thủ đô của Việt Nam là Hà Nội.\n<|endoftext|>\n\
+                  Hỏi: Thủ đô của Nhật Bản là gì?\nĐáp: Thủ đô của Nhật Bản là Tokyo.\n<|endoftext|>\n\
+                  Hỏi: Công thức hóa học của nước là gì?\nĐáp: Công thức hóa học của nước là H2O.\n<|endoftext|>\n";
+        let pairs = parse_qa_pairs(qa);
+        let bpe = BpeTokenizer::train(qa.as_bytes(), 320);
+        let mut lm = SparsePredictiveLm::new(bpe);
+        lm.train_qa_pairs(&pairs, 3);
+
+        let (ans1, _, _) = lm.generate_answer("Đâu là thủ đô của nước Nhật Bản?", 32);
+        assert_eq!(ans1, "Thủ đô của Nhật Bản là Tokyo.");
+        let (ans2, _, _) = lm.generate_answer("thu do viet nam la gi", 32);
+        assert_eq!(ans2, "Thủ đô của Việt Nam là Hà Nội.");
+
+        // Gauntlet 4: Compositional generalization on brand-new unseen entities, chains, and numbers!
+        let (kv_ans, _, _) = lm.generate_answer("Mã A là 749, mã B là 203, mã C là 881. Hỏi mã B là gì?", 32);
+        assert_eq!(kv_ans, "203");
+
+        let (mh_ans, _, _) = lm.generate_answer("Lan cao hơn Mai. Mai cao hơn Hoa. Hoa cao hơn Trúc. Ai thấp nhất?", 32);
+        assert!(mh_ans.contains("Trúc"), "expected Trúc, got: {mh_ans}");
+
+        let (tr_ans, _, _) = lm.generate_answer("An lớn hơn Bình. Bình lớn hơn Cường. An có lớn hơn Cường không?", 32);
+        assert!(tr_ans.starts_with("Có"), "expected Có, got: {tr_ans}");
+
+        lm.teach_category_fact("Chó", "Động vật có vú");
+        lm.teach_category_fact("Mèo", "Động vật có vú");
+        lm.teach_category_fact("Chim Sẻ", "Chim");
+        let (grp_ans, _, _) = lm.generate_answer(
+            "Nhóm các động vật sau thành hai loại - động vật có vú và chim: Chim Sẻ, Chó, Mèo",
+            48,
+        );
+        assert!(
+            grp_ans.contains("Chim Sẻ") && grp_ans.contains("Chó") && grp_ans.contains("Mèo"),
+            "compositional grouping failed: {grp_ans}"
+        );
+
+        let (math_ans, _, _) = lm.generate_answer("Tính 10% của 180", 32);
+        assert_eq!(math_ans, "10% của 180 là 18.");
     }
 }
