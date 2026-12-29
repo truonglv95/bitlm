@@ -82,25 +82,118 @@ class BitLinearQAT(nn.Module):
             self.register_parameter("bias", None)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Master weight stays strictly in fp32 (prevents bf16 ULP underflow & STE chatter!).
         w = self.weight
         lam = BitLinearQAT.quant_lambda
 
-        # Per-row absmean ternary quantization (computed in fp32 for numeric stability)
+        # Per-row absmean ternary quantization in fp32
         w_f = w.float()
         gamma = w_f.detach().abs().mean(dim=-1, keepdim=True).clamp(min=1e-5)
         w_q = torch.clamp(torch.round(w_f / gamma), -1.0, 1.0) * gamma
-        w_q = w_q.to(w.dtype)
-        w_ste = w + (w_q - w).detach()
-        w_eff = w_ste if lam >= 0.999 else (w * (1.0 - lam) + w_ste * lam)
+        w_ste = w_f + (w_q - w_f).detach()
+        w_eff = w_ste if lam >= 0.999 else (w_f * (1.0 - lam) + w_ste * lam)
 
         # Per-token absmax INT8 activation quantization STE (W1.58A8)
         x_f = x.float()
-        x_scale = x_f.detach().abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 127.0
-        x_q = (torch.clamp(torch.round(x_f / x_scale), -127.0, 127.0) * x_scale).to(x.dtype)
-        x_ste = x + (x_q - x).detach()
-        x_eff = x_ste if lam >= 0.999 else (x * (1.0 - lam) + x_ste * lam)
+        x_scale = x_f.detach().abs().amax(dim=-1, keepdim=True).clamp(min=1e-6) / 127.0
+        x_q = torch.clamp(torch.round(x_f / x_scale), -127.0, 127.0) * x_scale
+        x_ste = x_f + (x_q - x_f).detach()
+        x_eff = x_ste if lam >= 0.999 else (x_f * (1.0 - lam) + x_ste * lam)
 
-        return F.linear(x_eff, w_eff, self.bias)
+        # Cast to active autocast compute dtype (bf16 on CUDA, fp32 on MPS/CPU) for fast matmul
+        comp_dtype = torch.bfloat16 if (x.device.type == "cuda" and torch.is_autocast_enabled()) else x.dtype
+        b_eff = self.bias.to(comp_dtype) if self.bias is not None else None
+        return F.linear(x_eff.to(comp_dtype), w_eff.to(comp_dtype), b_eff)
+
+
+class FactoredAdamW(torch.optim.Optimizer):
+    """Memory-efficient AdamW with full momentum (`beta1=0.9`, essential to prevent STE
+    quantization limit-cycle oscillations!) and Adafactor-style row/col factored `fp32`
+    second moment (`v_row`, `v_col`) for 2D weight matrices.
+
+    Peak optimizer memory for Qwen2.5-0.5B (358M trainable params):
+      - `m` (bf16 on CUDA / fp32 on MPS/CPU): ~0.71 GB on CUDA
+      - `v_row + v_col` (fp32): ~0.02 GB
+      - Total optimizer VRAM: ~0.73 GB (vs 2.86 GB for standard fp32 AdamW!)
+    Allows true `fp32` master weights + `bf16` autocast comfortably inside RTX 4060 8 GB!
+    """
+
+    def __init__(
+        self,
+        params,
+        lr: float = 8e-5,
+        betas: Tuple[float, float] = (0.9, 0.95),
+        eps: float = 1e-8,
+        weight_decay: float = 0.0,
+        m_dtype: Optional[torch.dtype] = None,
+    ):
+        defaults = dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay)
+        super().__init__(params, defaults)
+        self.m_dtype = m_dtype
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        for group in self.param_groups:
+            lr = group["lr"]
+            beta1, beta2 = group["betas"]
+            eps = group["eps"]
+            wd = group["weight_decay"]
+
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                grad = p.grad.float()
+                if not torch.isfinite(grad).all():
+                    continue
+                state = self.state[p]
+                if len(state) == 0:
+                    state["step"] = 0
+                    md = self.m_dtype if (self.m_dtype is not None and p.ndim >= 2) else torch.float32
+                    state["exp_avg"] = torch.zeros_like(p, dtype=md)
+                    if p.ndim >= 2:
+                        state["v_row"] = torch.zeros(p.shape[:-1], dtype=torch.float32, device=p.device)
+                        state["v_col"] = torch.zeros(p.shape[:-2] + (p.shape[-1],), dtype=torch.float32, device=p.device)
+                    else:
+                        state["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+
+                state["step"] += 1
+                t = state["step"]
+                bc1 = 1.0 - beta1 ** t
+                bc2 = 1.0 - beta2 ** t
+
+                # Decoupled weight decay on fp32 master weights
+                if wd != 0.0:
+                    p.mul_(1.0 - lr * wd)
+
+                # Update momentum `m` in fp32 then store cleanly
+                m = state["exp_avg"].float()
+                m.mul_(beta1).add_(grad, alpha=1.0 - beta1)
+                state["exp_avg"].copy_(m.to(state["exp_avg"].dtype))
+
+                # Update second moment `v` in fp32 (factored for 2D weights, exact for 1D)
+                g2 = grad * grad
+                if p.ndim >= 2:
+                    v_row = state["v_row"]
+                    v_col = state["v_col"]
+                    v_row.mul_(beta2).add_(g2.mean(dim=-1), alpha=1.0 - beta2)
+                    v_col.mul_(beta2).add_(g2.mean(dim=-2), alpha=1.0 - beta2)
+                    row_mean = v_row.mean(dim=-1, keepdim=True).clamp(min=1e-30)
+                    v_est = (v_row.unsqueeze(-1) * v_col.unsqueeze(-2)) / row_mean.unsqueeze(-1)
+                    denom = (v_est / bc2).clamp(min=0.0).sqrt().add_(eps)
+                else:
+                    v = state["exp_avg_sq"]
+                    v.mul_(beta2).add_(g2, alpha=1.0 - beta2)
+                    denom = (v / bc2).clamp(min=0.0).sqrt().add_(eps)
+
+                step_size = lr / bc1
+                p.addcdiv_(m, denom, value=-step_size)
+
+        return loss
 
 
 def wrap_qwen_with_bitlinear(model: nn.Module) -> int:
@@ -433,18 +526,20 @@ def hf_generate_batch(model, tokenizer, prompts: List[str], device: torch.device
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
     outs: List[str] = []
+    use_ac = device.type == "cuda"
     for p in prompts:
         enc = tokenizer(p, return_tensors="pt", truncation=True, max_length=320).to(device)
-        gen = model.generate(
-            **enc,
-            max_new_tokens=max_new,
-            do_sample=False,
-            temperature=None,
-            top_p=None,
-            top_k=None,
-            pad_token_id=tokenizer.pad_token_id,
-            eos_token_id=tokenizer.eos_token_id,
-        )
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_ac):
+            gen = model.generate(
+                **enc,
+                max_new_tokens=max_new,
+                do_sample=False,
+                temperature=None,
+                top_p=None,
+                top_k=None,
+                pad_token_id=tokenizer.pad_token_id,
+                eos_token_id=tokenizer.eos_token_id,
+            )
         in_len = enc["input_ids"].shape[1]
         txt = tokenizer.decode(gen[0][in_len:], skip_special_tokens=True).strip()
         txt = txt.split("\n")[0].strip()
@@ -467,7 +562,8 @@ def hf_score_mc_batch(model, tokenizer, items: List[Tuple[str, List[str]]], devi
             cur_p = p_ids[-max_p:] if len(p_ids) > max_p else p_ids
             seq = cur_p + c_ids
             x = torch.tensor([seq[:-1]], dtype=torch.long, device=device)
-            logits = model(input_ids=x, use_cache=False).logits
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+                logits = model(input_ids=x, use_cache=False).logits
             st = max(0, len(cur_p) - 1)
             en = len(seq) - 1
             if en <= st:
@@ -612,15 +708,15 @@ def _atomic_write_json(path: str, obj: dict) -> None:
 
 
 def _cast_opt_state_for_save(state_dict: dict, save_dtype: torch.dtype) -> dict:
-    """Moves optimizer state tensors to CPU and downcasts float tensors to `save_dtype` (e.g. fp16)
-    so the checkpoint is ~2x smaller and 100% portable across MPS / CUDA / CPU."""
+    """Moves optimizer state tensors to CPU cleanly; keeps second-moment variance (`v_row`, `v_col`,
+    `exp_avg_sq`) strictly in `fp32` so variance never underflows on cross-device resume!"""
     out = {"state": {}, "param_groups": state_dict["param_groups"]}
     for pid, pstate in state_dict["state"].items():
         clean = {}
         for k, v in pstate.items():
             if torch.is_tensor(v):
                 t = v.detach().cpu()
-                if t.is_floating_point() and t.numel() > 1:
+                if t.is_floating_point() and t.numel() > 1 and k == "exp_avg":
                     t = t.to(save_dtype)
                 clean[k] = t
             else:
@@ -629,12 +725,14 @@ def _cast_opt_state_for_save(state_dict: dict, save_dtype: torch.dtype) -> dict:
     return out
 
 
-def _move_opt_state_to_device(opt: torch.optim.Optimizer, device: torch.device, dtype: torch.dtype) -> None:
+def _move_opt_state_to_device(opt: torch.optim.Optimizer, device: torch.device, m_dtype: torch.dtype) -> None:
     for pstate in opt.state.values():
         for k, v in list(pstate.items()):
             if torch.is_tensor(v):
-                if v.is_floating_point() and v.numel() > 1:
-                    pstate[k] = v.to(device=device, dtype=dtype)
+                if k == "exp_avg" and v.is_floating_point() and v.numel() > 1 and v.ndim >= 2:
+                    pstate[k] = v.to(device=device, dtype=m_dtype)
+                elif v.is_floating_point():
+                    pstate[k] = v.to(device=device, dtype=torch.float32)
                 else:
                     pstate[k] = v.to(device=device)
 
@@ -739,6 +837,7 @@ def save_portable_checkpoint(
     st_tmp = st_path + ".tmp"
     state_obj = {
         "step": step,
+        "optim_name": type(opt).__name__,
         "quant_lambda": BitLinearQAT.quant_lambda,
         "last_loss": last_loss,
         "best_loss": best_loss,
@@ -784,7 +883,8 @@ def load_portable_checkpoint(
     opt: torch.optim.Optimizer,
     rng: np.random.Generator,
     device: torch.device,
-    dtype: torch.dtype,
+    master_dtype: torch.dtype,
+    m_dtype: torch.dtype,
 ) -> Tuple[int, float, int]:
     """Loads portable checkpoint onto any target device (`mps` / `cuda` / `cpu`) and dtype."""
     w_path = os.path.join(run_dir, WEIGHTS_FILE)
@@ -799,13 +899,24 @@ def load_portable_checkpoint(
     with torch.no_grad():
         for name, tensor in loaded_w.items():
             if name in param_map:
-                param_map[name].copy_(tensor.to(device=device, dtype=dtype))
+                param_map[name].copy_(tensor.to(device=device, dtype=master_dtype))
                 restored += 1
     del loaded_w
 
     st = torch.load(st_path, map_location="cpu", weights_only=False)
-    opt.load_state_dict(st["optimizer"])
-    _move_opt_state_to_device(opt, device, dtype)
+    saved_opt_name = st.get("optim_name", "RMSprop")
+    cur_opt_name = type(opt).__name__
+    if saved_opt_name == cur_opt_name:
+        try:
+            opt.load_state_dict(st["optimizer"])
+            _move_opt_state_to_device(opt, device, m_dtype)
+        except Exception as e:
+            print(f"  [Resume Warning] Could not load optimizer state ({e}); starting fresh optimizer state.")
+    else:
+        print(
+            f"  [Resume Info] Saved optimizer `{saved_opt_name}` != current `{cur_opt_name}`; "
+            f"restored weights & reset optimizer state cleanly."
+        )
 
     step = int(st.get("step", 0))
     best_loss = float(st.get("best_loss", float("inf")))
@@ -816,7 +927,7 @@ def load_portable_checkpoint(
 
     print(
         f"  [Resume] Restored step {step} ({restored} tensors, best_loss={best_loss:.4f}, "
-        f"lam={BitLinearQAT.quant_lambda:.2f}, cursor={data_cursor}) onto {device}/{dtype} in {time.perf_counter() - t0:.1f}s!"
+        f"lam={BitLinearQAT.quant_lambda:.2f}, cursor={data_cursor}) onto {device}/{master_dtype} in {time.perf_counter() - t0:.1f}s!"
     )
     return step, best_loss, data_cursor
 
@@ -859,18 +970,21 @@ def main() -> None:
         description="Resumable Cross-Device BitLM-Hybrid 1.58-bit QAT Trainer (Mac M2 MPS <-> RTX 4060 CUDA <-> HF Hub)"
     )
     ap.add_argument("--hf-model", default="Qwen/Qwen2.5-0.5B-Instruct")
-    ap.add_argument("--steps", type=int, default=200, help="Total target optimizer steps across all sessions")
+    ap.add_argument("--steps", type=int, default=1000, help="Total target optimizer steps across all sessions")
     ap.add_argument("--batch", type=int, default=2)
-    ap.add_argument("--grad-accum", type=int, default=1)
-    ap.add_argument("--lr", type=float, default=3.5e-4)
-    ap.add_argument("--max-len", type=int, default=144)
-    ap.add_argument("--kl-weight", type=float, default=0.0, help="Optional Top-32 FP16 teacher KL distillation weight (e.g. 0.5)")
+    ap.add_argument("--grad-accum", type=int, default=8, help="Gradient accumulation steps (eff_batch = batch * grad_accum, default=16)")
+    ap.add_argument("--lr", type=float, default=8e-5, help="Peak learning rate for fp32-master STE QAT (default: 8e-5)")
+    ap.add_argument("--weight-decay", type=float, default=0.0, help="Decoupled weight decay (0.0 recommended for ternary STE QAT)")
+    ap.add_argument("--quant-warmup-frac", type=float, default=0.25, help="Fraction of steps to ramp quant_lambda 0.0 -> 1.0")
+    ap.add_argument("--optim", default="factored_adamw", choices=["factored_adamw", "adamw"], help="Optimizer (factored_adamw fits RTX 4060 8GB with fp32 master weights!)")
+    ap.add_argument("--max-len", type=int, default=192)
+    ap.add_argument("--kl-weight", type=float, default=0.0, help="Optional Top-32 FP16/BF16 teacher KL distillation weight (e.g. 0.3)")
     ap.add_argument("--export", default="data/qwen25_05b_hybrid_158bit.bitnet")
     # Portable cross-device checkpoint & sync flags
     ap.add_argument("--run-dir", default=None, help="Directory for portable resumable checkpoints (e.g. checkpoints/qwen05b_qat)")
     ap.add_argument("--resume", default="auto", choices=["auto", "local", "hf", "none"], help="Resume mode (default: auto)")
-    ap.add_argument("--save-every", type=int, default=50, help="Save portable checkpoint every N steps")
-    ap.add_argument("--ckpt-dtype", default="fp16", choices=["fp16", "fp32"], help="Checkpoint storage dtype (fp16 = ~1.4GB)")
+    ap.add_argument("--save-every", type=int, default=100, help="Save portable checkpoint every N steps")
+    ap.add_argument("--ckpt-dtype", default="fp32", choices=["fp16", "fp32"], help="Checkpoint storage dtype (fp32 preserves exact master weights across resumes!)")
     ap.add_argument("--hf-repo", default=None, help="Optional Hugging Face repo ID for cross-machine sync (e.g. user/bitlm-ckpt)")
     ap.add_argument("--hf-public", action="store_true", help="Create HF checkpoint repo as public (default: private)")
     ap.add_argument("--no-push", action="store_true", help="Disable automatic push to --hf-repo on save/Ctrl+C")
@@ -881,7 +995,12 @@ def main() -> None:
     args = ap.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
-    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    # True Mixed Precision: ALL trainable master weights stay strictly `fp32` (zero bf16 ULP underflow!),
+    # while forward/backward compute runs in `bf16` autocast on CUDA and frozen `embed_tokens` stays `bf16`!
+    master_dtype = torch.float32
+    use_cuda_autocast = device.type == "cuda"
+    emb_dtype = torch.bfloat16 if use_cuda_autocast else torch.float32
+    m_dtype = torch.bfloat16 if use_cuda_autocast else torch.float32
     attn_impl = "sdpa"
 
     # Auto-enable gradient checkpointing on <=10GB VRAM cards (e.g. RTX 4060 8GB!)
@@ -890,11 +1009,12 @@ def main() -> None:
         vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
         if vram_gb <= 10.5:
             auto_grad_ckpt = True
-            print(f"[Auto] Detected {vram_gb:.1f} GB CUDA VRAM -> enabling gradient checkpointing + bf16.")
+            print(f"[Auto] Detected {vram_gb:.1f} GB CUDA VRAM -> enabling gradient checkpointing + fp32 master / bf16 autocast.")
 
     print(
-        f"=== BitLM-Hybrid Resumable QAT | model={args.hf_model} | device={device} | "
-        f"dtype={dtype} | run_dir={args.run_dir} | hf_repo={args.hf_repo} ==="
+        f"=== BitLM-Hybrid Resumable QAT (Stable FP32-Master) | model={args.hf_model} | device={device} | "
+        f"optim={args.optim} | lr={args.lr:.1e} | eff_batch={args.batch * args.grad_accum} | "
+        f"run_dir={args.run_dir} | hf_repo={args.hf_repo} ==="
     )
 
     # Pull newer remote checkpoint from HF Hub before loading model if requested
@@ -903,7 +1023,7 @@ def main() -> None:
 
     t0 = time.perf_counter()
     tokenizer = AutoTokenizer.from_pretrained(args.hf_model)
-    model = _load_hf_causal_lm(args.hf_model, dtype=dtype, attn_impl=attn_impl).to(device)
+    model = _load_hf_causal_lm(args.hf_model, dtype=master_dtype, attn_impl=attn_impl).to(device)
     print(f"Loaded pretrained model in {time.perf_counter() - t0:.1f}s ({sum(p.numel() for p in model.parameters())/1e6:.1f}M params)")
 
     # Optional frozen FP16/BF16 teacher for KL distillation (BitDistill recipe!)
@@ -921,28 +1041,46 @@ def main() -> None:
         evaluate_all_benchmarks(model, tokenizer, device, tag="Baseline Pretrained FP16/BF16 Qwen2.5-0.5B")
 
     n_wrapped = wrap_qwen_with_bitlinear(model)
-    model = model.to(device=device, dtype=dtype)
+    model = model.to(device=device, dtype=master_dtype)
+    # Keep frozen embed_tokens / tied lm_head in compact bf16 on CUDA (saves 0.27 GB VRAM!)
     model.model.embed_tokens.weight.requires_grad_(False)
+    if emb_dtype != master_dtype:
+        model.model.embed_tokens.to(dtype=emb_dtype)
+        if hasattr(model, "lm_head") and model.lm_head.weight is not model.model.embed_tokens.weight:
+            model.lm_head.weight.requires_grad_(False)
+            model.lm_head.to(dtype=emb_dtype)
     if auto_grad_ckpt:
         model.enable_input_require_grads()
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.config.use_cache = False
-    trainable_p = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"Wrapped {n_wrapped} Transformer linear layers with per-row 1.58-bit W1.58A8 BitLinearQAT (trainable={trainable_p/1e6:.1f}M)!")
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    trainable_p = sum(p.numel() for p in trainable_params)
+    print(f"Wrapped {n_wrapped} Transformer linear layers with per-row 1.58-bit W1.58A8 BitLinearQAT (fp32 trainable={trainable_p/1e6:.1f}M)!")
 
     # Build deterministic SDM-Aware QAT dataset
     t_d = time.perf_counter()
     train_data = build_hybrid_qat_corpus(tokenizer, max_len=args.max_len)
     print(f"Prepared {len(train_data)} SDM-Aware QAT training sequences in {time.perf_counter() - t_d:.1f}s")
 
-    BitLinearQAT.quant_lambda = 1.0
-    opt = torch.optim.RMSprop(
-        [p for p in model.parameters() if p.requires_grad],
-        lr=args.lr,
-        alpha=0.95,
-        momentum=0.0,
-        weight_decay=0.01,
-    )
+    BitLinearQAT.quant_lambda = 0.0
+    if args.optim == "adamw":
+        opt = torch.optim.AdamW(
+            trainable_params,
+            lr=args.lr,
+            betas=(0.9, 0.95),
+            eps=1e-8,
+            weight_decay=args.weight_decay,
+            foreach=False,
+        )
+    else:
+        opt = FactoredAdamW(
+            trainable_params,
+            lr=args.lr,
+            betas=(0.9, 0.95),
+            eps=1e-8,
+            weight_decay=args.weight_decay,
+            m_dtype=m_dtype,
+        )
     rng = np.random.default_rng(2026)
 
     # Restore portable checkpoint if present
@@ -951,7 +1089,7 @@ def main() -> None:
     data_cursor = 0
     if args.run_dir and args.resume != "none":
         start_step, best_loss, data_cursor = load_portable_checkpoint(
-            args.run_dir, model, opt, rng, device, dtype
+            args.run_dir, model, opt, rng, device, master_dtype, m_dtype
         )
 
     # Graceful Ctrl+C / SIGTERM handler: finish current step -> atomic save -> optional HF push!
@@ -978,14 +1116,17 @@ def main() -> None:
     run_cnt = 0
     last_loss = best_loss if math.isfinite(best_loss) else 10.0
     current_step = start_step
+    ema_loss = None
     _set_train_mode(model, True)
 
     for step in range(start_step + 1, args.steps + 1):
         current_step = step
-        warm_q = max(1, int(args.steps * 0.15))
-        BitLinearQAT.quant_lambda = min(1.0, 0.50 + 0.50 * (step / warm_q))
+        # Smooth quantization warmup from 0.0 -> 1.0 (never shocks pretrained weights on step 1!)
+        warm_q = max(1, int(args.steps * max(0.01, args.quant_warmup_frac)))
+        q_prog = min(1.0, (step - 1) / warm_q)
+        BitLinearQAT.quant_lambda = 0.5 * (1.0 - math.cos(math.pi * q_prog)) if q_prog < 1.0 else 1.0
 
-        lr_warm = max(5, args.steps // 10)
+        lr_warm = max(5, min(100, args.steps // 10))
         if step <= lr_warm:
             cur_lr = args.lr * (step / lr_warm)
         else:
@@ -1020,35 +1161,41 @@ def main() -> None:
             y_all = torch.tensor(packed_y_all, dtype=torch.long, device=device)
             y_ans = torch.tensor(packed_y_ans, dtype=torch.long, device=device)
 
-            logits = model(input_ids=x, use_cache=False).logits
-            lf = logits.reshape(-1, logits.size(-1))
-            per_tok = F.cross_entropy(lf, y_all.reshape(-1), ignore_index=-100, reduction="none")
-            w_tok = torch.where(y_ans.reshape(-1) != -100, 1.0, 0.35)
-            loss = (per_tok * w_tok).sum() / w_tok.sum().clamp(min=1.0)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda_autocast):
+                logits = model(input_ids=x, use_cache=False).logits
+                lf = logits.reshape(-1, logits.size(-1)).float()
+                # Strictly FP32 cross-entropy over 151,936 vocab (prevents bf16 softmax overflow!)
+                per_tok = F.cross_entropy(lf, y_all.reshape(-1), ignore_index=-100, reduction="none")
+                w_tok = torch.where(y_ans.reshape(-1) != -100, 1.0, 0.35)
+                loss = (per_tok * w_tok).sum() / w_tok.sum().clamp(min=1.0)
 
-            # Optional Top-32 Teacher KL Distillation (memory-efficient BitDistill loss!)
-            if teacher_model is not None and args.kl_weight > 0.0:
-                with torch.no_grad():
-                    t_logits = teacher_model(input_ids=x, use_cache=False).logits.reshape(-1, logits.size(-1))
-                    top_t_vals, top_t_idx = torch.topk(t_logits.float(), k=32, dim=-1)
-                    t_probs = F.softmax(top_t_vals, dim=-1)
-                    del t_logits
-                s_top_vals = lf.float().gather(-1, top_t_idx)
-                s_log_probs = F.log_softmax(s_top_vals, dim=-1)
-                kl_loss = F.kl_div(s_log_probs, t_probs, reduction="batchmean")
-                loss = (1.0 - args.kl_weight) * loss + args.kl_weight * kl_loss
+                # Optional Top-32 Teacher KL Distillation (memory-efficient BitDistill loss!)
+                if teacher_model is not None and args.kl_weight > 0.0:
+                    with torch.no_grad():
+                        t_logits = teacher_model(input_ids=x, use_cache=False).logits.reshape(-1, logits.size(-1))
+                        top_t_vals, top_t_idx = torch.topk(t_logits.float(), k=32, dim=-1)
+                        t_probs = F.softmax(top_t_vals, dim=-1)
+                        del t_logits
+                    s_top_vals = lf.gather(-1, top_t_idx)
+                    s_log_probs = F.log_softmax(s_top_vals, dim=-1)
+                    kl_loss = F.kl_div(s_log_probs, t_probs, reduction="batchmean")
+                    loss = (1.0 - args.kl_weight) * loss + args.kl_weight * kl_loss
 
             (loss / args.grad_accum).backward()
             step_loss += float(loss.item()) / args.grad_accum
             del logits, lf, per_tok, w_tok, x, y_all, y_ans
 
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        opt.step()
+        grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, 1.0))
+        if math.isfinite(grad_norm) and math.isfinite(step_loss):
+            opt.step()
+        else:
+            print(f"  [Skip Step {step}] Non-finite loss/grad (loss={step_loss}, grad_norm={grad_norm})")
         opt.zero_grad(set_to_none=True)
         if device.type == "mps":
             torch.mps.empty_cache()
 
         last_loss = step_loss
+        ema_loss = step_loss if ema_loss is None else (0.9 * ema_loss + 0.1 * step_loss)
         if step_loss < best_loss:
             best_loss = step_loss
         run_loss += step_loss
@@ -1058,7 +1205,8 @@ def main() -> None:
             dt = time.perf_counter() - t_tr
             print(
                 f"  QAT Step {step:>4}/{args.steps} | lam={BitLinearQAT.quant_lambda:.2f} | "
-                f"lr={cur_lr:.2e} | loss={run_loss/run_cnt:.4f} | cursor={data_cursor} | elapsed={dt:.1f}s"
+                f"lr={cur_lr:.2e} | loss={run_loss/run_cnt:.4f} (ema={ema_loss:.4f}) | "
+                f"gnorm={grad_norm:.2f} | cursor={data_cursor} | elapsed={dt:.1f}s"
             )
             run_loss = 0.0
             run_cnt = 0
