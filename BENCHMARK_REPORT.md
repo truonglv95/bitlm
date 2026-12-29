@@ -378,3 +378,15 @@ Command:
 ### Scientific Verdict from Bài Test 5
 1. **First Truly Monotonic 8-Layer 0-Backprop, 0-MatMul Depth Scaling in the Project:** Unlike all 4 $k$-WTA rules in Bài Test 1 (which collapsed or degraded past `L=1`–`4`), **Orthogonal WHT + 32-Head Product-Key LUT + Greedy Block-Local FF** climbed strictly monotonically at every depth doubling **`L = 1 → 2 → 4 → 8`** on **all 3 classification suites** (`80.4 → 91.2 → 96.6 → 99.4%` on Latent XOR; `59.1 → 63.0 → 76.7 → 82.0%` on 4-Way XOR-Tree; `35.8 → 38.5 → 39.1 → 40.2%` on real `XNLI-vi`), while training **13–31× faster** (`0.24–0.79s` for 8 layers on 1 CPU core!).
 2. **Honest Remaining Limit on High-Dim NLP & Sharp Next-Byte LM:** Compressing 15K+ open-vocabulary Vietnamese words into `D=256` still loses exact lexical precision vs 64-bit exact hash lookup (`40.2%` vs `54.2%` on `XNLI-vi`), and uncalibrated 256-cell LUT byte histograms blur sharp next-byte distributions (`2.98` vs `2.71` BPB) unless widened (`D=1024–4096`) and uncertainty-gated.
+
+---
+
+## Saved Research Queue (Resume Immediately After RTX 4060 1.58-bit QAT Evaluation)
+
+1. **Immediate Priority (When RTX 4060 Reaches Step 1,000):**
+   - Pull `latest.bitnet` (`~220 MB`, 1.58-bit W1.58A8 `Qwen2.5-0.5B`) from `truonglv4/bitlm-qwen05b-qat`.
+   - Test 100% CPU chat & throughput via `./target/release/bitlm hybrid-chat` and wire directly into the full **`BitLM-NeuroSymbolic` 100%-CPU Engine** (`latest.bitnet` + `.zero3` 2.0M docs + `CausalConceptGraph` + `SymbolicWorldModel`, total `~400 MB` RAM).
+2. **Next Core MatMul-Free Architecture Milestone (`BitLM-WHT-LUT v2`, Building Directly on Suite 13):**
+   - **Wide Orthogonal WHT (`D = 1024` & `D = 4096`):** preserve full open-vocabulary Vietnamese/English lexical separation in `O(D log D)` add/sub (`0` multiplications) so Pure Block-Local WHT-LUT beats exact 64-bit hash baseline (`54.2%`) on `XNLI-vi` while keeping strict monotonic `L = 1 → 2 → 4 → 8` depth scaling.
+   - **Uncertainty-Gated Multi-Scale Product-Key LUT LM:** apply entropy/uncertainty gating + multi-bit product keys (10–12 bit / 1,024–4,096 cells per head) to beat the `L=0` exact 4-byte baseline (`2.7090 BPB`) monotonically across `L = 1 → 2 → 4` on unseen VN Wikipedia at `> 200 KB/s` on 1 CPU core.
+   - **Block-Local InfoNCE / Supervised Contrastive Objective:** test replacing single-negative FF margin with multi-negative InfoNCE inside each WHT-LUT block for richer open-domain semantic clustering without Backprop or MatMul.
