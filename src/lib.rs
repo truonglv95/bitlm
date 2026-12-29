@@ -16,6 +16,7 @@ pub mod state;
 pub mod stream;
 pub mod zero;
 pub mod zero_brain;
+pub mod zero_depth;
 pub mod zero_gen;
 pub mod zero_step1;
 pub mod zero_v2;
