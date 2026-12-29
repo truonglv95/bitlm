@@ -128,3 +128,25 @@ Commands:
 | **VN Scale 3** (`23K` Full VN Wiki + ViQuAD) | `23,214` | `0.61s` | `34.3%` | `35.2%` | `32,518` |
 
 - **`.zero2` VN Brain Checkpoint (`vi_brain.zero2`):** `12.38 MB` (`23,214` docs, `25,865` PMI nodes), saves in **`0.02s`**, reloads in **`0.02s`**.
+
+---
+
+## Suite 6: Hierarchical 3-Level Predictive Coding LM & Multi-Evidence Synthesis (`BitLM-Zero v3` — `src/zero_gen.rs`)
+
+Commands:
+- `./target/release/bitlm zero-v3-bench`
+- `./target/release/bitlm zero-v3-chat`
+
+Trained **100% on CPU (0 MatMul, 0 Backprop)** in **`12.18s`** (`vocab = 30,000`, `1.4M` tokens, `28,661` episodic memories indexed in `0.90s`, **`135.1 MB` RAM**).
+
+### 6A. Unseen Vietnamese Wikipedia LM Ablation (`data/vi_wiki/val.txt`, 40,000 unseen tokens)
+| Architecture Level (`0 MatMul, 0 Backprop`) | Word PPL | **BPB** | **Top-1** | **Top-5** | CPU Speed (1T) | `int-ops/tok` |
+|---|---:|---:|---:|---:|---:|---:|
+| **Level 1 Only** (Surprise-Gated Local PC Syntax) | `613.03` | `1.696` | `19.2%` | `34.5%` | `258,095 tok/s` | `185` |
+| **Level 1 + 2** (+Uncertainty-Gated Cortical Topic SDR) | **`606.36`** | **`1.693`** | `19.1%` | `34.2%` | `60,790 tok/s` | `756` |
+| **Full 3-Level** (+Episodic SDM Fast-Weight Trace) | **`566.97`** | **`1.675`** | **`19.8%`** | **`34.6%`** | **`44,780 tok/s`** | **`880`** |
+
+### 6B. Unseen Q&A Synthesis (`vi_sft/val.txt`, 200 unseen Q) & 1-Shot Multi-Fact Synthesis (`zero-v3-chat`)
+- **Unseen `vi_sft/val.txt` (`200` Q):** `Avg Token F1 = 14.9%` | `Latency = 2.37 ms/Q` | **`10,457 tok/s`** | `86,682 int-ops/Q`.
+- **Open-Vocab 1-Shot Multi-Fact Synthesis (`zero-v3-chat`):** Memorizes 2 brand-new unseen facts in `0.08 ms` + `0.03 ms` (`0` GPU) and synthesizes a compound answer weaving both facts in **`1.88 ms`** (`57,969 int-ops`, `0` MatMul).
+- **Honest Scientific Boundary:** Local within-sentence Vietnamese syntax & grounded multi-fact synthesis work smoothly at `44,000+ tok/s` on 1 CPU core (`1.675 BPB`), whereas **open-ended multi-sentence creative topic coherence** (without episodic grounding) still trails deep dense-attention Transformers — confirming the architectural complementarity between `BitLM-Zero v3` (0-GPU memory, structured reasoning, fast local coding) and `BitLM-Hybrid`.

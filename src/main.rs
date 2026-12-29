@@ -47,6 +47,8 @@ USAGE:
   bitlm zero-v2-bench  [--bench-dir data/benchmarks]
   bitlm zero-v2-scale  [--bench-dir data/benchmarks] [--pretrain-dir data/zero_pretrain] [--threads 0]
   bitlm zero-v2-chat   [--data data/vi_sft/train.txt] [--max-pairs 4000] [--epochs 2]
+  bitlm zero-v3-bench  [--wiki-train data/vi_wiki/train.txt] [--wiki-val data/vi_wiki/val.txt] [--sft-train data/vi_sft/train.txt] [--sft-val data/vi_sft/val.txt]
+  bitlm zero-v3-chat   [--wiki-train data/vi_wiki/train.txt] [--sft-train data/vi_sft/train.txt]
   bitlm hybrid-chat    --load <FILE.bitnet> [--doc <DOC.txt>] [--len 120] [--temp 0.2] [--threads 4]
 "#
     );
@@ -2100,6 +2102,46 @@ fn cmd_zero_v2_chat(args: &[String]) {
     bitlm::zero_v2::run_zero_v2_chat(&data_path, max_pairs, epochs);
 }
 
+fn cmd_zero_v3_bench(args: &[String]) {
+    let mut wiki_train = "data/vi_wiki/train.txt".to_string();
+    let mut wiki_val = "data/vi_wiki/val.txt".to_string();
+    let mut sft_train = "data/vi_sft/train.txt".to_string();
+    let mut sft_val = "data/vi_sft/val.txt".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--wiki-train" => wiki_train = next_arg(args, &mut i, "--wiki-train"),
+            "--wiki-val" => wiki_val = next_arg(args, &mut i, "--wiki-val"),
+            "--sft-train" => sft_train = next_arg(args, &mut i, "--sft-train"),
+            "--sft-val" => sft_val = next_arg(args, &mut i, "--sft-val"),
+            other => {
+                eprintln!("Unknown flag for zero-v3-bench: {other}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+    bitlm::zero_gen::run_zero_v3_bench(&wiki_train, &wiki_val, &sft_train, &sft_val);
+}
+
+fn cmd_zero_v3_chat(args: &[String]) {
+    let mut wiki_train = "data/vi_wiki/train.txt".to_string();
+    let mut sft_train = "data/vi_sft/train.txt".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--wiki-train" => wiki_train = next_arg(args, &mut i, "--wiki-train"),
+            "--sft-train" => sft_train = next_arg(args, &mut i, "--sft-train"),
+            other => {
+                eprintln!("Unknown flag for zero-v3-chat: {other}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+    bitlm::zero_gen::run_zero_v3_chat(&wiki_train, &sft_train);
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -2122,6 +2164,8 @@ fn main() {
         "zero-v2-bench" => cmd_zero_v2_bench(&args[2..]),
         "zero-v2-scale" => cmd_zero_v2_scale(&args[2..]),
         "zero-v2-chat" => cmd_zero_v2_chat(&args[2..]),
+        "zero-v3-bench" => cmd_zero_v3_bench(&args[2..]),
+        "zero-v3-chat" => cmd_zero_v3_chat(&args[2..]),
         "hybrid-chat" => cmd_hybrid_chat(&args[2..]),
         "-h" | "--help" | "help" => print_usage(),
         cmd => {
