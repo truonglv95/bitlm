@@ -52,6 +52,7 @@ USAGE:
   bitlm zero-step1-bench [--bench-dir data/benchmarks] [--pretrain-dir data/zero_pretrain]
   bitlm zero-v4-scale    [--bench-dir data/benchmarks] [--pretrain-dir data/zero_pretrain] [--threads 0]
   bitlm zero-depth-test  [--bench-dir data/benchmarks] [--pretrain-dir data/zero_pretrain]
+  bitlm zero-causal-test [--bench-dir data/benchmarks] [--pretrain-dir data/zero_pretrain] [--threads 0]
   bitlm hybrid-chat    --load <FILE.bitnet> [--doc <DOC.txt>] [--len 120] [--temp 0.2] [--threads 4]
 "#
     );
@@ -2201,6 +2202,26 @@ fn cmd_zero_depth_test(args: &[String]) {
     bitlm::zero_depth::run_zero_depth_gauntlet(&bench_dir, &pretrain_dir);
 }
 
+fn cmd_zero_causal_test(args: &[String]) {
+    let mut bench_dir = "data/benchmarks".to_string();
+    let mut pretrain_dir = "data/zero_pretrain".to_string();
+    let mut threads = 0usize;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bench-dir" => bench_dir = next_arg(args, &mut i, "--bench-dir"),
+            "--pretrain-dir" => pretrain_dir = next_arg(args, &mut i, "--pretrain-dir"),
+            "--threads" => threads = next_arg(args, &mut i, "--threads").parse().unwrap_or(0),
+            other => {
+                eprintln!("Unknown flag for zero-causal-test: {other}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+    bitlm::zero_causal::run_zero_causal_test(&bench_dir, &pretrain_dir, parse_threads(threads));
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -2228,6 +2249,7 @@ fn main() {
         "zero-step1-bench" => cmd_zero_step1_bench(&args[2..]),
         "zero-v4-scale" => cmd_zero_v4_scale(&args[2..]),
         "zero-depth-test" => cmd_zero_depth_test(&args[2..]),
+        "zero-causal-test" => cmd_zero_causal_test(&args[2..]),
         "hybrid-chat" => cmd_hybrid_chat(&args[2..]),
         "-h" | "--help" | "help" => print_usage(),
         cmd => {
