@@ -55,11 +55,11 @@ fn add_lm_ops(n: u64) {
     WHT_LM_OPS.fetch_add(n, Ordering::Relaxed);
 }
 
-const WHT_D: usize = 256;
-const UNK_ID: u32 = 0;
-const BOS_ID: u32 = 1;
-const EOS_ID: u32 = 2;
-const N_WHT_HEADS: usize = 8;
+pub(crate) const WHT_D: usize = 256;
+pub(crate) const UNK_ID: u32 = 0;
+pub(crate) const BOS_ID: u32 = 1;
+pub(crate) const EOS_ID: u32 = 2;
+pub(crate) const N_WHT_HEADS: usize = 8;
 
 // ============================================================================
 // 1. Compact Sparse Top-K Distribution Bucket (0 MatMul!)
@@ -116,7 +116,7 @@ impl SparseNextBucket {
 // 2. Stage 1: Calibrated Multi-Order Sparse Syntax Base (`L = 0`)
 // ============================================================================
 
-struct SyntaxBase {
+pub(crate) struct SyntaxBase {
     uni: Vec<u32>,
     total_uni: u64,
     bi: HashMap<u32, SparseNextBucket>,
@@ -216,7 +216,7 @@ impl SyntaxBase {
     }
 
     /// Collects top-K candidate next tokens & their base probabilities (for fast generation & Top-1/Top-5!).
-    fn top_candidates(&self, t_m3: u32, t_m2: u32, t_m1: u32, top_k: usize) -> Vec<(u32, f64)> {
+    pub(crate) fn top_candidates(&self, t_m3: u32, t_m2: u32, t_m1: u32, top_k: usize) -> Vec<(u32, f64)> {
         let mut cands: HashSet<u32> = HashSet::with_capacity(64);
         if let Some(b) = self.bi.get(&t_m1) {
             for &(t, _) in &b.entries { cands.insert(t); }
@@ -249,7 +249,7 @@ impl SyntaxBase {
 // 3. Stage 2: Selective WHT-SSM + Local Discriminative Delta-LUT (0 MatMul, 0 Backprop!)
 // ============================================================================
 
-struct SelectiveWhtSsm {
+pub(crate) struct SelectiveWhtSsm {
     /// Deterministic ternary token embeddings (`vocab x 256` computed on the fly or cached compactly!)
     sign_flip_l1: [i8; WHT_D],
     sign_flip_l2: [i8; WHT_D],
@@ -282,7 +282,7 @@ impl SelectiveWhtSsm {
     /// High-IDF content nouns/entities are retained strongly (`15/16` decay = long memory!);
     /// function words/punctuation decay fast (`1/2`) so they NEVER overwrite the active topic!
     #[inline]
-    fn selective_step(&self, h: &mut [i32; WHT_D], tok: u32, idf: i32) {
+    pub(crate) fn selective_step(&self, h: &mut [i32; WHT_D], tok: u32, idf: i32) {
         // Choose bitshift retention rate based on token IDF (0 multiplications!)
         if idf >= 9 {
             // High-IDF topic/entity anchor -> slow decay `15/16` + strong write (`±28`)!
@@ -318,7 +318,7 @@ impl SelectiveWhtSsm {
     /// Runs 2-layer orthogonal Fastfood WHT (`O(D log D)` add/sub, `0` mult) and extracts
     /// `N_WHT_HEADS = 8` Product-Key LUT addresses binding `(prev_tok_sig × WHT_key)`!
     #[inline]
-    fn compute_product_keys(&self, h: &[i32; WHT_D], prev_tok: u32) -> ([u64; N_WHT_HEADS], u16) {
+    pub(crate) fn compute_product_keys(&self, h: &[i32; WHT_D], prev_tok: u32) -> ([u64; N_WHT_HEADS], u16) {
         // Layer 1 Fastfood Sign-Flip + FWHT-256
         let mut z1 = [0i32; WHT_D];
         for i in 0..WHT_D {
@@ -438,7 +438,7 @@ impl SelectiveWhtSsm {
         if w_sum > 0.0 { p_sum / w_sum } else { 0.0 }
     }
 
-    fn collect_candidates(&self, keys: &[u64; N_WHT_HEADS], out: &mut HashSet<u32>) {
+    pub(crate) fn collect_candidates(&self, keys: &[u64; N_WHT_HEADS], out: &mut HashSet<u32>) {
         for &k in keys {
             if let Some(b) = self.lut_counts.get(&k) {
                 for &(t, _) in b.entries.iter().take(6) {
@@ -458,7 +458,7 @@ impl SelectiveWhtSsm {
 /// Strictly causal, per-document working fast-weight memory (reset cleanly on every new document!).
 /// Implements the exact Transformer **Induction Head (`[A][B] ... [A] -> [B]`)** + **WHT-Associative Recall**
 /// + **In-Context Topic Cache** in **`O(1)` time (`0` MatMul!)**.
-struct FastWeightInductionHead {
+pub(crate) struct FastWeightInductionHead {
     /// Exact 1-token induction map: `prev_tok -> [(next_tok, recency_weight)]`
     ind1: HashMap<u32, Vec<(u32, u32)>>,
     /// Exact 2-token induction map: `(t_{i-2}, t_{i-1}) -> [(next_tok, recency_weight)]`
@@ -471,7 +471,7 @@ struct FastWeightInductionHead {
 }
 
 impl FastWeightInductionHead {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             ind1: HashMap::with_capacity(512),
             ind2: HashMap::with_capacity(512),
@@ -481,7 +481,7 @@ impl FastWeightInductionHead {
         }
     }
 
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.ind1.clear();
         self.ind2.clear();
         self.wht_ind.clear();
@@ -506,7 +506,7 @@ impl FastWeightInductionHead {
 
     /// Writes `(t_{i-2}, t_{i-1}, wht_sig10) -> cur_tok` into fast-weight memory in `O(1)` (`0` MatMul!).
     #[inline]
-    fn write_causal(&mut self, t_m2: u32, t_m1: u32, wht_sig10: u16, cur: u32) {
+    pub(crate) fn write_causal(&mut self, t_m2: u32, t_m1: u32, wht_sig10: u16, cur: u32) {
         self.doc_len = self.doc_len.saturating_add(1);
         let step = self.doc_len;
         if cur > EOS_ID {
@@ -597,7 +597,7 @@ impl FastWeightInductionHead {
         None
     }
 
-    fn collect_candidates(&self, t_m2: u32, t_m1: u32, wht_sig10: u16, out: &mut HashSet<u32>) {
+    pub(crate) fn collect_candidates(&self, t_m2: u32, t_m1: u32, wht_sig10: u16, out: &mut HashSet<u32>) {
         if t_m2 > EOS_ID && t_m1 > EOS_ID {
             if let Some(v) = self.ind2.get(&pair_hash(0xF2, t_m2 as u64, t_m1 as u64)) {
                 for &(t, _) in v { out.insert(t); }
@@ -617,26 +617,26 @@ impl FastWeightInductionHead {
 // ============================================================================
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum LmStage {
+pub(crate) enum LmStage {
     Stage1SyntaxOnly,         // L=0 exact multi-order syntax baseline
     Stage2SelectiveWhtLut,    // + Selective WHT-SSM + Product-Key LUT
     Stage3PlusDeltaLut,       // + Local Discriminative Delta-LUT (0 Backprop!)
     Stage4FullFastWeightInd,  // + O(1) In-Context Fast-Weight WHT Induction Head + Topic Cache!
 }
 
-struct BitLmWhtV3 {
-    vocab: ZeroVocab,
-    syntax: SyntaxBase,
-    wht_ssm: SelectiveWhtSsm,
+pub(crate) struct BitLmWhtV3 {
+    pub(crate) vocab: ZeroVocab,
+    pub(crate) syntax: SyntaxBase,
+    pub(crate) wht_ssm: SelectiveWhtSsm,
 }
 
 #[inline]
-fn vocab_idf(vocab: &ZeroVocab, tok: u32) -> i32 {
+pub(crate) fn vocab_idf(vocab: &ZeroVocab, tok: u32) -> i32 {
     vocab.idf.get(tok as usize).copied().unwrap_or(10)
 }
 
 impl BitLmWhtV3 {
-    fn new(vocab: ZeroVocab) -> Self {
+    pub(crate) fn new(vocab: ZeroVocab) -> Self {
         let vlen = vocab.len();
         Self {
             vocab,
@@ -645,13 +645,16 @@ impl BitLmWhtV3 {
         }
     }
 
-    fn train(&mut self, docs: &[String], max_tokens: usize) {
+    /// Helper: returns number of docs actually consumed during `train`.
+    pub(crate) fn train_returning_docs_used(&mut self, docs: &[String], max_tokens: usize) -> usize {
         // Pass 1: Populate SyntaxBase + Selective WHT-SSM Product-Key LUT counts
         let mut seen = 0usize;
-        for doc in docs {
+        let mut docs_used = 0usize;
+        for (di, doc) in docs.iter().enumerate() {
             if seen >= max_tokens {
                 break;
             }
+            docs_used = di + 1;
             let toks = self.vocab.encode_text(doc);
             if toks.len() < 4 {
                 continue;
@@ -679,7 +682,7 @@ impl BitLmWhtV3 {
         // Pass 2: Local Discriminative Delta-LUT (strictly on residual surprise errors, 0 Backprop!)
         let mut seen2 = 0usize;
         let pass2_cap = max_tokens / 2;
-        for doc in docs {
+        for doc in &docs[..docs_used] {
             if seen2 >= pass2_cap {
                 break;
             }
@@ -708,11 +711,16 @@ impl BitLmWhtV3 {
                 }
             }
         }
+        docs_used
+    }
+
+    pub(crate) fn train(&mut self, docs: &[String], max_tokens: usize) {
+        let _ = self.train_returning_docs_used(docs, max_tokens);
     }
 
     /// Computes exact normalized probability `P(nxt | prefix)` for a given `LmStage`.
     #[inline]
-    fn token_prob(
+    pub(crate) fn token_prob(
         &self,
         stage: LmStage,
         t_m3: u32,
@@ -762,7 +770,7 @@ impl BitLmWhtV3 {
     }
 
     /// Evaluates unseen validation text cleanly (per-article causal fast-weight reset, 0 lookahead!).
-    fn evaluate_lm(&self, val_raw: &str, stage: LmStage, max_tokens: usize) -> (f64, f64, f64, f64, f64, u64) {
+    pub(crate) fn evaluate_lm(&self, val_raw: &str, stage: LmStage, max_tokens: usize) -> (f64, f64, f64, f64, f64, u64) {
         reset_lm_ops();
         let t0 = Instant::now();
         let mut sum_nll = 0.0f64;

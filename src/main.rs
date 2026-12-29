@@ -58,6 +58,10 @@ USAGE:
   bitlm zero-wht-test     [--pretrain-dir data/zero_pretrain]
   bitlm zero-wht-v2-test  [--pretrain-dir data/zero_pretrain]
   bitlm zero-wht-lm-test  [--wiki-train data/vi_wiki/train.txt] [--wiki-val data/vi_wiki/val.txt]
+  bitlm zero-wht-bp-test  [--pretrain-dir data/zero_pretrain] [--wiki-train data/vi_wiki/train.txt] [--wiki-val data/vi_wiki/val.txt]
+  bitlm zero-wht-bp-lm-test [--wiki-train data/vi_wiki/train.txt] [--wiki-val data/vi_wiki/val.txt] [--threads 0] [--max-tokens 6000000]
+  bitlm zero-wht-scale-test [--wiki-train data/vi_wiki/train.txt] [--wiki-val data/vi_wiki/val.txt] [--threads 0]
+  bitlm zero-wht-delta-test [--wiki-train data/vi_wiki/train.txt] [--wiki-val data/vi_wiki/val.txt] [--threads 0]
   bitlm hybrid-chat    --load <FILE.bitnet> [--doc <DOC.txt>] [--len 120] [--temp 0.2] [--threads 4]
 "#
     );
@@ -2323,6 +2327,101 @@ fn cmd_zero_wht_lm_test(args: &[String]) {
     bitlm::zero_wht_lm::run_zero_wht_lm_test(&wiki_train, &wiki_val);
 }
 
+fn cmd_zero_wht_bp_test(args: &[String]) {
+    let mut pretrain_dir = "data/zero_pretrain".to_string();
+    let mut wiki_train = "data/vi_wiki/train.txt".to_string();
+    let mut wiki_val = "data/vi_wiki/val.txt".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pretrain-dir" => pretrain_dir = next_arg(args, &mut i, "--pretrain-dir"),
+            "--wiki-train" => wiki_train = next_arg(args, &mut i, "--wiki-train"),
+            "--wiki-val" => wiki_val = next_arg(args, &mut i, "--wiki-val"),
+            other => {
+                eprintln!("Unknown flag for zero-wht-bp-test: {other}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+    bitlm::zero_wht_bp::run_zero_wht_bp_test(&pretrain_dir, &wiki_train, &wiki_val);
+}
+
+fn cmd_zero_wht_bp_lm_test(args: &[String]) {
+    let mut wiki_train = "data/vi_wiki/train.txt".to_string();
+    let mut wiki_val = "data/vi_wiki/val.txt".to_string();
+    let mut threads = 0usize;
+    let mut max_tokens = 6_000_000usize;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--wiki-train" => wiki_train = next_arg(args, &mut i, "--wiki-train"),
+            "--wiki-val" => wiki_val = next_arg(args, &mut i, "--wiki-val"),
+            "--threads" => threads = next_arg(args, &mut i, "--threads").parse().unwrap_or(0),
+            "--max-tokens" => max_tokens = next_arg(args, &mut i, "--max-tokens").parse().unwrap_or(6_000_000),
+            other => {
+                eprintln!("Unknown flag for zero-wht-bp-lm-test: {other}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+    bitlm::zero_wht_bp_lm::run_zero_wht_bp_lm_test(
+        &wiki_train,
+        &wiki_val,
+        parse_threads(threads),
+        max_tokens,
+    );
+}
+
+fn cmd_zero_wht_scale_test(args: &[String]) {
+    let mut wiki_train = "data/vi_wiki/train.txt".to_string();
+    let mut wiki_val = "data/vi_wiki/val.txt".to_string();
+    let mut threads = 0usize;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--wiki-train" => wiki_train = next_arg(args, &mut i, "--wiki-train"),
+            "--wiki-val" => wiki_val = next_arg(args, &mut i, "--wiki-val"),
+            "--threads" => threads = next_arg(args, &mut i, "--threads").parse().unwrap_or(0),
+            other => {
+                eprintln!("Unknown flag for zero-wht-scale-test: {other}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+    bitlm::zero_wht_scale::run_zero_wht_scale_test(
+        &wiki_train,
+        &wiki_val,
+        parse_threads(threads),
+    );
+}
+
+fn cmd_zero_wht_delta_test(args: &[String]) {
+    let mut wiki_train = "data/vi_wiki/train.txt".to_string();
+    let mut wiki_val = "data/vi_wiki/val.txt".to_string();
+    let mut threads = 0usize;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--wiki-train" => wiki_train = next_arg(args, &mut i, "--wiki-train"),
+            "--wiki-val" => wiki_val = next_arg(args, &mut i, "--wiki-val"),
+            "--threads" => threads = next_arg(args, &mut i, "--threads").parse().unwrap_or(0),
+            other => {
+                eprintln!("Unknown flag for zero-wht-delta-test: {other}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+    bitlm::zero_wht_deltanet::run_zero_wht_delta_test(
+        &wiki_train,
+        &wiki_val,
+        parse_threads(threads),
+    );
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -2356,6 +2455,10 @@ fn main() {
         "zero-wht-test" => cmd_zero_wht_test(&args[2..]),
         "zero-wht-v2-test" => cmd_zero_wht_v2_test(&args[2..]),
         "zero-wht-lm-test" => cmd_zero_wht_lm_test(&args[2..]),
+        "zero-wht-bp-test" => cmd_zero_wht_bp_test(&args[2..]),
+        "zero-wht-bp-lm-test" => cmd_zero_wht_bp_lm_test(&args[2..]),
+        "zero-wht-scale-test" => cmd_zero_wht_scale_test(&args[2..]),
+        "zero-wht-delta-test" => cmd_zero_wht_delta_test(&args[2..]),
         "hybrid-chat" => cmd_hybrid_chat(&args[2..]),
         "-h" | "--help" | "help" => print_usage(),
         cmd => {
