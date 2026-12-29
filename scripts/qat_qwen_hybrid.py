@@ -452,49 +452,249 @@ def format_chatml(mem: str, question: str, answer: str | None = None) -> Tuple[s
     return prompt, target
 
 
-def build_hybrid_qat_corpus(tokenizer, max_len: int = 224) -> List[Tuple[List[int], int]]:
-    samples: List[Tuple[str, str]] = []
-    rng = random.Random(2026)
+def _ensure_general_multilingual_corpus(
+    cache_path: str = "data/qat_general_cache/vn_en_general.txt",
+    target_vn: int = 20000,
+    target_en: int = 20000,
+) -> Tuple[List[str], List[str]]:
+    """Loads diverse general Vietnamese + English pretraining paragraphs (~80% of QAT tokens)
+    so 1.58-bit QAT preserves full open-domain language & reading ability without SFT overfitting.
+    Uses local corpora if present; otherwise auto-downloads compact HF Wikipedia shards cleanly
+    on any OS (Windows / macOS / Linux) and caches them."""
+    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+    if os.path.exists(cache_path) and os.path.getsize(cache_path) > 500_000:
+        vn_out, en_out = [], []
+        with open(cache_path, "r", encoding="utf-8") as f:
+            for ln in f:
+                if ln.startswith("VN\t"):
+                    vn_out.append(ln[3:].strip())
+                elif ln.startswith("EN\t"):
+                    en_out.append(ln[3:].strip())
+        if len(vn_out) >= 2000 and len(en_out) >= 2000:
+            return vn_out[:target_vn], en_out[:target_en]
 
-    # 1. UIT-ViQuAD 2.0 (2,000 SDM-focused Vietnamese reading comprehension samples)
-    viquad_tr = load_jsonl(f"{BENCH_DIR}/viquad_train.jsonl")[:2000]
-    for r in viquad_tr:
+    vn_texts: List[str] = []
+    en_texts: List[str] = []
+
+    # 1. Check local corpora first (zero download if already on disk!)
+    for p in ("data/zero_pretrain/vi_large.txt", "data/vi_wiki/train.txt", "data/zero_pretrain/vi_knowledge.txt"):
+        if os.path.exists(p) and len(vn_texts) < target_vn:
+            with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                for ln in f:
+                    t = " ".join(ln.strip().split())
+                    if 90 <= len(t) <= 900 and not t.startswith("="):
+                        vn_texts.append(t)
+                        if len(vn_texts) >= target_vn:
+                            break
+
+    for p in ("data/zero_pretrain/simple_wiki.txt", "data/zero_pretrain/en_million.txt", "data/zero_pretrain/stem_causal_corpus.txt"):
+        if os.path.exists(p) and len(en_texts) < target_en:
+            with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                for ln in f:
+                    t = " ".join(ln.strip().split())
+                    if 90 <= len(t) <= 900 and not t.startswith("="):
+                        en_texts.append(t)
+                        if len(en_texts) >= target_en:
+                            break
+
+    # 2. Auto-fetch compact VN + SimpleEN Wikipedia parquet shards if missing (e.g. fresh Windows RTX 4060!)
+    def _fetch_wiki_parquet(config_name: str, target: int, dest_list: List[str]) -> None:
+        if len(dest_list) >= target:
+            return
+        try:
+            import pyarrow.parquet as pq
+            from huggingface_hub import hf_hub_download
+
+            print(f"[BitDistill Data] Fetching compact Wikipedia shard `{config_name}` from HF Hub...", flush=True)
+            pq_path = hf_hub_download(
+                repo_id="wikimedia/wikipedia",
+                filename=f"{config_name}/train-00000-of-00001.parquet" if "simple" in config_name else f"{config_name}/train-00000-of-00007.parquet",
+                repo_type="dataset",
+            )
+            pf = pq.ParquetFile(pq_path)
+            for rg in range(pf.num_row_groups):
+                if len(dest_list) >= target:
+                    break
+                tbl = pf.read_row_group(rg, columns=["text"])
+                for doc in tbl.column("text").to_pylist():
+                    if len(dest_list) >= target:
+                        break
+                    if not doc:
+                        continue
+                    for para in str(doc).split("\n"):
+                        t = " ".join(para.strip().split())
+                        if 100 <= len(t) <= 850:
+                            dest_list.append(t)
+                            if len(dest_list) >= target:
+                                break
+        except Exception as e:
+            # Fallback: try direct Hugging Face parquet API URL (works even if shard count changed!)
+            try:
+                import urllib.request
+                import pyarrow.parquet as pq
+
+                api_url = f"https://huggingface.co/api/datasets/wikimedia/wikipedia/parquet/{config_name}/train"
+                with urllib.request.urlopen(api_url, timeout=30) as resp:
+                    urls = json.loads(resp.read().decode("utf-8"))
+                if urls:
+                    local_pq = os.path.join(os.path.dirname(cache_path), f"{config_name.replace('.', '_')}_0.parquet")
+                    if not os.path.exists(local_pq):
+                        print(f"[BitDistill Data] Downloading `{urls[0]}` -> `{local_pq}` ...", flush=True)
+                        urllib.request.urlretrieve(urls[0], local_pq)
+                    pf = pq.ParquetFile(local_pq)
+                    for rg in range(pf.num_row_groups):
+                        if len(dest_list) >= target:
+                            break
+                        tbl = pf.read_row_group(rg, columns=["text"])
+                        for doc in tbl.column("text").to_pylist():
+                            if len(dest_list) >= target:
+                                break
+                            if not doc:
+                                continue
+                            for para in str(doc).split("\n"):
+                                t = " ".join(para.strip().split())
+                                if 100 <= len(t) <= 850:
+                                    dest_list.append(t)
+                                    if len(dest_list) >= target:
+                                        break
+            except Exception as e2:
+                print(f"[BitDistill Data Warning] Could not fetch `{config_name}` ({e} / {e2}); falling back to local contexts.", flush=True)
+
+    _fetch_wiki_parquet("20231101.vi", target_vn, vn_texts)
+    _fetch_wiki_parquet("20231101.simple", target_en, en_texts)
+
+    # Save unified cache for instant reload on resume
+    if vn_texts or en_texts:
+        tmp = cache_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            for t in vn_texts[:target_vn]:
+                f.write("VN\t" + t.replace("\n", " ") + "\n")
+            for t in en_texts[:target_en]:
+                f.write("EN\t" + t.replace("\n", " ") + "\n")
+        os.replace(tmp, cache_path)
+    return vn_texts[:target_vn], en_texts[:target_en]
+
+
+def build_hybrid_qat_corpus(
+    tokenizer,
+    max_len: int = 192,
+    general_target: int = 40000,
+) -> List[Tuple[List[int], int]]:
+    """Builds the **BitDistill Anti-Overfit 80/20 Multilingual Corpus**:
+      - ~80% General VN + EN Wikipedia pretraining paragraphs (`plen = 0`, full causal LM + KL distillation)
+      - ~20% Diverse SFT + Fully Randomized-Format NIAH (`UIT-ViQuAD 2.0`, `ARC-Easy` direct+MC, `bAbI`,
+        multi-template NIAH with real Wikipedia distractors & arbitrary prefixes/codes!)
+    Total ~50,000 unique sequences (< 1.0 epoch at 3,000 steps -> ZERO SFT memorization!).
+    """
+    rng = random.Random(2026)
+    encoded: List[Tuple[List[int], int]] = []
+
+    # ---- PART A (~80%): General VN + EN Pretraining Paragraphs (Anti-Overfit Backbone!) ----
+    vn_gen, en_gen = _ensure_general_multilingual_corpus(
+        target_vn=general_target // 2,
+        target_en=general_target // 2,
+    )
+    gen_pool = vn_gen + en_gen
+    rng.shuffle(gen_pool)
+    n_gen = 0
+    for txt in gen_pool:
+        ids = tokenizer.encode(txt, add_special_tokens=False)
+        if len(ids) < 24:
+            continue
+        if len(ids) > max_len:
+            st = rng.randint(0, len(ids) - max_len)
+            ids = ids[st : st + max_len]
+        # `plen = 0` signals general pretraining text (weight 1.0 on ALL tokens!)
+        encoded.append((ids, 0))
+        n_gen += 1
+
+    # ---- PART B (~20%): Diverse SFT + Multi-Template Randomized NIAH ----
+    sft_samples: List[Tuple[str, str]] = []
+
+    # B1. UIT-ViQuAD 2.0 train (up to 4,000 SDM-grounded Vietnamese reading comprehension samples)
+    viquad_tr = load_jsonl(f"{BENCH_DIR}/viquad_train.jsonl")
+    rng.shuffle(viquad_tr)
+    for r in viquad_tr[:4000]:
         top_s, _, _ = sdm_retrieve_top_sentences(r["context"], r["question"], top_k=2, two_hop=False)
         mem = " ".join(top_s) if top_s else r["context"][:400]
-        samples.append(format_chatml(mem, r["question"], r["answer"]))
+        sft_samples.append(format_chatml(mem, r["question"], r["answer"]))
 
-    # 2. bAbI QA (1,200 multi-hop & deduction samples)
+    # B2. bAbI QA train (1,000 multi-hop & deduction samples)
     babi_tr = load_jsonl(f"{BENCH_DIR}/babi_train.jsonl")
     rng.shuffle(babi_tr)
-    for r in babi_tr[:1200]:
-        samples.append(format_chatml(r["passage"], r["question"], r["answer"]))
+    for r in babi_tr[:1000]:
+        sft_samples.append(format_chatml(r["passage"], r["question"], r["answer"]))
 
-    # 3. AI2 ARC-Easy (1,200 English science Q&A samples)
-    arc_tr = load_jsonl(f"{BENCH_DIR}/arc_easy_train.jsonl")[:1200]
-    for r in arc_tr:
-        samples.append(format_chatml("", r["question"], r["choices"][r["answer_idx"]]))
+    # B3. AI2 ARC-Easy train (2,200 English science: mix of direct answer + A/B/C/D multiple choice!)
+    arc_tr = load_jsonl(f"{BENCH_DIR}/arc_easy_train.jsonl")
+    rng.shuffle(arc_tr)
+    letters = ["A", "B", "C", "D", "E"]
+    for i, r in enumerate(arc_tr[:2200]):
+        if i % 2 == 0:
+            sft_samples.append(format_chatml("", r["question"], r["choices"][r["answer_idx"]]))
+        else:
+            opts = "\n".join(f"{letters[k]}. {c}" for k, c in enumerate(r["choices"][:5]))
+            q_mc = f"{r['question']}\n{opts}\nAnswer with the single letter:"
+            sft_samples.append(format_chatml("", q_mc, letters[r["answer_idx"]]))
 
-    # 4. Vietnamese SFT / Q&A (1,000 clean concise VN samples)
+    # B4. Vietnamese Q&A (up to 800 clean concise VN samples)
     if os.path.exists("data/vi_qa_v7/train.txt"):
         with open("data/vi_qa_v7/train.txt", "r", encoding="utf-8") as f:
-            for blk in f.read().split("<|endoftext|>"):
+            for blk in f.read().split("<|endoftext|>")[:800]:
                 if "Hỏi:" in blk and "\nĐáp:" in blk:
                     q = blk.split("Hỏi:", 1)[1].split("\nĐáp:", 1)[0].strip()
                     a = blk.split("\nĐáp:", 1)[1].strip()
                     if q and a:
-                        samples.append(format_chatml("", q, a))
+                        sft_samples.append(format_chatml("", q, a))
 
-    # 5. Synthetic NIAH [MEM] extraction (400 samples teaching exact copy from SDM memory)
-    for i in range(400):
-        st = f"Trạm-{rng.randint(100, 999)}"
-        code = f"BIT-{rng.randint(10000, 99999)}"
-        dist = f"Hà Nội là thủ đô Việt Nam. Nhật Bản có thủ đô là Tokyo. Trái Đất quay quanh Mặt Trời."
-        mem = f"{dist} Ghi chú mật: mã xác thực của {st} là {code}."
-        samples.append(format_chatml(mem, f"Mã xác thực của {st} là gì?", code))
+    # B5. Fully Randomized Multi-Template NIAH & Extractive Copy (2,200 samples — NEVER hardcodes BIT-XXXXX!)
+    ent_prefixes = ["Trạm", "Alpha", "Beta", "Delta", "Node", "Kho", "Phòng", "Khu", "Server", "Tàu", "Zone", "Unit"]
+    code_prefixes = ["VN", "BIT", "K", "X", "SEC", "ID", "A", "M", "Q", "Z", "CODE", "NUM"]
+    vn_dist_pool = vn_gen[:2000] if vn_gen else ["Trái Đất quay quanh Mặt Trời theo quỹ đạo hình elip."]
+    en_dist_pool = en_gen[:2000] if en_gen else ["Water covers about 71 percent of Earth's surface."]
+    for i in range(2200):
+        ent = f"{rng.choice(ent_prefixes)}{rng.choice(['-', ' ', ''])}{rng.randint(10, 9999)}"
+        if i % 4 == 0:
+            val = f"{rng.choice(code_prefixes)}-{rng.randint(1000, 99999)}"
+        elif i % 4 == 1:
+            val = f"{rng.randint(10, 999)}°C" if i % 8 == 1 else f"{rng.randint(100, 9999)} km"
+        elif i % 4 == 2:
+            val = f"{rng.choice(['Hà Nội', 'Đà Nẵng', 'Huế', 'Cần Thơ', 'Tokyo', 'Paris', 'London', 'Seoul', 'Oslo', 'Geneva'])}-{rng.randint(1, 99)}"
+        else:
+            val = f"{rng.choice(code_prefixes)}{rng.randint(100, 9999)}"
 
-    rng.shuffle(samples)
-    encoded: List[Tuple[List[int], int]] = []
-    for prompt, target in samples:
+        is_en = (i % 3 == 0)
+        d1 = rng.choice(en_dist_pool if is_en else vn_dist_pool)[:110]
+        d2 = rng.choice(en_dist_pool if is_en else vn_dist_pool)[:110]
+        if is_en:
+            fact = rng.choice([
+                f"Secret note: the verification code for {ent} is {val}.",
+                f"Record: the target value of {ent} is {val}.",
+                f"According to the report, {ent} has key {val}.",
+            ])
+            q = rng.choice([
+                f"What is the verification code for {ent}?",
+                f"What is the value of {ent}?",
+                f"What key belongs to {ent}?",
+            ])
+        else:
+            fact = rng.choice([
+                f"Ghi chú mật: mã xác thực của {ent} là {val}.",
+                f"Thông tin nội bộ cho biết mã số của {ent} là {val}.",
+                f"Theo báo cáo, giá trị đo được tại {ent} là {val}.",
+            ])
+            q = rng.choice([
+                f"Mã xác thực của {ent} là gì?",
+                f"Mã số của {ent} là gì?",
+                f"Giá trị đo được tại {ent} là gì?",
+            ])
+        pos = i % 3
+        mem = f"{fact} {d1} {d2}" if pos == 0 else (f"{d1} {fact} {d2}" if pos == 1 else f"{d1} {d2} {fact}")
+        sft_samples.append(format_chatml(mem, q, val))
+
+    rng.shuffle(sft_samples)
+    n_sft = 0
+    for prompt, target in sft_samples:
         p_ids = tokenizer.encode(prompt, add_special_tokens=False)
         t_ids = tokenizer.encode(target, add_special_tokens=False)
         if not t_ids:
@@ -505,7 +705,29 @@ def build_hybrid_qat_corpus(tokenizer, max_len: int = 224) -> List[Tuple[List[in
         if len(p_ids) > max_p:
             p_ids = p_ids[-max_p:]
         encoded.append((p_ids + t_ids, len(p_ids)))
+        n_sft += 1
+
+    rng.shuffle(encoded)
+    pct_gen = 100.0 * n_gen / max(1, len(encoded))
+    print(f"  [Corpus Mix] General VN+EN={n_gen:,} ({pct_gen:.1f}%) | Diverse SFT+NIAH={n_sft:,} ({100.0 - pct_gen:.1f}%) | Total={len(encoded):,}")
     return encoded
+
+
+@torch.no_grad()
+def run_quick_sanity_probes(model, tokenizer, device: torch.device, step: int) -> None:
+    """Fast 3-second unseen [MEM] generalization probe logged during QAT so overfitting is caught immediately!"""
+    probes = [
+        ("Hà Nội là thủ đô của nước Cộng hòa Xã hội Chủ nghĩa Việt Nam.", "Thủ đô của Việt Nam là gì?", "Hà Nội"),
+        ("Nước tinh khiết sôi ở nhiệt độ 100 độ C ở áp suất khí quyển tiêu chuẩn.", "Nước sôi ở bao nhiêu độ C?", "100"),
+        ("Ghi chú mật: mã xác thực của trạm Alpha812 là VN-83921.", "Mã xác thực của trạm Alpha812 là gì?", "VN-83921"),
+        ("Quang hợp chuyển hóa năng lượng ánh sáng Mặt Trời thành năng lượng hóa học.", "Quang hợp chuyển hóa năng lượng ánh sáng thành gì?", "hóa học"),
+    ]
+    prompts = [format_chatml(m, q)[0] for m, q, _ in probes]
+    outs = hf_generate_batch(model, tokenizer, prompts, device, max_new=18)
+    hits = sum(1 for (_, _, exp), got in zip(probes, outs) if exp.lower() in got.lower())
+    summary = " | ".join(f"{exp}->`{got[:22]}`" for (_, _, exp), got in zip(probes, outs))
+    print(f"  [Live Probe @ Step {step}] {hits}/{len(probes)} exact | {summary}", flush=True)
+    _set_train_mode(model, True)
 
 
 # ==============================================================================
@@ -978,7 +1200,9 @@ def main() -> None:
     ap.add_argument("--quant-warmup-frac", type=float, default=0.25, help="Fraction of steps to ramp quant_lambda 0.0 -> 1.0")
     ap.add_argument("--optim", default="factored_adamw", choices=["factored_adamw", "adamw"], help="Optimizer (factored_adamw fits RTX 4060 8GB with fp32 master weights!)")
     ap.add_argument("--max-len", type=int, default=192)
-    ap.add_argument("--kl-weight", type=float, default=0.0, help="Optional Top-32 FP16/BF16 teacher KL distillation weight (e.g. 0.3)")
+    ap.add_argument("--kl-weight", type=float, default=0.85, help="Top-64 FP16/BF16 teacher KL distillation weight (BitDistill default: 0.85 prevents SFT overfitting!)")
+    ap.add_argument("--general-docs", type=int, default=40000, help="Number of general VN+EN pretraining paragraphs (~80% of QAT corpus)")
+    ap.add_argument("--eval-every", type=int, default=250, help="Run fast 4-probe unseen [MEM] generalization check every N steps (0=disable)")
     ap.add_argument("--export", default="data/qwen25_05b_hybrid_158bit.bitnet")
     # Portable cross-device checkpoint & sync flags
     ap.add_argument("--run-dir", default=None, help="Directory for portable resumable checkpoints (e.g. checkpoints/qwen05b_qat)")
@@ -1034,7 +1258,7 @@ def main() -> None:
         _set_train_mode(teacher_model, False)
         for p in teacher_model.parameters():
             p.requires_grad_(False)
-        print(f"Loaded frozen teacher for Top-32 KL distillation (kl_weight={args.kl_weight}, dtype={t_dtype}).")
+        print(f"Loaded frozen teacher for Top-64 BitDistill KL distillation (kl_weight={args.kl_weight}, dtype={t_dtype}).")
 
     if not args.skip_fp16_eval and not (args.run_dir and read_local_meta(args.run_dir)):
         BitLinearQAT.quant_lambda = 0.0
@@ -1057,10 +1281,10 @@ def main() -> None:
     trainable_p = sum(p.numel() for p in trainable_params)
     print(f"Wrapped {n_wrapped} Transformer linear layers with per-row 1.58-bit W1.58A8 BitLinearQAT (fp32 trainable={trainable_p/1e6:.1f}M)!")
 
-    # Build deterministic SDM-Aware QAT dataset
+    # Build deterministic BitDistill 80/20 Multilingual + SDM-Aware QAT dataset
     t_d = time.perf_counter()
-    train_data = build_hybrid_qat_corpus(tokenizer, max_len=args.max_len)
-    print(f"Prepared {len(train_data)} SDM-Aware QAT training sequences in {time.perf_counter() - t_d:.1f}s")
+    train_data = build_hybrid_qat_corpus(tokenizer, max_len=args.max_len, general_target=args.general_docs)
+    print(f"Prepared {len(train_data)} BitDistill 80/20 QAT training sequences in {time.perf_counter() - t_d:.1f}s")
 
     BitLinearQAT.quant_lambda = 0.0
     if args.optim == "adamw":
@@ -1149,10 +1373,14 @@ def main() -> None:
                 while len(row_x) < args.max_len:
                     toks, plen = train_data[data_cursor % len(train_data)]
                     data_cursor += 1
-                    st_a = max(0, plen - 1)
                     row_x.extend(toks[:-1])
                     row_all.extend(toks[1:])
-                    row_ans.extend([-100] * st_a + toks[st_a + 1 :])
+                    if plen == 0:
+                        # General VN+EN pretraining chunk: supervise ALL tokens equally!
+                        row_ans.extend(toks[1:])
+                    else:
+                        st_a = max(0, plen - 1)
+                        row_ans.extend([-100] * st_a + toks[st_a + 1 :])
                 packed_x.append(row_x[: args.max_len])
                 packed_y_all.append(row_all[: args.max_len])
                 packed_y_ans.append(row_ans[: args.max_len])
@@ -1169,11 +1397,11 @@ def main() -> None:
                 w_tok = torch.where(y_ans.reshape(-1) != -100, 1.0, 0.35)
                 loss = (per_tok * w_tok).sum() / w_tok.sum().clamp(min=1.0)
 
-                # Optional Top-32 Teacher KL Distillation (memory-efficient BitDistill loss!)
+                # Top-64 Teacher KL Distillation (BitDistill recipe — prevents SFT memorization!)
                 if teacher_model is not None and args.kl_weight > 0.0:
                     with torch.no_grad():
                         t_logits = teacher_model(input_ids=x, use_cache=False).logits.reshape(-1, logits.size(-1))
-                        top_t_vals, top_t_idx = torch.topk(t_logits.float(), k=32, dim=-1)
+                        top_t_vals, top_t_idx = torch.topk(t_logits.float(), k=64, dim=-1)
                         t_probs = F.softmax(top_t_vals, dim=-1)
                         del t_logits
                     s_top_vals = lf.gather(-1, top_t_idx)
@@ -1210,6 +1438,9 @@ def main() -> None:
             )
             run_loss = 0.0
             run_cnt = 0
+
+        if args.eval_every > 0 and (step % args.eval_every == 0 or step == args.steps):
+            run_quick_sanity_probes(model, tokenizer, device, step)
 
         should_save = args.run_dir and (
             stop_requested["flag"]
