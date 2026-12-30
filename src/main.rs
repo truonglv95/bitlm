@@ -2649,6 +2649,7 @@ fn cmd_unified_sft(args: &[String]) {
     let mut split_ptr: bool = false;
     let mut use_ffn: bool = true;
     let mut use_qc_ptr: bool = false;
+    let mut qc_v2: bool = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -2675,6 +2676,7 @@ fn cmd_unified_sft(args: &[String]) {
             "--query-first" => query_first = true,
             "--split-ptr" => split_ptr = true,
             "--qc-ptr" => use_qc_ptr = true,
+            "--qc-v2" => { use_qc_ptr = true; qc_v2 = true; }
             "--no-ffn" => use_ffn = false,
             other => {
                 eprintln!("Unknown flag for unified-sft: {other}");
@@ -2702,6 +2704,7 @@ fn cmd_unified_sft(args: &[String]) {
         split_ptr,
         use_ffn,
         use_qc_ptr,
+        qc_v2,
     };
     bitlm::zero_wht_reader::run_unified_sft(&cfg);
 }

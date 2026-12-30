@@ -2402,6 +2402,17 @@ impl BitLmUnified {
         }
 
         let t_gen = Instant::now();
+        // Bài Test 16 (`qc_v2`): Joint 0-MatMul `(Start, End)` Extractive Span Decoding directly over `[MEM]`!
+        if let (Some(reader), Some(rkv), Some(sp_in)) = (&self.reader, &reader_kv, qa_spans) {
+            if reader.use_qc_ptr && reader.qc_start.qc_v2 {
+                if let Some(span_ids) = reader.decode_joint_span(rkv, sp_in) {
+                    let dt = t_gen.elapsed().as_secs_f64().max(1e-6);
+                    let bytes = tok.decode(&span_ids);
+                    let txt = String::from_utf8_lossy(&bytes).replace('\n', " ");
+                    return (txt, span_ids.len() as f64 / dt);
+                }
+            }
+        }
         let mut st = mix64(seed);
         let mut gen_ids: Vec<u16> = Vec::with_capacity(max_new);
         for _ in 0..max_new {
@@ -3713,11 +3724,12 @@ pub fn run_unified_chat(cfg: &UnifiedChatConfig) {
         ckpt.model.n_layers,
         ckpt.model.l1_window,
         ckpt.model.reader.as_ref().map(|r| format!(
-            "W{}{}{}{}",
+            "W{}{}{}{}{}",
             r.ptr_win,
             if r.query_first { ",qf" } else { "" },
             if r.split_ptr { ",split" } else { "" },
-            if r.use_qc_ptr { ",qc" } else { "" }
+            if r.use_qc_ptr { ",qc" } else { "" },
+            if r.qc_start.qc_v2 { "2" } else { "" }
         )).unwrap_or_else(|| "none".to_string()),
         ckpt.tokenizer.vocab_size,
         ckpt.model.total_params() as f64 / 1e6,
