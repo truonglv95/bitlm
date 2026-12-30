@@ -223,11 +223,11 @@ Checkpoint được lưu **nguyên tử** (ghi vào `<path>.unified.tmp`, `flush
 
 | Khu vực | Nội dung | Ghi chú |
 | :--- | :--- | :--- |
-| **Header (57 B)** | `magic="BLMUNIF1"`, `version=1`, `dim`, `n_layers`, `vocab_size`, `seed`, `tokens_seen`, `data_cursor`, `best_bpb`, `include_optim (0/1)` | `seed` tái tạo tất định toàn bộ vector dấu `±1` và `gamma` |
+| **Header (61 B, v2)** | `magic="BLMUNIF1"`, `version=2` *(v1 backward-compatible)*, `dim`, `n_layers`, `vocab_size`, `seed`, `tokens_seen`, `data_cursor`, `best_bpb`, `include_optim (0/1)`, `l1_window (u32)` | `seed` tái tạo tất định toàn bộ vector dấu `±1` và `gamma`; `l1_window=0` tương thích ngược hoàn toàn với file v1 |
 | **Tokenizer** | `BpeTokenizer` (`BLMBPE01`, danh sách merges `u16`) | 100% lossless UTF-8 |
 | **Output Tree** | `root`, `n_nodes`, `avg_depth`, bảng `(left, right, init_bias)` | Tái tạo chính xác `paths` & xác suất cây |
 | **Embeddings** | `in_emb` (`V × D f32`) + `[in_sq]` | Little-endian `f32`, ghi theo khối 64 KB |
-| **Layers `0..L-1`** | `gate_alpha/beta`, `ssm_scale`, `delta_scale`, `delta_beta_logit` + `[_sq]`, `Smooth3ResLut (c/m/u_val + [_sq])` | Toàn bộ trạng thái RMSProp được giữ nguyên |
+| **Layers `0..L-1`** | `gate_alpha/beta`, `ssm_scale`, `delta_scale`, `delta_beta_logit`, `[attn_log2_tau, attn_sink_bias, attn_scale khi l1_window>0]` + `[_sq]`, `Smooth3ResLut (c/m/u_val + [_sq])` | Toàn bộ trạng thái RMSProp được giữ nguyên |
 | **Output Head** | `out_w` (`(V-1)×D`), `out_b` (`V-1`) + `[_sq]` | Lưu kèm bản `.best.unified` khi đạt `best_bpb` mới |
 
 **Dung lượng & tốc độ lưu/nạp thực đo (trên Apple M2):**
@@ -385,6 +385,7 @@ Các lệnh tương tác trong phiên chat:
 | `--corpus-dir` | *(tắt)* | Thư mục chứa `manifest.json` để gắn & kiểm tra `corpus_sha256` giữa các máy |
 | `--device` | `auto` | Chọn thiết bị chạy: `auto`, `cpu`, `gpu`, `metal`, `vulkan`, `dx12`, `cuda` |
 | `--gpu-batch` | `128` | Số luồng chuỗi chạy song song trên GPU (tự co giãn theo VRAM của card) |
+| `--l1-window` | `64` | Kích thước cửa sổ trượt `Upgraded 4-Tech L1 Attention` (`0` = chỉ dùng `2D DeltaNet`, `64` = Hybrid mặc định) |
 
 ---
 
@@ -483,8 +484,9 @@ python3 scripts/unified_sync.py pull   --repo truonglv4/bitlm-unified-vi --run-n
 | :--- | ---: | ---: | ---: | :---: | :--- |
 | `D=512 L=2` — CPU 8 nhân M2 (`--device cpu`) | `8.67M` | `18,354 tok/s` | `81.7s` | `1.825 / 1.642` | 100% Safe Rust, `0` crates |
 | **`D=512 L=2` — Apple M2 Metal GPU (`--device gpu`)** | **`8.67M`** | **`32,807 tok/s`** | **`45.7s` (`1.79×`)** | `1.905 / 1.704` | Chạy `128` chuỗi song song |
-| **`D=512 L=4` — Apple M2 Metal GPU (`--device gpu`)** | **`13.15M`** | **`17,486 tok/s`** | **`85.8s` (`1.86×`)** | `1.906 / 1.704` | `L=2 -> L=4` lệch `+0.0007` BPB |
-| **Cross-Device Resume (Metal GPU → CPU 8 nhân)** | `8.67M` | `18,975 tok/s` | Nạp `0.03s` | `1.905 → 1.891` | Chung 100% file `.unified` (`BLMUNIF1`) |
+| **`D=512 L=4` — Apple M2 Metal GPU (`W_L1=0`)** | **`13.15M`** | **`17,486 tok/s`** | **`85.8s` (`1.86×`)** | `1.906 / 1.704` | `L=2 -> L=4` lệch `+0.0007` BPB |
+| **`D=512 L=2` — Hybrid `W_L1=64` Apple M2 Metal GPU (`1.0M` tok)** | **`8.68M`** | **`11,701 tok/s`** | **`85.5s`** | **`1.844 / 1.662`** | Song song `128/128` luồng WGSL, hội tụ sâu hơn `W_L1=0` |
+| **Cross-Device Resume (Metal GPU `W_L1=64` → CPU 8 nhân)** | `8.68M` | `12,336 tok/s` | Nạp `0.02s` | `1.886 → 1.839` | Chung 100% file `.unified` v2 (`BLMUNIF1`) |
 
 ### Cách build & chọn thiết bị trên mọi máy
 

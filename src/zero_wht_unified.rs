@@ -160,6 +160,59 @@ fn rms_norm_backward(y_norm: &[f32], inv_rms: f32, g: &mut [f32]) {
     }
 }
 
+pub(crate) const MAX_L1_WIN: usize = 64;
+const L1_T1: f32 = 1.0 / 32.0;
+const L1_T2: f32 = 1.0 / 16.0;
+const L1_EPS: f32 = 1e-4;
+
+#[inline(always)]
+fn pwl_l1_and_deriv(ad: f32) -> (f32, f32) {
+    if ad < L1_T1 {
+        (0.5 * ad, 0.5)
+    } else if ad < L1_T2 {
+        (ad - 0.5 * L1_T1, 1.0)
+    } else {
+        (2.0 * ad - L1_T2 - 0.5 * L1_T1, 2.0)
+    }
+}
+
+#[inline(always)]
+fn unit_l1_norm(src: &[f32]) -> ([f32; DELTA_HEAD_DIM], f32) {
+    let mut l1 = L1_EPS;
+    for &x in src {
+        l1 += x.abs();
+    }
+    let inv = l1.recip();
+    let mut out = [0.0f32; DELTA_HEAD_DIM];
+    for r in 0..DELTA_HEAD_DIM {
+        out[r] = src[r] * inv;
+    }
+    (out, inv)
+}
+
+#[inline(always)]
+fn unit_l1_norm_backward(
+    u_hat: &[f32; DELTA_HEAD_DIM],
+    inv_l1: f32,
+    g: &[f32; DELTA_HEAD_DIM],
+    dst: &mut [f32],
+) {
+    let mut dot = 0.0f32;
+    for r in 0..DELTA_HEAD_DIM {
+        dot += g[r] * u_hat[r];
+    }
+    for r in 0..DELTA_HEAD_DIM {
+        let sgn = if u_hat[r] > 1e-7 {
+            1.0
+        } else if u_hat[r] < -1e-7 {
+            -1.0
+        } else {
+            0.0
+        };
+        dst[r] += (g[r] - sgn * dot) * inv_l1;
+    }
+}
+
 // ============================================================================
 // 1. Unified `O(log V)` Binary Output Tree (`Frequency Huffman` OR `Semantic-Clustered Tree`!)
 //    Both mathematically guarantee `sum_{v=0..V-1} P(v | z) == 1.000000` EXACTLY!
@@ -707,8 +760,9 @@ pub(crate) const BPTT_CHUNK: usize = 16;
 pub(crate) struct UnifiedLayer {
     pub(crate) dim: usize,
     pub(crate) n_heads: usize,
+    pub(crate) l1_window: usize,
     pub(crate) res_scale: f32,
-    // --- Sub-block 1: Time-Mix (`2D Sparse Top-4 WHT-DeltaNet` + `Selective WHT-SSM`) ---
+    // --- Sub-block 1: Time-Mix (`2D Sparse Top-4 WHT-DeltaNet` + `Selective WHT-SSM` + optional `Upgraded-L1 Window`) ---
     pub(crate) s_rec: Vec<f32>,
     pub(crate) gate_alpha: Vec<AtomicF32>,
     pub(crate) gate_alpha_sq: Vec<AtomicF32>,
@@ -728,6 +782,14 @@ pub(crate) struct UnifiedLayer {
     pub(crate) delta_scale: Vec<AtomicF32>,
     pub(crate) delta_scale_sq: Vec<AtomicF32>,
 
+    /// Upgraded 4-Tech Multiplication-Free `L1` Sliding-Window Attention (`0` if `l1_window == 0`, else `1..=64`)
+    pub(crate) attn_log2_tau: Vec<AtomicF32>,
+    pub(crate) attn_log2_tau_sq: Vec<AtomicF32>,
+    pub(crate) attn_sink_bias: Vec<AtomicF32>,
+    pub(crate) attn_sink_bias_sq: Vec<AtomicF32>,
+    pub(crate) attn_scale: Vec<AtomicF32>,
+    pub(crate) attn_scale_sq: Vec<AtomicF32>,
+
     // --- Sub-block 2: Channel-Mix (`WHT` + `Smooth3ResLut` + `WHT`) ---
     pub(crate) s_c_in: Vec<f32>,
     pub(crate) s_c_out: Vec<f32>,
@@ -735,8 +797,9 @@ pub(crate) struct UnifiedLayer {
 }
 
 impl UnifiedLayer {
-    fn new(dim: usize, layer_idx: usize, n_layers: usize, seed: u64) -> Self {
+    fn new(dim: usize, layer_idx: usize, n_layers: usize, l1_window: usize, seed: u64) -> Self {
         assert!(dim % DELTA_HEAD_DIM == 0 && (dim / 2).is_power_of_two());
+        let l1_window = l1_window.min(MAX_L1_WIN);
         let n_heads = dim / DELTA_HEAD_DIM;
         let mut st = mix64(seed ^ ((layer_idx as u64 + 1) * 0x9E37_79B9));
         let mk_signs = |st: &mut u64| -> Vec<f32> {
@@ -758,9 +821,13 @@ impl UnifiedLayer {
         }
 
         let mut gamma = Vec::with_capacity(n_heads);
+        let mut attn_log2_tau = Vec::with_capacity(n_heads);
+        let mut attn_sink_bias = Vec::with_capacity(n_heads);
         for h in 0..n_heads {
             let frac = h as f32 / (n_heads.max(2) - 1) as f32;
             gamma.push((0.975 + 0.022 * frac).min(0.997));
+            attn_log2_tau.push(AtomicF32::new(2.0 + 1.5 * frac));
+            attn_sink_bias.push(AtomicF32::new(-6.0 - 2.0 * frac));
         }
 
         let s_rec = mk_signs(&mut st);
@@ -775,6 +842,7 @@ impl UnifiedLayer {
         Self {
             dim,
             n_heads,
+            l1_window,
             res_scale,
             s_rec,
             gate_alpha: (0..dim).map(|_| AtomicF32::new(0.0)).collect(),
@@ -793,6 +861,12 @@ impl UnifiedLayer {
             delta_beta_sq: (0..n_heads).map(|_| AtomicF32::new(1e-2)).collect(),
             delta_scale: (0..dim).map(|_| AtomicF32::new(0.30)).collect(),
             delta_scale_sq: (0..dim).map(|_| AtomicF32::new(1e-2)).collect(),
+            attn_log2_tau,
+            attn_log2_tau_sq: (0..n_heads).map(|_| AtomicF32::new(1e-2)).collect(),
+            attn_sink_bias,
+            attn_sink_bias_sq: (0..n_heads).map(|_| AtomicF32::new(1e-2)).collect(),
+            attn_scale: (0..dim).map(|_| AtomicF32::new(0.35)).collect(),
+            attn_scale_sq: (0..dim).map(|_| AtomicF32::new(1e-2)).collect(),
             s_c_in,
             s_c_out,
             lut: Smooth3ResLut::new(dim, seed ^ 0xA11C_E000 ^ (layer_idx as u64 * 1009)),
@@ -800,7 +874,12 @@ impl UnifiedLayer {
     }
 
     fn total_params(&self) -> usize {
-        self.lut.total_params() + self.dim * 4 + self.n_heads
+        let base = self.lut.total_params() + self.dim * 4 + self.n_heads;
+        if self.l1_window > 0 {
+            base + self.dim + self.n_heads * 2
+        } else {
+            base
+        }
     }
 
     /// Selects Top-4 sparse indices + L2-normalized positive weights, returning `(idx, val, inv_norm, active_mask)`.
@@ -973,13 +1052,96 @@ impl UnifiedLayer {
         }
         fwht_f32(&mut o_slice[..split]);
         fwht_f32(&mut o_slice[split..]);
+
+        // 1C. Optional Upgraded 4-Tech Multiplication-Free `L1` Sliding-Window Attention (`W = l1_window <= 64`)!
+        let mut o_win_raw = [0.0f32; 1024];
+        if self.l1_window > 0 {
+            let win_w = self.l1_window;
+            let abs_pos = st.win_pos;
+            let slot = abs_pos % win_w;
+            st.win_pos += 1;
+            let cur_len = st.win_pos.min(win_w);
+            let o_win = &mut o_win_raw[..d];
+            st.win_slot_abs[slot] = abs_pos;
+
+            for h in 0..self.n_heads {
+                let v_off = h * hd;
+                let (qh, q_inv) = unit_l1_norm(&tmp1[v_off..v_off + hd]);
+                let (kh, k_inv) = unit_l1_norm(&tmp2[v_off..v_off + hd]);
+                st.win_k[h][slot] = kh;
+                st.win_k_inv_l1[h][slot] = k_inv;
+                st.win_v[h][slot].copy_from_slice(&tmp3[v_off..v_off + hd]);
+
+                let tau = self.attn_log2_tau[h].load().exp2();
+                let sink_bias = self.attn_sink_bias[h].load();
+                let mut scores = [0.0f32; MAX_L1_WIN];
+                let mut metrics = [0.0f32; MAX_L1_WIN];
+                let mut max_s = sink_bias;
+                for age in 0..cur_len {
+                    let s_idx = (abs_pos - age) % win_w;
+                    let kh_s = &st.win_k[h][s_idx];
+                    let mut pwl = 0.0f32;
+                    for r in 0..hd {
+                        let (fv, _) = pwl_l1_and_deriv((qh[r] - kh_s[r]).abs());
+                        pwl += fv;
+                    }
+                    let met = -pwl;
+                    let sc = tau * met;
+                    metrics[age] = met;
+                    scores[age] = sc;
+                    if sc > max_s {
+                        max_s = sc;
+                    }
+                }
+                let mut weights = [0.0f32; MAX_L1_WIN];
+                let mut denom = (sink_bias - max_s).exp();
+                for age in 0..cur_len {
+                    let e = (scores[age] - max_s).exp();
+                    weights[age] = e;
+                    denom += e;
+                }
+                let inv_den = denom.recip();
+                let alpha_sink = (sink_bias - max_s).exp() * inv_den;
+                let out_h = &mut o_win[v_off..v_off + hd];
+                out_h.fill(0.0);
+                for age in 0..cur_len {
+                    let a = weights[age] * inv_den;
+                    weights[age] = a;
+                    let s_idx = (abs_pos - age) % win_w;
+                    let vh_s = &st.win_v[h][s_idx];
+                    for r in 0..hd {
+                        out_h[r] += a * vh_s[r];
+                    }
+                }
+                if let Some(t) = save_t {
+                    st.c_win_abs[t] = abs_pos;
+                    st.c_win_len[t] = cur_len;
+                    st.c_win_q[t][h] = qh;
+                    st.c_win_q_inv_l1[t][h] = q_inv;
+                    st.c_win_alpha[t][h][..cur_len].copy_from_slice(&weights[..cur_len]);
+                    st.c_win_metric[t][h][..cur_len].copy_from_slice(&metrics[..cur_len]);
+                    st.c_win_alpha_sink[t][h] = alpha_sink;
+                }
+            }
+            fwht_f32(&mut o_win[..split]);
+            fwht_f32(&mut o_win[split..]);
+        }
+
         let rs = self.res_scale;
         for i in 0..d {
             let oi = o_slice[i] * self.s_o[i];
             if let Some(t) = save_t {
                 st.c_o[t][i] = oi;
             }
-            x[i] += rs * (self.ssm_scale[i].load() * st.h_state[i] + self.delta_scale[i].load() * oi);
+            let mut add_i = self.ssm_scale[i].load() * st.h_state[i] + self.delta_scale[i].load() * oi;
+            if self.l1_window > 0 {
+                let ow = o_win_raw[i] * self.s_o[i];
+                if let Some(t) = save_t {
+                    st.c_o_win[t][i] = ow;
+                }
+                add_i += self.attn_scale[i].load() * ow;
+            }
+            x[i] += rs * add_i;
         }
 
         // Shift per-layer abstract token history `(n_m2 <- n_m1 <- n_cur)`!
@@ -1065,6 +1227,156 @@ impl UnifiedLayer {
             }
         }
 
+        // 2.0. Optional Upgraded 4-Tech `L1` Sliding-Window Attention Exact Backward!
+        let mut dn_win_acc = if self.l1_window > 0 {
+            vec![vec![0.0f32; d]; c_len]
+        } else {
+            Vec::new()
+        };
+        if self.l1_window > 0 {
+            let win_w = self.l1_window;
+            let chunk_start_abs = st.c_win_abs[0];
+            let ln2 = std::f32::consts::LN_2;
+            let lr_attn_hp = lr * 0.15;
+            let mut dk_chunk = vec![vec![0.0f32; d]; c_len];
+            let mut dv_chunk = vec![vec![0.0f32; d]; c_len];
+            let mut d_tau_acc = [0.0f32; 32];
+            let mut d_bias_acc = [0.0f32; 32];
+
+            for t in 0..=last_t {
+                if !grad_active[t] {
+                    continue;
+                }
+                let g = &chunk_grad[t];
+                for i in 0..d {
+                    let gi_rs = g[i] * rs;
+                    let ow = st.c_o_win[t][i];
+                    if lr > 0.0 {
+                        rms_update_fast(&self.attn_scale[i], &self.attn_scale_sq[i], gi_rs * ow, lr_scale, decay, 2.5);
+                    }
+                    tmp1[i] = gi_rs * self.attn_scale[i].load() * self.s_o[i];
+                }
+                fwht_f32(&mut tmp1[..split]);
+                fwht_f32(&mut tmp1[split..]);
+                let abs_t = st.c_win_abs[t];
+                let cur_len = st.c_win_len[t];
+                tmp2[..d].fill(0.0);
+
+                for h in 0..self.n_heads {
+                    let v_off = h * hd;
+                    let do_h = &tmp1[v_off..v_off + hd];
+                    let qh = &st.c_win_q[t][h];
+                    let q_inv = st.c_win_q_inv_l1[t][h];
+                    let alphas = &st.c_win_alpha[t][h][..cur_len];
+                    let metrics = &st.c_win_metric[t][h][..cur_len];
+                    let alpha_sink = st.c_win_alpha_sink[t][h];
+                    let tau = self.attn_log2_tau[h].load().exp2();
+
+                    let mut d_alpha = [0.0f32; MAX_L1_WIN];
+                    let mut avg = 0.0f32;
+                    for age in 0..cur_len {
+                        let key_abs = abs_t - age;
+                        let s_idx = key_abs % win_w;
+                        if st.win_slot_abs[s_idx] != key_abs {
+                            continue;
+                        }
+                        let vh = &st.win_v[h][s_idx];
+                        let mut dot = 0.0f32;
+                        for r in 0..hd {
+                            dot += do_h[r] * vh[r];
+                        }
+                        d_alpha[age] = dot;
+                        avg += alphas[age] * dot;
+                        if key_abs >= chunk_start_abs {
+                            let kt = key_abs - chunk_start_abs;
+                            if kt < c_len {
+                                let a = alphas[age];
+                                for r in 0..hd {
+                                    dv_chunk[kt][v_off + r] += a * do_h[r];
+                                }
+                            }
+                        }
+                    }
+                    d_bias_acc[h] += -alpha_sink * avg;
+                    let mut dq_u = [0.0f32; DELTA_HEAD_DIM];
+                    for age in 0..cur_len {
+                        let key_abs = abs_t - age;
+                        let s_idx = key_abs % win_w;
+                        if st.win_slot_abs[s_idx] != key_abs {
+                            continue;
+                        }
+                        let d_sc = alphas[age] * (d_alpha[age] - avg);
+                        if d_sc.abs() < 1e-10 {
+                            continue;
+                        }
+                        d_tau_acc[h] += d_sc * tau * ln2 * metrics[age];
+                        let d_pwl = -d_sc * tau;
+                        let kh = &st.win_k[h][s_idx];
+                        let in_chunk = key_abs >= chunk_start_abs && (key_abs - chunk_start_abs) < c_len;
+                        let kt = if in_chunk { key_abs - chunk_start_abs } else { 0 };
+                        let mut dk_u = [0.0f32; DELTA_HEAD_DIM];
+                        for r in 0..hd {
+                            let diff = qh[r] - kh[r];
+                            let ad = diff.abs();
+                            let (_, fp) = pwl_l1_and_deriv(ad);
+                            let sgn = if diff > 1e-7 { 1.0 } else if diff < -1e-7 { -1.0 } else { 0.0 };
+                            let gr = d_pwl * fp * sgn;
+                            dq_u[r] += gr;
+                            if in_chunk {
+                                dk_u[r] = -gr;
+                            }
+                        }
+                        if in_chunk {
+                            unit_l1_norm_backward(kh, st.win_k_inv_l1[h][s_idx], &dk_u, &mut dk_chunk[kt][v_off..v_off + hd]);
+                        }
+                    }
+                    unit_l1_norm_backward(qh, q_inv, &dq_u, &mut tmp2[v_off..v_off + hd]);
+                }
+                fwht_f32(&mut tmp2[..split]);
+                fwht_f32(&mut tmp2[split..]);
+                for i in 0..split {
+                    dn_win_acc[t][i] += tmp2[i] * self.s_qk[i];
+                }
+                for i in split..d {
+                    let vq = tmp2[i] * self.s_qk[i];
+                    dn_win_acc[t][i] += vq;
+                    if t >= 1 {
+                        dn_win_acc[t - 1][i] += 0.5 * vq * self.s_bi[i];
+                    }
+                }
+            }
+
+            for t in 0..=last_t {
+                tmp1[..d].copy_from_slice(&dv_chunk[t]);
+                fwht_f32(&mut tmp1[..split]);
+                fwht_f32(&mut tmp1[split..]);
+                for i in 0..d {
+                    dn_win_acc[t][i] += tmp1[i] * self.s_v[i];
+                }
+                if t >= 1 {
+                    tmp2[..d].copy_from_slice(&dk_chunk[t]);
+                    fwht_f32(&mut tmp2[..split]);
+                    fwht_f32(&mut tmp2[split..]);
+                    for i in 0..split {
+                        dn_win_acc[t - 1][i] += tmp2[i] * self.s_qk[i];
+                    }
+                    for i in split..d {
+                        let vk = tmp2[i] * self.s_qk[i];
+                        dn_win_acc[t - 1][i] += vk;
+                        if t >= 2 {
+                            dn_win_acc[t - 2][i] += 0.5 * vk * self.s_bi[i];
+                        }
+                    }
+                }
+            }
+            if lr > 0.0 {
+                for h in 0..self.n_heads {
+                    rms_update_fast(&self.attn_log2_tau[h], &self.attn_log2_tau_sq[h], d_tau_acc[h], lr_attn_hp, 1.0, 5.0);
+                    rms_update_fast(&self.attn_sink_bias[h], &self.attn_sink_bias_sq[h], d_bias_acc[h], lr_attn_hp, 1.0, 10.0);
+                }
+            }
+        }
+
         // 2. Time-Mix Exact Chunk BPTT (`t = last_t down to 0`)!
         //    Carries:
         //      - `dh_c[0..d]`: reverse gradient of `WHT-SSM` hidden state `h_t`
@@ -1083,8 +1395,14 @@ impl UnifiedLayer {
             let mut dn = [0.0f32; 1024];
             let dn_s = &mut dn[..d];
 
-            // Inject delayed gradients aimed at `n_t` from future steps `t+1` (`k_{t+1}`, bigram `q_{t+1}`) & `t+2` (bigram `k_{t+2}`)!
-            dn_s.copy_from_slice(dn_delay1);
+            // Inject delayed gradients aimed at `n_t` from future steps `t+1` & `t+2`, plus Upgraded-L1 Window!
+            if self.l1_window > 0 {
+                for i in 0..d {
+                    dn_s[i] = dn_delay1[i] + dn_win_acc[t][i];
+                }
+            } else {
+                dn_s.copy_from_slice(dn_delay1);
+            }
             dn_delay1.copy_from_slice(dn_delay2);
             dn_delay2.fill(0.0);
 
@@ -1294,6 +1612,12 @@ struct LayerExecState {
     n_cur: Vec<f32>,
     n_m1: Vec<f32>,
     n_m2: Vec<f32>,
+    // Optional Upgraded 4-Tech L1 Sliding-Window Ring Buffer (`l1_window <= 64`)
+    win_pos: usize,
+    win_slot_abs: Vec<usize>,
+    win_k: Vec<Vec<[f32; DELTA_HEAD_DIM]>>,
+    win_k_inv_l1: Vec<Vec<f32>>,
+    win_v: Vec<Vec<[f32; DELTA_HEAD_DIM]>>,
     // Chunk BPTT caches (`BPTT_CHUNK = 16`, L2-cache resident!)
     c_ynorm_t: Vec<Vec<f32>>,
     c_inv_rms_t: Vec<f32>,
@@ -1301,6 +1625,7 @@ struct LayerExecState {
     c_g: Vec<Vec<f32>>,
     c_h: Vec<Vec<f32>>,
     c_o: Vec<Vec<f32>>,
+    c_o_win: Vec<Vec<f32>>,
     c_q_idx: Vec<Vec<[usize; DELTA_TOP_K]>>,
     c_q_val: Vec<Vec<[f32; DELTA_TOP_K]>>,
     c_q_inv_norm: Vec<Vec<f32>>,
@@ -1313,14 +1638,22 @@ struct LayerExecState {
     c_k_cols_pre: Vec<Vec<[[f32; DELTA_HEAD_DIM]; DELTA_TOP_K]>>,
     c_diff: Vec<Vec<[f32; DELTA_HEAD_DIM]>>,
     c_s_sat_mask: Vec<Vec<[u32; DELTA_TOP_K]>>,
+    c_win_abs: Vec<usize>,
+    c_win_len: Vec<usize>,
+    c_win_q: Vec<Vec<[f32; DELTA_HEAD_DIM]>>,
+    c_win_q_inv_l1: Vec<Vec<f32>>,
+    c_win_alpha: Vec<Vec<[f32; MAX_L1_WIN]>>,
+    c_win_metric: Vec<Vec<[f32; MAX_L1_WIN]>>,
+    c_win_alpha_sink: Vec<Vec<f32>>,
     c_ynorm_c: Vec<Vec<f32>>,
     c_z_c: Vec<Vec<f32>>,
     c_inv_rms_c: Vec<f32>,
 }
 
 impl LayerExecState {
-    fn new(dim: usize) -> Self {
+    fn new(dim: usize, l1_window: usize) -> Self {
         let n_heads = dim / DELTA_HEAD_DIM;
+        let w = l1_window.min(MAX_L1_WIN);
         Self {
             h_state: vec![0.0; dim],
             mat_s: vec![0.0; n_heads * DELTA_HEAD_DIM * DELTA_HEAD_DIM],
@@ -1328,12 +1661,18 @@ impl LayerExecState {
             n_cur: vec![0.0; dim],
             n_m1: vec![0.0; dim],
             n_m2: vec![0.0; dim],
+            win_pos: 0,
+            win_slot_abs: if w > 0 { vec![usize::MAX; w] } else { Vec::new() },
+            win_k: if w > 0 { vec![vec![[0.0f32; DELTA_HEAD_DIM]; w]; n_heads] } else { Vec::new() },
+            win_k_inv_l1: if w > 0 { vec![vec![1.0f32; w]; n_heads] } else { Vec::new() },
+            win_v: if w > 0 { vec![vec![[0.0f32; DELTA_HEAD_DIM]; w]; n_heads] } else { Vec::new() },
             c_ynorm_t: vec![vec![0.0; dim]; BPTT_CHUNK],
             c_inv_rms_t: vec![1.0; BPTT_CHUNK],
             c_r: vec![vec![0.0; dim]; BPTT_CHUNK],
             c_g: vec![vec![0.0; dim]; BPTT_CHUNK],
             c_h: vec![vec![0.0; dim]; BPTT_CHUNK],
             c_o: vec![vec![0.0; dim]; BPTT_CHUNK],
+            c_o_win: if w > 0 { vec![vec![0.0; dim]; BPTT_CHUNK] } else { Vec::new() },
             c_q_idx: vec![vec![[0usize; DELTA_TOP_K]; n_heads]; BPTT_CHUNK],
             c_q_val: vec![vec![[0.0f32; DELTA_TOP_K]; n_heads]; BPTT_CHUNK],
             c_q_inv_norm: vec![vec![1.0f32; n_heads]; BPTT_CHUNK],
@@ -1346,6 +1685,13 @@ impl LayerExecState {
             c_k_cols_pre: vec![vec![[[0.0f32; DELTA_HEAD_DIM]; DELTA_TOP_K]; n_heads]; BPTT_CHUNK],
             c_diff: vec![vec![[0.0f32; DELTA_HEAD_DIM]; n_heads]; BPTT_CHUNK],
             c_s_sat_mask: vec![vec![[0u32; DELTA_TOP_K]; n_heads]; BPTT_CHUNK],
+            c_win_abs: if w > 0 { vec![0; BPTT_CHUNK] } else { Vec::new() },
+            c_win_len: if w > 0 { vec![0; BPTT_CHUNK] } else { Vec::new() },
+            c_win_q: if w > 0 { vec![vec![[0.0f32; DELTA_HEAD_DIM]; n_heads]; BPTT_CHUNK] } else { Vec::new() },
+            c_win_q_inv_l1: if w > 0 { vec![vec![1.0f32; n_heads]; BPTT_CHUNK] } else { Vec::new() },
+            c_win_alpha: if w > 0 { vec![vec![[0.0f32; MAX_L1_WIN]; n_heads]; BPTT_CHUNK] } else { Vec::new() },
+            c_win_metric: if w > 0 { vec![vec![[0.0f32; MAX_L1_WIN]; n_heads]; BPTT_CHUNK] } else { Vec::new() },
+            c_win_alpha_sink: if w > 0 { vec![vec![0.0f32; n_heads]; BPTT_CHUNK] } else { Vec::new() },
             c_ynorm_c: vec![vec![0.0; dim]; BPTT_CHUNK],
             c_z_c: vec![vec![0.0; dim]; BPTT_CHUNK],
             c_inv_rms_c: vec![1.0; BPTT_CHUNK],
@@ -1358,16 +1704,19 @@ impl LayerExecState {
         self.d_mat_s.fill(0.0);
         self.n_m1.fill(0.0);
         self.n_m2.fill(0.0);
+        self.win_pos = 0;
+        self.win_slot_abs.fill(usize::MAX);
     }
 }
 
 // ============================================================================
-// 4. Full `BitLmUnified` Model (`L` Interleaved `2D DeltaNet + WHT-SSM + Smooth-LUT` Layers!)
+// 4. Full `BitLmUnified` Model (`L` Interleaved `2D DeltaNet + WHT-SSM + Upgraded-L1 Window + Smooth-LUT`!)
 // ============================================================================
 
 pub(crate) struct BitLmUnified {
     pub(crate) dim: usize,
     pub(crate) n_layers: usize,
+    pub(crate) l1_window: usize,
     pub(crate) seed: u64,
     pub(crate) s_m1: Vec<f32>,
     pub(crate) s_m2: Vec<f32>,
@@ -1396,9 +1745,14 @@ pub(crate) struct UnifiedScratch {
 }
 
 impl UnifiedScratch {
+    #[allow(dead_code)]
     pub(crate) fn new(dim: usize, n_layers: usize) -> Self {
+        Self::new_with_l1(dim, n_layers, 0)
+    }
+
+    pub(crate) fn new_with_l1(dim: usize, n_layers: usize, l1_window: usize) -> Self {
         Self {
-            layer_states: (0..n_layers).map(|_| LayerExecState::new(dim)).collect(),
+            layer_states: (0..n_layers).map(|_| LayerExecState::new(dim, l1_window)).collect(),
             chunk_z_final: vec![vec![0.0; dim]; BPTT_CHUNK],
             chunk_final_inv_rms: vec![1.0; BPTT_CHUNK],
             chunk_grad: vec![vec![0.0; dim]; BPTT_CHUNK],
@@ -1421,6 +1775,17 @@ impl UnifiedScratch {
 
 impl BitLmUnified {
     pub(crate) fn new(dim: usize, n_layers: usize, tree: BinaryOutputTree, seed: u64) -> Self {
+        Self::new_with_l1(dim, n_layers, 0, tree, seed)
+    }
+
+    pub(crate) fn new_with_l1(
+        dim: usize,
+        n_layers: usize,
+        l1_window: usize,
+        tree: BinaryOutputTree,
+        seed: u64,
+    ) -> Self {
+        let l1_window = l1_window.min(MAX_L1_WIN);
         let vocab_size = tree.vocab_size;
         let mut st = mix64(seed);
         let mk_signs = |st: &mut u64| -> Vec<f32> {
@@ -1440,7 +1805,7 @@ impl BitLmUnified {
             .collect();
         let in_sq = (0..vocab_size * dim).map(|_| AtomicF32::new(1e-2)).collect();
         let layers = (0..n_layers)
-            .map(|l| UnifiedLayer::new(dim, l, n_layers, seed + (l as u64 + 1) * 100_003))
+            .map(|l| UnifiedLayer::new(dim, l, n_layers, l1_window, seed + (l as u64 + 1) * 100_003))
             .collect();
 
         let n_int = vocab_size - 1;
@@ -1452,6 +1817,7 @@ impl BitLmUnified {
         Self {
             dim,
             n_layers,
+            l1_window,
             seed,
             s_m1,
             s_m2,
@@ -1759,7 +2125,7 @@ impl BitLmUnified {
                 let ts = &total_skip;
                 let model = self;
                 s.spawn(move || {
-                    let mut sc = UnifiedScratch::new(model.dim, model.n_layers);
+                    let mut sc = UnifiedScratch::new_with_l1(model.dim, model.n_layers, model.l1_window);
                     let (p, sk) =
                         model.train_stream_slice(slice, lr_start, lr_end, wd, surprise_skip_thr, &mut sc);
                     tp.fetch_add(p, Ordering::Relaxed);
@@ -1782,7 +2148,7 @@ impl BitLmUnified {
         use_fast_weight_cache: bool,
     ) -> (f64, f64, f64, f64, f64) {
         let t0 = Instant::now();
-        let mut sc = UnifiedScratch::new(self.dim, self.n_layers);
+        let mut sc = UnifiedScratch::new_with_l1(self.dim, self.n_layers, self.l1_window);
         let mut z = vec![0.0f32; self.dim];
 
         let mut fw_ind2: HashMap<u64, Vec<(u16, u32)>> = HashMap::with_capacity(512);
@@ -1919,7 +2285,7 @@ impl BitLmUnified {
         seed: u64,
     ) -> (String, f64) {
         let t0 = Instant::now();
-        let mut sc = UnifiedScratch::new(self.dim, self.n_layers);
+        let mut sc = UnifiedScratch::new_with_l1(self.dim, self.n_layers, self.l1_window);
         let mut z = vec![0.0f32; self.dim];
         let mut fw_ind2: HashMap<u64, Vec<(u16, u32)>> = HashMap::new();
         let mut ids = tok.encode(prompt.as_bytes());
@@ -2182,7 +2548,7 @@ pub fn run_zero_wht_unified_test(wiki_train: &str, wiki_val: &str, max_threads: 
 // ============================================================================
 
 const UNIFIED_MAGIC: &[u8; 8] = b"BLMUNIF1";
-const UNIFIED_VERSION: u32 = 1;
+const UNIFIED_VERSION: u32 = 2;
 
 fn write_atomic_slice<W: Write>(w: &mut W, slice: &[AtomicF32]) -> io::Result<()> {
     let mut buf = Vec::with_capacity(65_536);
@@ -2273,6 +2639,7 @@ impl UnifiedCheckpoint {
             w.write_all(&self.meta.data_cursor.to_le_bytes())?;
             w.write_all(&self.meta.best_bpb.to_le_bytes())?;
             w.write_all(&[if include_optim { 1u8 } else { 0u8 }])?;
+            w.write_all(&(self.model.l1_window as u32).to_le_bytes())?;
 
             // Tokenizer + Output Tree
             self.tokenizer.write_to(&mut w)?;
@@ -2291,12 +2658,22 @@ impl UnifiedCheckpoint {
                 write_atomic_slice(&mut w, &layer.ssm_scale)?;
                 write_atomic_slice(&mut w, &layer.delta_scale)?;
                 write_atomic_slice(&mut w, &layer.delta_beta_logit)?;
+                if self.model.l1_window > 0 {
+                    write_atomic_slice(&mut w, &layer.attn_log2_tau)?;
+                    write_atomic_slice(&mut w, &layer.attn_sink_bias)?;
+                    write_atomic_slice(&mut w, &layer.attn_scale)?;
+                }
                 if include_optim {
                     write_atomic_slice(&mut w, &layer.gate_alpha_sq)?;
                     write_atomic_slice(&mut w, &layer.gate_beta_sq)?;
                     write_atomic_slice(&mut w, &layer.ssm_scale_sq)?;
                     write_atomic_slice(&mut w, &layer.delta_scale_sq)?;
                     write_atomic_slice(&mut w, &layer.delta_beta_sq)?;
+                    if self.model.l1_window > 0 {
+                        write_atomic_slice(&mut w, &layer.attn_log2_tau_sq)?;
+                        write_atomic_slice(&mut w, &layer.attn_sink_bias_sq)?;
+                        write_atomic_slice(&mut w, &layer.attn_scale_sq)?;
+                    }
                 }
                 write_atomic_pairs(&mut w, &layer.lut.c_val)?;
                 write_atomic_pairs(&mut w, &layer.lut.m_val)?;
@@ -2340,7 +2717,7 @@ impl UnifiedCheckpoint {
 
         r.read_exact(&mut b4)?;
         let version = u32::from_le_bytes(b4);
-        if version != UNIFIED_VERSION {
+        if version != 1 && version != UNIFIED_VERSION {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("Unsupported .unified version: {version}"),
@@ -2362,6 +2739,12 @@ impl UnifiedCheckpoint {
         let best_bpb = f64::from_le_bytes(b8);
         r.read_exact(&mut b1)?;
         let include_optim = b1[0] != 0;
+        let l1_window = if version >= 2 {
+            r.read_exact(&mut b4)?;
+            (u32::from_le_bytes(b4) as usize).min(MAX_L1_WIN)
+        } else {
+            0
+        };
 
         let tokenizer = BpeTokenizer::read_from(&mut r)?;
         if tokenizer.vocab_size != vocab_size {
@@ -2374,7 +2757,7 @@ impl UnifiedCheckpoint {
             ));
         }
         let tree = BinaryOutputTree::read_from(&mut r)?;
-        let model = BitLmUnified::new(dim, n_layers, tree, seed);
+        let model = BitLmUnified::new_with_l1(dim, n_layers, l1_window, tree, seed);
 
         read_atomic_slice(&mut r, &model.in_emb)?;
         if include_optim {
@@ -2387,12 +2770,22 @@ impl UnifiedCheckpoint {
             read_atomic_slice(&mut r, &layer.ssm_scale)?;
             read_atomic_slice(&mut r, &layer.delta_scale)?;
             read_atomic_slice(&mut r, &layer.delta_beta_logit)?;
+            if l1_window > 0 {
+                read_atomic_slice(&mut r, &layer.attn_log2_tau)?;
+                read_atomic_slice(&mut r, &layer.attn_sink_bias)?;
+                read_atomic_slice(&mut r, &layer.attn_scale)?;
+            }
             if include_optim {
                 read_atomic_slice(&mut r, &layer.gate_alpha_sq)?;
                 read_atomic_slice(&mut r, &layer.gate_beta_sq)?;
                 read_atomic_slice(&mut r, &layer.ssm_scale_sq)?;
                 read_atomic_slice(&mut r, &layer.delta_scale_sq)?;
                 read_atomic_slice(&mut r, &layer.delta_beta_sq)?;
+                if l1_window > 0 {
+                    read_atomic_slice(&mut r, &layer.attn_log2_tau_sq)?;
+                    read_atomic_slice(&mut r, &layer.attn_sink_bias_sq)?;
+                    read_atomic_slice(&mut r, &layer.attn_scale_sq)?;
+                }
             }
             read_atomic_pairs(&mut r, &layer.lut.c_val)?;
             read_atomic_pairs(&mut r, &layer.lut.m_val)?;
@@ -2452,6 +2845,7 @@ pub struct UnifiedTrainConfig {
     pub corpus_dir: Option<String>,
     pub device: ComputeDevice,
     pub gpu_batch: usize,
+    pub l1_window: usize,
 }
 
 fn detect_python_bin() -> String {
@@ -2675,11 +3069,12 @@ pub fn run_unified_train(cfg: &UnifiedTrainConfig) {
             std::process::exit(1);
         });
         println!(
-            "Resumed {} in {:.2}s | D={} L={} V={} ({:.2}M params) | tokens_seen={:.2}M | cursor={} | best_bpb={:.4} | optim={}",
+            "Resumed {} in {:.2}s | D={} L={} W_L1={} V={} ({:.2}M params) | tokens_seen={:.2}M | cursor={} | best_bpb={:.4} | optim={}",
             rpath,
             t_r.elapsed().as_secs_f64(),
             loaded.model.dim,
             loaded.model.n_layers,
+            loaded.model.l1_window,
             loaded.tokenizer.vocab_size,
             loaded.model.total_params() as f64 / 1e6,
             loaded.meta.tokens_seen as f64 / 1e6,
@@ -2715,12 +3110,13 @@ pub fn run_unified_train(cfg: &UnifiedTrainConfig) {
             counts[tid as usize] += 1;
         }
         let tree = BinaryOutputTree::build_semantic_from_tokens(&sample_toks, &counts);
-        let model = BitLmUnified::new(cfg.dim, cfg.n_layers, tree, cfg.seed);
+        let model = BitLmUnified::new_with_l1(cfg.dim, cfg.n_layers, cfg.l1_window, tree, cfg.seed);
         println!(
-            "Initialized fresh BitLM-Unified in {:.2}s | D={} L={} V={} ({:.2}M params) | SemTree avg_depth={:.2}",
+            "Initialized fresh BitLM-Unified in {:.2}s | D={} L={} W_L1={} V={} ({:.2}M params) | SemTree avg_depth={:.2}",
             t_init.elapsed().as_secs_f64(),
             model.dim,
             model.n_layers,
+            model.l1_window,
             tok.vocab_size,
             model.total_params() as f64 / 1e6,
             model.tree.avg_depth
@@ -3081,9 +3477,10 @@ pub fn run_unified_chat(cfg: &UnifiedChatConfig) {
         t0.elapsed().as_secs_f64()
     );
     println!(
-        "Core: D={} L={} V={} ({:.2}M params) | tokens_seen={:.2}M | best_bpb={:.4} | fw={} | temp={:.2}",
+        "Core: D={} L={} W_L1={} V={} ({:.2}M params) | tokens_seen={:.2}M | best_bpb={:.4} | fw={} | temp={:.2}",
         ckpt.model.dim,
         ckpt.model.n_layers,
+        ckpt.model.l1_window,
         ckpt.tokenizer.vocab_size,
         ckpt.model.total_params() as f64 / 1e6,
         ckpt.meta.tokens_seen as f64 / 1e6,
@@ -3281,7 +3678,7 @@ mod tests {
         //   - delta_beta_logit[0..n_heads] (per-head learnable write rate!)
         let d = 64usize;
         let t_len = 6usize;
-        let layer = UnifiedLayer::new(d, 0, 1, 4242);
+        let layer = UnifiedLayer::new(d, 0, 1, 0, 4242);
         for s in &layer.ssm_scale {
             s.store(0.0);
         }
@@ -3306,7 +3703,7 @@ mod tests {
         let target_w: Vec<f32> = (0..d).map(|_| rand_signed(&mut st_rng, 1.0)).collect();
 
         let eval_loss = |layer_ref: &UnifiedLayer, seq_x: &[Vec<f32>]| -> f32 {
-            let mut ls = LayerExecState::new(d);
+            let mut ls = LayerExecState::new(d, 0);
             let mut t1 = vec![0.0; d];
             let mut t2 = vec![0.0; d];
             let mut t3 = vec![0.0; d];
@@ -3322,7 +3719,7 @@ mod tests {
         };
 
         // Run analytical forward + exact reverse-mode BPTT (lr = 0.0 so weights stay frozen!)
-        let mut ls = LayerExecState::new(d);
+        let mut ls = LayerExecState::new(d, 0);
         let mut t1 = vec![0.0; d];
         let mut t2 = vec![0.0; d];
         let mut t3 = vec![0.0; d];
@@ -3479,5 +3876,54 @@ mod tests {
             p_after > p_before + 0.5,
             "BitLM-Unified L=4 multi-layer BPTT failed to learn: before={p_before}, after={p_after}"
         );
+    }
+
+    #[test]
+    fn test_unified_hybrid_l1_checkpoint_roundtrip_bit_exact() {
+        let corpus = "Việt Nam là một quốc gia tại Đông Nam Á. Hà Nội là thủ đô của Việt Nam.\n".repeat(40);
+        let tok = BpeTokenizer::train(corpus.as_bytes(), 320);
+        let seq = tok.encode(corpus.as_bytes());
+        let mut counts = vec![0u64; tok.vocab_size];
+        for &t in &seq {
+            counts[t as usize] += 1;
+        }
+        let tree = BinaryOutputTree::build_semantic_from_tokens(&seq, &counts);
+        let lm = BitLmUnified::new_with_l1(64, 2, 64, tree, 2026);
+        let _ = lm.train_parallel_segment(&seq, 2, 0.02, 0.005, 1e-5, 0.95);
+
+        let ckpt = UnifiedCheckpoint {
+            model: lm,
+            tokenizer: tok,
+            meta: UnifiedCheckpointMeta {
+                tokens_seen: 42_000,
+                data_cursor: 123,
+                best_bpb: 1.4999,
+                include_optim: true,
+            },
+        };
+        let tmp = std::env::temp_dir().join("bitlm_unified_v2_l1_test.unified");
+        ckpt.save_atomic(&tmp, true).expect("save v2 failed");
+        let reloaded = UnifiedCheckpoint::load(&tmp).expect("load v2 failed");
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(reloaded.model.l1_window, 64);
+        let probe = ckpt.tokenizer.encode("Hà Nội là thủ đô của Việt Nam".as_bytes());
+        let mut sc1 = UnifiedScratch::new_with_l1(64, 2, 64);
+        let mut sc2 = UnifiedScratch::new_with_l1(64, 2, 64);
+        let mut z1 = vec![0.0f32; 64];
+        let mut z2 = vec![0.0f32; 64];
+        for i in 0..probe.len() - 1 {
+            let cur = probe[i];
+            let nxt = probe[i + 1];
+            let m1 = if i >= 1 { probe[i - 1] } else { cur };
+            let m2 = if i >= 2 { probe[i - 2] } else { m1 };
+            let _ = ckpt.model.step_forward(cur, m1, m2, None, &mut sc1, &mut z1);
+            let _ = reloaded.model.step_forward(cur, m1, m2, None, &mut sc2, &mut z2);
+            assert_eq!(
+                ckpt.model.tree_log_prob(&z1, nxt).to_bits(),
+                reloaded.model.tree_log_prob(&z2, nxt).to_bits(),
+                "Hybrid L1 v2 checkpoint drifted at step {i}!"
+            );
+        }
     }
 }

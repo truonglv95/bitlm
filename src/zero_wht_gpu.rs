@@ -200,11 +200,16 @@ mod gpu_impl {
         off_stream_chunk_base: u32,
         reset_state: u32,
         apply_updates: u32,
+
+        l1_window: u32,
+        off_layer_win_base: u32,
+        off_stream_win_scratch: u32,
+        _pad0: u32,
     }
 
     impl GpuParams {
-        fn to_bytes(&self) -> [u8; 144] {
-            let words: [u32; 36] = [
+        fn to_bytes(&self) -> [u8; 160] {
+            let words: [u32; 40] = [
                 self.dim,
                 self.n_layers,
                 self.vocab_size,
@@ -241,8 +246,12 @@ mod gpu_impl {
                 self.off_stream_chunk_base,
                 self.reset_state,
                 self.apply_updates,
+                self.l1_window,
+                self.off_layer_win_base,
+                self.off_stream_win_scratch,
+                self._pad0,
             ];
-            let mut out = [0u8; 144];
+            let mut out = [0u8; 160];
             for (i, w) in words.iter().enumerate() {
                 out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
             }
@@ -276,6 +285,7 @@ mod gpu_impl {
     struct BufferLayout {
         dim: usize,
         n_layers: usize,
+        l1_window: usize,
         vocab_size: usize,
         n_heads: usize,
         off_in_emb: u32,
@@ -296,8 +306,10 @@ mod gpu_impl {
         off_path_offsets: u32,
         off_path_lens: u32,
         off_path_entries: u32,
+        off_layer_win_base: u32,
         layer_state_stride: u32,
         off_stream_chunk_base: u32,
+        off_stream_win_scratch: u32,
         stream_stride: u32,
     }
 
@@ -305,6 +317,7 @@ mod gpu_impl {
         fn compute(model: &BitLmUnified) -> Self {
             let d = model.dim;
             let l = model.n_layers;
+            let w_l1 = model.l1_window;
             let v = model.tree.vocab_size;
             let h = d / DELTA_HEAD_DIM;
             let g = d / 2;
@@ -314,13 +327,15 @@ mod gpu_impl {
 
             let off_in_emb = 0u32;
             let off_layers_base = (v * d) as u32;
-            let layer_stride_w = (4 * d + h + 2 * (c_cells + m_cells + u_cells)) as u32;
+            // Per layer: gate_alpha(D), gate_beta(D), ssm_scale(D), delta_scale(D), delta_beta(H),
+            //            attn_log2_tau(H), attn_sink_bias(H), attn_scale(D), lut(2*(c+m+u))
+            let layer_stride_w = (5 * d + 3 * h + 2 * (c_cells + m_cells + u_cells)) as u32;
             let off_out_w = off_layers_base + (l as u32) * layer_stride_w;
             let off_out_b = off_out_w + ((v - 1) * d) as u32;
             let total_weights = off_out_b + (v - 1) as u32;
 
             let off_sq_layers_base = (v * d) as u32;
-            let layer_stride_sq = (4 * d + h + c_cells + m_cells + u_cells) as u32;
+            let layer_stride_sq = (5 * d + 3 * h + c_cells + m_cells + u_cells) as u32;
             let off_sq_out_w = off_sq_layers_base + (l as u32) * layer_stride_sq;
             let off_sq_out_b = off_sq_out_w + ((v - 1) * d) as u32;
             let total_sq = off_sq_out_b + (v - 1) as u32;
@@ -335,13 +350,28 @@ mod gpu_impl {
 
             let per_t_stride = 16 * d + 2 + 24 * h;
             let mat_len = h * DELTA_HEAD_DIM * DELTA_HEAD_DIM;
-            let layer_state_stride = (3 * d + 2 * mat_len + BPTT_CHUNK * per_t_stride) as u32;
+            let off_layer_win_base = (3 * d + 2 * mat_len + BPTT_CHUNK * per_t_stride) as u32;
+            let win_layer_extra = if w_l1 > 0 {
+                let win_ring = 1 + w_l1 + 2 * w_l1 * d + w_l1 * h;
+                let win_per_t = 2 + 2 * d + 2 * h + 2 * h * w_l1;
+                (win_ring + BPTT_CHUNK * win_per_t) as u32
+            } else {
+                0u32
+            };
+            let layer_state_stride = off_layer_win_base + win_layer_extra;
             let off_stream_chunk_base = (l as u32) * layer_state_stride;
-            let stream_stride = off_stream_chunk_base + ((BPTT_CHUNK + 3) * d) as u32;
+            let off_stream_win_scratch = off_stream_chunk_base + ((BPTT_CHUNK + 3) * d) as u32;
+            let win_scratch_extra = if w_l1 > 0 {
+                (3 * BPTT_CHUNK * d) as u32
+            } else {
+                0u32
+            };
+            let stream_stride = off_stream_win_scratch + win_scratch_extra;
 
             Self {
                 dim: d,
                 n_layers: l,
+                l1_window: w_l1,
                 vocab_size: v,
                 n_heads: h,
                 off_in_emb,
@@ -362,8 +392,10 @@ mod gpu_impl {
                 off_path_offsets,
                 off_path_lens,
                 off_path_entries,
+                off_layer_win_base,
                 layer_state_stride,
                 off_stream_chunk_base,
+                off_stream_win_scratch,
                 stream_stride,
             }
         }
@@ -382,6 +414,9 @@ mod gpu_impl {
             for a in &layer.ssm_scale { w.push(a.load()); }
             for a in &layer.delta_scale { w.push(a.load()); }
             for a in &layer.delta_beta_logit { w.push(a.load()); }
+            for a in &layer.attn_log2_tau { w.push(a.load()); }
+            for a in &layer.attn_sink_bias { w.push(a.load()); }
+            for a in &layer.attn_scale { w.push(a.load()); }
             for p in &layer.lut.c_val { w.push(p[0].load()); w.push(p[1].load()); }
             for p in &layer.lut.m_val { w.push(p[0].load()); w.push(p[1].load()); }
             for p in &layer.lut.u_val { w.push(p[0].load()); w.push(p[1].load()); }
@@ -391,6 +426,9 @@ mod gpu_impl {
             for a in &layer.ssm_scale_sq { sq.push(a.load()); }
             for a in &layer.delta_scale_sq { sq.push(a.load()); }
             for a in &layer.delta_beta_sq { sq.push(a.load()); }
+            for a in &layer.attn_log2_tau_sq { sq.push(a.load()); }
+            for a in &layer.attn_sink_bias_sq { sq.push(a.load()); }
+            for a in &layer.attn_scale_sq { sq.push(a.load()); }
             for a in &layer.lut.c_sq { sq.push(a.load()); }
             for a in &layer.lut.m_sq { sq.push(a.load()); }
             for a in &layer.lut.u_sq { sq.push(a.load()); }
@@ -449,6 +487,9 @@ mod gpu_impl {
             for a in &layer.ssm_scale { a.store(w[wi]); wi += 1; }
             for a in &layer.delta_scale { a.store(w[wi]); wi += 1; }
             for a in &layer.delta_beta_logit { a.store(w[wi]); wi += 1; }
+            for a in &layer.attn_log2_tau { a.store(w[wi]); wi += 1; }
+            for a in &layer.attn_sink_bias { a.store(w[wi]); wi += 1; }
+            for a in &layer.attn_scale { a.store(w[wi]); wi += 1; }
             for p in &layer.lut.c_val { p[0].store(w[wi]); p[1].store(w[wi + 1]); wi += 2; }
             for p in &layer.lut.m_val { p[0].store(w[wi]); p[1].store(w[wi + 1]); wi += 2; }
             for p in &layer.lut.u_val { p[0].store(w[wi]); p[1].store(w[wi + 1]); wi += 2; }
@@ -458,6 +499,9 @@ mod gpu_impl {
             for a in &layer.ssm_scale_sq { a.store(sq[si]); si += 1; }
             for a in &layer.delta_scale_sq { a.store(sq[si]); si += 1; }
             for a in &layer.delta_beta_sq { a.store(sq[si]); si += 1; }
+            for a in &layer.attn_log2_tau_sq { a.store(sq[si]); si += 1; }
+            for a in &layer.attn_sink_bias_sq { a.store(sq[si]); si += 1; }
+            for a in &layer.attn_scale_sq { a.store(sq[si]); si += 1; }
             for a in &layer.lut.c_sq { a.store(sq[si]); si += 1; }
             for a in &layer.lut.m_sq { a.store(sq[si]); si += 1; }
             for a in &layer.lut.u_sq { a.store(sq[si]); si += 1; }
@@ -552,7 +596,7 @@ mod gpu_impl {
                         resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                             buffer: uniform_buf,
                             offset: 0,
-                            size: std::num::NonZeroU64::new(144),
+                            size: std::num::NonZeroU64::new(160),
                         }),
                     },
                     wgpu::BindGroupEntry { binding: 1, resource: weights_buf.as_entire_binding() },
@@ -668,7 +712,7 @@ mod gpu_impl {
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: true,
-                            min_binding_size: std::num::NonZeroU64::new(144),
+                            min_binding_size: std::num::NonZeroU64::new(160),
                         },
                         count: None,
                     },
@@ -900,9 +944,13 @@ mod gpu_impl {
                         off_stream_chunk_base: self.layout.off_stream_chunk_base,
                         reset_state: if slot_pos == 0 { 1 } else { 0 },
                         apply_updates: 1,
+                        l1_window: self.layout.l1_window as u32,
+                        off_layer_win_base: self.layout.off_layer_win_base,
+                        off_stream_win_scratch: self.layout.off_stream_win_scratch,
+                        _pad0: 0,
                     };
                     let bytes = gp.to_bytes();
-                    uniform_stage[n_slots * UNIFORM_STRIDE..n_slots * UNIFORM_STRIDE + 144]
+                    uniform_stage[n_slots * UNIFORM_STRIDE..n_slots * UNIFORM_STRIDE + 160]
                         .copy_from_slice(&bytes);
                     slot_pos += c_len;
                     n_slots += 1;
@@ -1017,6 +1065,41 @@ mod gpu_impl {
             assert!(
                 p_after > p_before + 0.5,
                 "GPU BitLM-Unified ({}) L=4 failed to learn: before={p_before}, after={p_after}",
+                gpu.adapter_summary()
+            );
+        }
+
+        #[test]
+        fn test_gpu_unified_hybrid_l1_window64_learns_and_syncs_to_cpu() {
+            let seq: Vec<u16> = (0..8192).map(|i| (i % 4) as u16).collect();
+            let counts = vec![100u64; 16];
+            let tree = BinaryOutputTree::build_semantic_from_tokens(&seq, &counts);
+            let lm = BitLmUnified::new_with_l1(64, 2, 64, tree, 1313);
+
+            let Some(mut gpu) = UnifiedGpuTrainer::try_new(&lm, ComputeDevice::Auto, 8)
+                .expect("GPU init failed")
+            else {
+                return;
+            };
+
+            let mut sc = UnifiedScratch::new_with_l1(64, 2, 64);
+            let mut z = vec![0.0f32; 64];
+            let _ = lm.step_forward(0, 3, 2, None, &mut sc, &mut z);
+            let p_before = lm.tree_log_prob(&z, 1).exp();
+
+            for _ in 0..4 {
+                let _ = gpu.train_segment(&seq, 0.04, 0.015, 1e-5, 0.99);
+            }
+            gpu.sync_to_cpu(&lm);
+
+            sc.reset_doc();
+            for &tok in &[0u16, 1, 2, 3, 0, 1, 2, 3, 0] {
+                let _ = lm.step_forward(tok, (tok + 3) % 4, (tok + 2) % 4, None, &mut sc, &mut z);
+            }
+            let p_after = lm.tree_log_prob(&z, 1).exp();
+            assert!(
+                p_after > p_before + 0.5,
+                "GPU Hybrid BitLM-Unified+L1 ({}) failed to learn: before={p_before}, after={p_after}",
                 gpu.adapter_summary()
             );
         }

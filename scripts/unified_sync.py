@@ -29,16 +29,18 @@ UNIFIED_MAGIC = b"BLMUNIF1"
 
 def read_unified_header(ckpt_path: Path) -> Dict[str, Any]:
     with ckpt_path.open("rb") as f:
-        hdr = f.read(57)
+        hdr = f.read(61)
     if len(hdr) < 57 or hdr[:8] != UNIFIED_MAGIC:
         raise ValueError(f"Not a valid BLMUNIF1 checkpoint: {ckpt_path}")
     version, dim, n_layers, vocab_size = struct.unpack("<IIII", hdr[8:24])
     seed, tokens_seen, data_cursor, best_bpb = struct.unpack("<QQQd", hdr[24:56])
     include_optim = bool(hdr[56])
+    l1_window = struct.unpack("<I", hdr[57:61])[0] if (version >= 2 and len(hdr) >= 61) else 0
     return {
         "version": version,
         "dim": dim,
         "n_layers": n_layers,
+        "l1_window": l1_window,
         "vocab_size": vocab_size,
         "seed": seed,
         "tokens_seen": tokens_seen,

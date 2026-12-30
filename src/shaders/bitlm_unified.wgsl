@@ -7,6 +7,10 @@ const MAX_D: u32 = 1024u;
 const HD: u32 = 32u;
 const TOP_K: u32 = 4u;
 const BPTT_CHUNK: u32 = 16u;
+const MAX_L1_WIN: u32 = 64u;
+const L1_T1: f32 = 0.03125; // 1/32
+const L1_T2: f32 = 0.06250; // 1/16
+const L1_EPS: f32 = 1e-4;
 const R_COARSE: u32 = 4u;
 const R_MED: u32 = 16u;
 const R_ULTRA: u32 = 64u;
@@ -58,6 +62,11 @@ struct Params {
     off_stream_chunk_base: u32,
     reset_state: u32,
     apply_updates: u32,
+
+    l1_window: u32,
+    off_layer_win_base: u32,
+    off_stream_win_scratch: u32,
+    _pad0: u32,
 }
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -77,6 +86,8 @@ var<workgroup> sh_scalar: f32;
 var<workgroup> sh_flag: u32;
 var<workgroup> sh_active: array<u32, 16>;
 var<workgroup> sh_dbeta: array<f32, 32>;
+var<workgroup> sh_dtau: array<f32, 32>;
+var<workgroup> sh_dbias: array<f32, 32>;
 
 // Per-head Top-4 broadcast scratch (`32 heads * 4 = 128` entries = 1 KB)
 var<workgroup> sh_q_idx: array<u32, 128>;
@@ -124,6 +135,20 @@ fn squash_val(t: f32) -> vec2<f32> {
 
 fn smoothstep_val(f: f32) -> vec2<f32> {
     return vec2<f32>(f * f * (3.0 - 2.0 * f), 6.0 * f * (1.0 - f));
+}
+
+fn pwl_l1_val(ad: f32) -> vec2<f32> {
+    if (ad < L1_T1) {
+        return vec2<f32>(0.5 * ad, 0.5);
+    } else if (ad < L1_T2) {
+        return vec2<f32>(ad - 0.5 * L1_T1, 1.0);
+    } else {
+        return vec2<f32>(2.0 * ad - L1_T2 - 0.5 * L1_T1, 2.0);
+    }
+}
+
+fn win_per_t_stride(d: u32, h: u32, w: u32) -> u32 {
+    return 2u + 2u * d + 2u * h + 2u * h * w;
 }
 
 // ============================================================================
@@ -475,6 +500,15 @@ fn train_chunk(
             for (var i = tid; i < clear_len; i += WG_SIZE) {
                 states[lb + i] = 0.0;
             }
+            if (P.l1_window > 0u) {
+                let wb = lb + P.off_layer_win_base;
+                if (tid == 0u) {
+                    states[wb] = bitcast<f32>(0u);
+                }
+                for (var s = tid; s < P.l1_window; s += WG_SIZE) {
+                    states[wb + 1u + s] = bitcast<f32>(0xFFFFFFFFu);
+                }
+            }
         }
         workgroupBarrier();
     }
@@ -665,11 +699,59 @@ fn train_chunk(
             }
             workgroupBarrier();
 
+            // Persist Unit-L1 normalized q_t & k_t into Upgraded-L1 ring buffer BEFORE sh_t1 is overwritten with v_t!
+            if (P.l1_window > 0u) {
+                let win_w = P.l1_window;
+                let wb = lb + P.off_layer_win_base;
+                let abs_pos = bitcast<u32>(states[wb]);
+                let slot = abs_pos % win_w;
+                let wk_base = wb + 1u + win_w;
+                let wkinv_base = wk_base + 2u * win_w * d;
+                let wc_base = wkinv_base + win_w * n_heads + t * win_per_t_stride(d, n_heads, win_w);
+                if (tid == 0u) {
+                    states[wb + 1u + slot] = bitcast<f32>(abs_pos);
+                    states[wc_base] = bitcast<f32>(abs_pos);
+                    states[wc_base + 1u] = bitcast<f32>(min(abs_pos + 1u, win_w));
+                }
+                if (tid < n_heads) {
+                    let h = tid;
+                    let v_off = h * HD;
+                    var ql1 = L1_EPS;
+                    var kl1 = L1_EPS;
+                    for (var r = 0u; r < HD; r += 1u) {
+                        ql1 += abs(sh_t1[v_off + r]);
+                        kl1 += abs(sh_t2[v_off + r]);
+                    }
+                    let q_inv = 1.0 / ql1;
+                    let k_inv = 1.0 / kl1;
+                    states[wkinv_base + slot * n_heads + h] = k_inv;
+                    states[wc_base + 2u + 2u * d + h] = q_inv;
+                    for (var r = 0u; r < HD; r += 1u) {
+                        states[wc_base + 2u + d + v_off + r] = sh_t1[v_off + r] * q_inv;
+                        states[wk_base + slot * d + v_off + r] = sh_t2[v_off + r] * k_inv;
+                    }
+                }
+                workgroupBarrier();
+            }
+
             // Step 2: Compute v_t in sh_t1 (split-half WHT!)
             for (var i = tid; i < d; i += WG_SIZE) {
                 sh_t1[i] = states[tc_off + i] * meta_f32(s_v_off + i);
             }
             fwht_split_sh_t1(tid, d);
+
+            // Store v_t into Upgraded-L1 ring buffer
+            if (P.l1_window > 0u) {
+                let win_w = P.l1_window;
+                let wb = lb + P.off_layer_win_base;
+                let abs_pos = bitcast<u32>(states[wb]);
+                let slot = abs_pos % win_w;
+                let wv_base = wb + 1u + win_w + win_w * d;
+                for (var i = tid; i < d; i += WG_SIZE) {
+                    states[wv_base + slot * d + i] = sh_t1[i];
+                }
+                workgroupBarrier();
+            }
 
             // Step 3: Parallel Delta-Rule Write + Read across ALL `d = n_heads * 32` rows simultaneously!
             // Each element `i = h * 32 + r` is 100% independent across rows `r`!
@@ -734,7 +816,7 @@ fn train_chunk(
             // Inverse split-half WHT on `o_slice` in `sh_t2`
             fwht_split_sh_t2(tid, d);
 
-            // Residual add + shift `(n_m2 <- n_m1 <- n_cur)`
+            // Residual add (SSM + DeltaNet) + shift `(n_m2 <- n_m1 <- n_cur)`
             for (var i = tid; i < d; i += WG_SIZE) {
                 let oi = sh_t2[i] * meta_f32(s_o_off + i);
                 states[tc_off + 4u * d + i] = oi; // c_o
@@ -747,6 +829,88 @@ fn train_chunk(
             }
             workgroupBarrier();
 
+            // 1C. Upgraded 4-Tech Multiplication-Free `L1` Sliding-Window Attention (`W = l1_window <= 64`)!
+            if (P.l1_window > 0u) {
+                let win_w = P.l1_window;
+                let wb = lb + P.off_layer_win_base;
+                let abs_pos = bitcast<u32>(states[wb]);
+                let cur_len = min(abs_pos + 1u, win_w);
+                let wk_base = wb + 1u + win_w;
+                let wv_base = wk_base + win_w * d;
+                let wkinv_base = wv_base + win_w * d;
+                let wc_base = wkinv_base + win_w * n_heads + t * win_per_t_stride(d, n_heads, win_w);
+                let l_tau_base = lw + 4u * d + n_heads;
+                let l_bias_base = l_tau_base + n_heads;
+                let l_ascale_base = l_bias_base + n_heads;
+
+                // 100% workgroup utilization: `tp_head = WG_SIZE / n_heads` threads per head!
+                let tp_head = WG_SIZE / n_heads;
+                let h = tid / tp_head;
+                let lane = tid % tp_head;
+                let v_off = h * HD;
+                let tau = exp2(weights[l_tau_base + h]);
+                let sink_bias = weights[l_bias_base + h];
+                let q_off = wc_base + 2u + d + v_off;
+                let alpha_off = wc_base + 2u + 2u * d + 2u * n_heads + h * win_w;
+                let met_off = alpha_off + n_heads * win_w;
+
+                // Pass A (parallel across `age` by all 128 threads!): compute `pwl_l1` metrics & scores!
+                for (var age = lane; age < cur_len; age += tp_head) {
+                    let s_idx = (abs_pos - age) % win_w;
+                    let k_off = wk_base + s_idx * d + v_off;
+                    var pwl = 0.0;
+                    for (var r = 0u; r < HD; r += 1u) {
+                        pwl += pwl_l1_val(abs(states[q_off + r] - states[k_off + r])).x;
+                    }
+                    let met = -pwl;
+                    states[met_off + age] = met;
+                    states[alpha_off + age] = tau * met;
+                }
+                workgroupBarrier();
+
+                // Pass B (`lane == 0` per head): tiny 64-element softmax with sink bias
+                if (lane == 0u) {
+                    var max_s = sink_bias;
+                    for (var age = 0u; age < cur_len; age += 1u) {
+                        let sc = states[alpha_off + age];
+                        if (sc > max_s) { max_s = sc; }
+                    }
+                    var denom = exp(sink_bias - max_s);
+                    for (var age = 0u; age < cur_len; age += 1u) {
+                        let e = exp(states[alpha_off + age] - max_s);
+                        states[alpha_off + age] = e;
+                        denom += e;
+                    }
+                    let inv_den = 1.0 / denom;
+                    states[wc_base + 2u + 2u * d + n_heads + h] = exp(sink_bias - max_s) * inv_den;
+                    for (var age = 0u; age < cur_len; age += 1u) {
+                        states[alpha_off + age] *= inv_den;
+                    }
+                }
+                workgroupBarrier();
+
+                // Pass C (parallel across rows `r = lane..32` by all 128 threads!): weighted Value sum!
+                for (var r = lane; r < HD; r += tp_head) {
+                    var acc = 0.0;
+                    for (var age = 0u; age < cur_len; age += 1u) {
+                        let s_idx = (abs_pos - age) % win_w;
+                        acc += states[alpha_off + age] * states[wv_base + s_idx * d + v_off + r];
+                    }
+                    sh_t2[v_off + r] = acc;
+                }
+                workgroupBarrier();
+                if (tid == 0u) {
+                    states[wb] = bitcast<f32>(abs_pos + 1u);
+                }
+                fwht_split_sh_t2(tid, d);
+                for (var i = tid; i < d; i += WG_SIZE) {
+                    let ow = sh_t2[i] * meta_f32(s_o_off + i);
+                    states[wc_base + 2u + i] = ow;
+                    sh_x[i] += rs * weights[l_ascale_base + i] * ow;
+                }
+                workgroupBarrier();
+            }
+
             // ---- Sub-block 2: Pre-RMSNorm Channel-Mix (`WHT` + `Smooth3ResLut` + `WHT`) ----
             let inv_rms_c = rms_norm_x_to_t1(tid, d); // sh_t1 = ynorm_c
             for (var i = tid; i < d; i += WG_SIZE) {
@@ -757,7 +921,7 @@ fn train_chunk(
                 states[tc_off + 7u * d + 1u] = inv_rms_c;
             }
             fwht_sh_t2(tid, d); // sh_t2 = z_c
-            let c_base = lw + 4u * d + n_heads;
+            let c_base = lw + 5u * d + 3u * n_heads;
             let m_base = c_base + n_groups * 16u * 2u;
             let u_base = m_base + n_groups * 256u * 2u;
             for (var g = tid; g < n_groups; g += WG_SIZE) {
@@ -881,7 +1045,7 @@ fn train_chunk(
         let s_cout_off = ls + 6u * d;
         let gamma_off = ls + 7u * d;
 
-        let c_base = lw + 4u * d + n_heads;
+        let c_base = lw + 5u * d + 3u * n_heads;
         let m_base = c_base + n_groups * 16u * 2u;
         let u_base = m_base + n_groups * 256u * 2u;
 
@@ -933,6 +1097,245 @@ fn train_chunk(
             workgroupBarrier();
         }
 
+        // 2.15. Optional Upgraded 4-Tech `L1` Sliding-Window Attention Exact Backward!
+        let dn_win_base = s_base + P.off_stream_win_scratch;
+        let dk_win_base = dn_win_base + BPTT_CHUNK * d;
+        let dv_win_base = dk_win_base + BPTT_CHUNK * d;
+        if (P.l1_window > 0u) {
+            let win_w = P.l1_window;
+            let wb = lb + P.off_layer_win_base;
+            let wk_base = wb + 1u + win_w;
+            let wv_base = wk_base + win_w * d;
+            let wkinv_base = wv_base + win_w * d;
+            let wc0_base = wkinv_base + win_w * n_heads;
+            let w_stride = win_per_t_stride(d, n_heads, win_w);
+            let chunk_start_abs = bitcast<u32>(states[wc0_base]);
+            let l_tau_base = lw + 4u * d + n_heads;
+            let l_bias_base = l_tau_base + n_heads;
+            let l_ascale_base = l_bias_base + n_heads;
+            let ln2 = 0.69314718;
+
+            let clear_w = (last_t + 1u) * d;
+            for (var i = tid; i < clear_w; i += WG_SIZE) {
+                states[dn_win_base + i] = 0.0;
+                states[dk_win_base + i] = 0.0;
+                states[dv_win_base + i] = 0.0;
+            }
+            if (tid < n_heads) {
+                sh_dtau[tid] = 0.0;
+                sh_dbias[tid] = 0.0;
+            }
+            workgroupBarrier();
+
+            for (var t = 0u; t <= last_t; t += 1u) {
+                let act_t = workgroupUniformLoad(&sh_active[t]);
+                if (act_t == 0u) {
+                    continue;
+                }
+                let cg_off = chunk_grad_base + t * d;
+                let wc_base = wc0_base + t * w_stride;
+                for (var i = tid; i < d; i += WG_SIZE) {
+                    let gi_rs = states[cg_off + i] * rs;
+                    let ow = states[wc_base + 2u + i];
+                    atomic_add_f32(l_ascale_base + i, gi_rs * ow);
+                    sh_t1[i] = gi_rs * weights[l_ascale_base + i] * meta_f32(s_o_off + i);
+                    sh_t2[i] = 0.0;
+                }
+                fwht_split_sh_t1(tid, d); // sh_t1 = do_win_h
+                let abs_t = bitcast<u32>(states[wc_base]);
+                let cur_len = bitcast<u32>(states[wc_base + 1u]);
+
+                // 100% workgroup utilization in Backward (`tp_head = WG_SIZE / n_heads` threads/head!)
+                let tp_head = WG_SIZE / n_heads;
+                let h = tid / tp_head;
+                let lane = tid % tp_head;
+                let v_off = h * HD;
+                let q_off = wc_base + 2u + d + v_off;
+                let q_inv = states[wc_base + 2u + 2u * d + h];
+                let alpha_sink = states[wc_base + 2u + 2u * d + n_heads + h];
+                let alpha_off = wc_base + 2u + 2u * d + 2u * n_heads + h * win_w;
+                let met_off = alpha_off + n_heads * win_w;
+                let tau = exp2(weights[l_tau_base + h]);
+
+                // Pass 1 (parallel across `age` by all 128 threads): compute `d_alpha[age]` & store in `states[alpha_off + age]`?
+                // Keep `states[alpha_off + age]` intact; store `d_sc[age]` directly into `states[met_off + age]` after accumulating `d_tau`!
+                // Wait: compute `d_alpha[age]` in parallel, storing temporarily into `sh_x`? No — use `sh_x[h * 64 + age]`? `16*64=1024` fits `sh_x[1024]` for `H<=16`, OR simply recompute `d_alpha`?
+                // Even cleaner & works for ALL `H <= 32` (`D <= 1024`): store `d_alpha` in `states[met_off + age]`? Need `met` first -> save `d_alpha` in `sh_red`? No, compute `d_alpha` -> `avg` in parallel!
+                // Step 1A: Parallel `dv_win_base` across `r = lane..32` (all 128 threads, ZERO atomics!)
+                for (var r = lane; r < HD; r += tp_head) {
+                    let dor = sh_t1[v_off + r];
+                    for (var age = 0u; age < cur_len; age += 1u) {
+                        let key_abs = abs_t - age;
+                        let s_idx = key_abs % win_w;
+                        if (bitcast<u32>(states[wb + 1u + s_idx]) == key_abs) {
+                            if (key_abs >= chunk_start_abs && (key_abs - chunk_start_abs) < c_len) {
+                                let kt = key_abs - chunk_start_abs;
+                                states[dv_win_base + kt * d + v_off + r] += states[alpha_off + age] * dor;
+                            }
+                        }
+                    }
+                }
+                // Step 1B: Parallel `d_alpha[age]` across `age = lane..cur_len`, writing `d_sc` directly into `states[alpha_off + age]` (no longer needed after Step 1A!)
+                var local_avg = 0.0;
+                for (var age = lane; age < cur_len; age += tp_head) {
+                    let key_abs = abs_t - age;
+                    let s_idx = key_abs % win_w;
+                    var dot = 0.0;
+                    if (bitcast<u32>(states[wb + 1u + s_idx]) == key_abs) {
+                        let v_s_off = wv_base + s_idx * d + v_off;
+                        for (var r = 0u; r < HD; r += 1u) {
+                            dot += sh_t1[v_off + r] * states[v_s_off + r];
+                        }
+                    }
+                    let a = states[alpha_off + age];
+                    local_avg += a * dot;
+                    // Temporarily pack `dot` into `sh_x`? `states[alpha_off + age]` needs `a` to compute `a*(dot - avg)`!
+                    // Instead: pack `d_alpha` into `sh_red`? Wait: `d_tau` only needs `met`, so compute `a * dot` now and store `dot` into `states[met_off + age]` AFTER reading `met`? No, we need `avg` before `d_sc`!
+                    // Store `local_avg` in `sh_red[tid]` -> reduce across `tp_head` lanes!
+                    sh_red[tid] = local_avg;
+                }
+                if (lane >= cur_len) {
+                    sh_red[tid] = 0.0;
+                }
+                workgroupBarrier();
+                // Reduce `avg` per head (`lane == 0` sums `tp_head <= 64` values in `sh_red`)
+                if (lane == 0u) {
+                    var avg_h = 0.0;
+                    for (var k = 0u; k < tp_head; k += 1u) {
+                        avg_h += sh_red[h * tp_head + k];
+                    }
+                    sh_red[h * tp_head] = avg_h;
+                    sh_dbias[h] += -alpha_sink * avg_h;
+                }
+                workgroupBarrier();
+                let avg = sh_red[h * tp_head];
+
+                // Step 1C: Parallel `d_sc[age]` across `age = lane..cur_len`, overwriting `states[alpha_off + age]` with `d_pwl = -d_sc * tau` & accumulating `d_tau`!
+                var local_dtau = 0.0;
+                for (var age = lane; age < cur_len; age += tp_head) {
+                    let key_abs = abs_t - age;
+                    let s_idx = key_abs % win_w;
+                    var d_pwl = 0.0;
+                    if (bitcast<u32>(states[wb + 1u + s_idx]) == key_abs) {
+                        let v_s_off = wv_base + s_idx * d + v_off;
+                        var dot = 0.0;
+                        for (var r = 0u; r < HD; r += 1u) {
+                            dot += sh_t1[v_off + r] * states[v_s_off + r];
+                        }
+                        let d_sc = states[alpha_off + age] * (dot - avg);
+                        local_dtau += d_sc * tau * ln2 * states[met_off + age];
+                        d_pwl = -d_sc * tau;
+                    }
+                    states[alpha_off + age] = d_pwl;
+                }
+                sh_red[tid] = local_dtau;
+                workgroupBarrier();
+                if (lane == 0u) {
+                    var dt_h = 0.0;
+                    for (var k = 0u; k < tp_head; k += 1u) {
+                        dt_h += sh_red[h * tp_head + k];
+                    }
+                    sh_dtau[h] += dt_h;
+                }
+                workgroupBarrier();
+
+                // Step 1D: Parallel `dq_u[r]` across `r = lane..32` -> `sh_t1[v_off + r]` (we are done with `do_win_h`!)
+                //          AND parallel `dk_u` across `age = lane..cur_len` into `dk_win_base`!
+                for (var r = lane; r < HD; r += tp_head) {
+                    let qv = states[q_off + r];
+                    var dq_r = 0.0;
+                    for (var age = 0u; age < cur_len; age += 1u) {
+                        let d_pwl = states[alpha_off + age];
+                        if (abs(d_pwl) < 1e-10) { continue; }
+                        let key_abs = abs_t - age;
+                        let s_idx = key_abs % win_w;
+                        let diff = qv - states[wk_base + s_idx * d + v_off + r];
+                        let fp = pwl_l1_val(abs(diff)).y;
+                        let sgn = select(select(0.0, -1.0, diff < -1e-7), 1.0, diff > 1e-7);
+                        dq_r += d_pwl * fp * sgn;
+                    }
+                    sh_t1[v_off + r] = dq_r;
+                }
+                // Parallel `dk_u` + Unit-L1 backward across `age = lane..cur_len` (distinct `kt` per `age`, ZERO race conditions!)
+                for (var age = lane; age < cur_len; age += tp_head) {
+                    let d_pwl = states[alpha_off + age];
+                    if (abs(d_pwl) < 1e-10) { continue; }
+                    let key_abs = abs_t - age;
+                    if (key_abs < chunk_start_abs || (key_abs - chunk_start_abs) >= c_len) { continue; }
+                    let s_idx = key_abs % win_w;
+                    let k_off = wk_base + s_idx * d + v_off;
+                    let kt = key_abs - chunk_start_abs;
+                    let k_inv = states[wkinv_base + s_idx * n_heads + h];
+                    var dk_u = array<f32, 32>();
+                    var dot_k = 0.0;
+                    for (var r = 0u; r < HD; r += 1u) {
+                        let kv = states[k_off + r];
+                        let diff = states[q_off + r] - kv;
+                        let fp = pwl_l1_val(abs(diff)).y;
+                        let sgn = select(select(0.0, -1.0, diff < -1e-7), 1.0, diff > 1e-7);
+                        let dkr = -d_pwl * fp * sgn;
+                        dk_u[r] = dkr;
+                        dot_k += dkr * kv;
+                    }
+                    let dkk_off = dk_win_base + kt * d + v_off;
+                    for (var r = 0u; r < HD; r += 1u) {
+                        let kv = states[k_off + r];
+                        let sgn = select(select(0.0, -1.0, kv < -1e-7), 1.0, kv > 1e-7);
+                        states[dkk_off + r] += (dk_u[r] - sgn * dot_k) * k_inv;
+                    }
+                }
+                workgroupBarrier();
+
+                // Step 1E: Unit-L1 backward on `dq_u` (`sh_t1`) -> `sh_t2` (parallel per head!)
+                if (lane == 0u) {
+                    var dot_q = 0.0;
+                    for (var r = 0u; r < HD; r += 1u) {
+                        dot_q += sh_t1[v_off + r] * states[q_off + r];
+                    }
+                    for (var r = 0u; r < HD; r += 1u) {
+                        let qv = states[q_off + r];
+                        let sgn = select(select(0.0, -1.0, qv < -1e-7), 1.0, qv > 1e-7);
+                        sh_t2[v_off + r] = (sh_t1[v_off + r] - sgn * dot_q) * q_inv;
+                    }
+                }
+                fwht_split_sh_t2(tid, d);
+                for (var i = tid; i < d; i += WG_SIZE) {
+                    let vq = sh_t2[i] * meta_f32(s_qk_off + i);
+                    states[dn_win_base + t * d + i] += vq;
+                    if (i >= split && t >= 1u) {
+                        states[dn_win_base + (t - 1u) * d + i] += 0.5 * vq * meta_f32(s_bi_off + i);
+                    }
+                }
+                workgroupBarrier();
+            }
+
+            // Route accumulated `dv_win_base[t]` and `dk_win_base[t]` back into `dn_win_base`!
+            for (var t = 0u; t <= last_t; t += 1u) {
+                for (var i = tid; i < d; i += WG_SIZE) {
+                    sh_t1[i] = states[dv_win_base + t * d + i];
+                    sh_t2[i] = states[dk_win_base + t * d + i];
+                }
+                fwht_split_sh_t1(tid, d);
+                fwht_split_sh_t2(tid, d);
+                for (var i = tid; i < d; i += WG_SIZE) {
+                    states[dn_win_base + t * d + i] += sh_t1[i] * meta_f32(s_v_off + i);
+                    if (t >= 1u) {
+                        let vk = sh_t2[i] * meta_f32(s_qk_off + i);
+                        states[dn_win_base + (t - 1u) * d + i] += vk;
+                        if (i >= split && t >= 2u) {
+                            states[dn_win_base + (t - 2u) * d + i] += 0.5 * vk * meta_f32(s_bi_off + i);
+                        }
+                    }
+                }
+                workgroupBarrier();
+            }
+            if (tid < n_heads) {
+                atomic_add_f32(l_tau_base + tid, sh_dtau[tid]);
+                atomic_add_f32(l_bias_base + tid, sh_dbias[tid]);
+            }
+            workgroupBarrier();
+        }
+
         // 2.2. Time-Mix Exact Reverse-Mode Chunk BPTT (`t = last_t down to 0`)!
         for (var i = tid; i < mat_len; i += WG_SIZE) {
             states[dmats_off + i] = 0.0;
@@ -957,9 +1360,13 @@ fn train_chunk(
             let qcols_base = diff_base + d;
             let kcols_base = qcols_base + 4u * d;
 
-            // Load `sh_x = dn_s = dn_delay1`, shift `dn_delay1 <- dn_delay2`, zero `dn_delay2`
+            // Load `sh_x = dn_s = dn_delay1 (+ dn_win_acc)`, shift `dn_delay1 <- dn_delay2`, zero `dn_delay2`
             for (var i = tid; i < d; i += WG_SIZE) {
-                sh_x[i] = states[dn_delay1_base + i];
+                var w_add = 0.0;
+                if (P.l1_window > 0u) {
+                    w_add = states[dn_win_base + t * d + i];
+                }
+                sh_x[i] = states[dn_delay1_base + i] + w_add;
                 states[dn_delay1_base + i] = states[dn_delay2_base + i];
                 states[dn_delay2_base + i] = 0.0;
             }
@@ -1279,9 +1686,15 @@ fn rmsprop_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
         apply_rms_scalar(lw + r, idx, lr * 0.35, decay, 2.5); // delta_scale
     } else if (r < 4u * d + n_heads) {
         apply_rms_scalar(lw + r, idx, lr * 0.15, 1.0, 2.5);   // delta_beta_logit
+    } else if (r < 4u * d + 2u * n_heads) {
+        apply_rms_scalar(lw + r, idx, lr * 0.15, 1.0, 5.0);   // attn_log2_tau
+    } else if (r < 4u * d + 3u * n_heads) {
+        apply_rms_scalar(lw + r, idx, lr * 0.15, 1.0, 10.0);  // attn_sink_bias
+    } else if (r < 5u * d + 3u * n_heads) {
+        apply_rms_scalar(lw + r, idx, lr * 0.35, decay, 2.5); // attn_scale
     } else {
-        let lut_r = r - (4u * d + n_heads);
-        let w_lut = lw + 4u * d + n_heads + lut_r * 2u;
+        let lut_r = r - (5u * d + 3u * n_heads);
+        let w_lut = lw + 5u * d + 3u * n_heads + lut_r * 2u;
         let lr_lut = lr * 1.4;
         if (lut_r < c_len) {
             apply_rms_pair(w_lut, idx, lr_lut, 1.0 - P.wd, 3.0);

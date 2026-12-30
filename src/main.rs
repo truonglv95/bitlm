@@ -66,7 +66,7 @@ USAGE:
   bitlm zero-wht-l1-test      [--wiki-train data/vi_wiki/train.txt] [--wiki-val data/vi_wiki/val.txt] [--threads 0]
   bitlm devices        (list available CPU cores & Metal/Vulkan/DX12 GPU adapters)
   bitlm unified-train  --data <FILES_OR_DIR> [--val data/vi_wiki/val.txt] [--mem-sft data/clean_vi_corpus/mem_qa_clean.txt]
-                       [--mem-mix 0.12] [--dim 512] [--layers 2] [--vocab 4096] [--tokens 50000000]
+                       [--mem-mix 0.12] [--dim 512] [--layers 2] [--l1-window 64] [--vocab 4096] [--tokens 50000000]
                        [--stage-tokens 5000000] [--lr-start 0.006] [--lr-end 0.0005] [--wd 1e-5]
                        [--skip-thr 0.70] [--threads 0] [--device auto|cpu|gpu|metal|vulkan|dx12|cuda]
                        [--gpu-batch 128] [--save checkpoints/bitlm.unified]
@@ -2507,6 +2507,7 @@ fn cmd_unified_train(args: &[String]) {
     let mut corpus_dir: Option<String> = None;
     let mut device = bitlm::zero_wht_gpu::ComputeDevice::Auto;
     let mut gpu_batch: usize = 128;
+    let mut l1_window: usize = 64;
 
     let mut i = 0;
     while i < args.len() {
@@ -2555,6 +2556,7 @@ fn cmd_unified_train(args: &[String]) {
                 });
             }
             "--gpu-batch" => gpu_batch = next_arg(args, &mut i, "--gpu-batch").parse().unwrap_or(128),
+            "--l1-window" => l1_window = next_arg(args, &mut i, "--l1-window").parse().unwrap_or(64),
             other => {
                 eprintln!("Unknown flag for unified-train: {other}");
                 process::exit(1);
@@ -2589,6 +2591,7 @@ fn cmd_unified_train(args: &[String]) {
         corpus_dir,
         device,
         gpu_batch,
+        l1_window,
     };
     bitlm::zero_wht_unified::run_unified_train(&cfg);
 }
