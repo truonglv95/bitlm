@@ -150,8 +150,8 @@ mod gpu_impl {
     use std::time::Instant;
 
     const SHADER_SRC: &str = include_str!("shaders/bitlm_unified.wgsl");
-    // Keep per-submit GPU duration well below Windows WDDM's 2-second TDR watchdog!
-    const SUBMIT_CHUNKS: usize = 2;
+    // Keep per-submit GPU duration safe on Windows WDDM (1-2) & macOS Metal (2), while unleashing 8 chunks/submit on headless Linux Vulkan!
+    const SUBMIT_CHUNKS: usize = 8;
     const UNIFORM_STRIDE: usize = 256; // WebGPU guaranteed min_uniform_buffer_offset_alignment!
 
     #[repr(C)]
@@ -685,12 +685,21 @@ mod gpu_impl {
             }
 
             let layout = BufferLayout::compute(model);
-            // Auto-clamp batch size so `states_buf` stays cleanly inside `<= 768 MB` & adapter limits
-            // (supports `BitLM-35M` L=8..10, W_L1=128 cleanly on 8GB GPUs while avoiding Windows 2s TDR!).
+            // Auto-clamp batch size to OS-safe `states_buf` & adapter limits:
+            //   - Windows WDDM (2s TDR / 8GB laptops): <= 768 MB
+            //   - macOS Metal: <= 1536 MB
+            //   - Linux Vulkan (16GB-80GB server GPUs, no TDR!): <= 3584 MB (unlocks full `--gpu-batch 128` on 80+ SMs!)
             let bytes_per_stream = (layout.stream_stride as u64) * 4;
+            let os_states_cap: u64 = if cfg!(target_os = "windows") {
+                768 * 1024 * 1024
+            } else if cfg!(target_os = "linux") {
+                3584 * 1024 * 1024
+            } else {
+                1536 * 1024 * 1024
+            };
             let max_binding = (lim.max_storage_buffer_binding_size as u64)
                 .min(lim.max_buffer_size)
-                .min(768 * 1024 * 1024);
+                .min(os_states_cap);
             let max_safe_batch = ((max_binding * 85 / 100) / bytes_per_stream.max(1)).max(1) as usize;
             let batch_size = requested_batch.max(1).min(max_safe_batch);
             let vram_mb = (
@@ -962,7 +971,13 @@ mod gpu_impl {
             let mut last_log = Instant::now();
             // For deep/wide scaled models (`L * W_L1 >= 512`, e.g. BitLM-35M L=8 W=128), submit 1 chunk at a time
             // so every Windows Vulkan submit stays well below the 2-second WDDM TDR watchdog!
-            let max_submit_slots = if self.layout.n_layers * self.layout.l1_window >= 512 { 1 } else { SUBMIT_CHUNKS };
+            let max_submit_slots = if cfg!(target_os = "windows") {
+                if self.layout.n_layers * self.layout.l1_window >= 512 { 1 } else { 2 }
+            } else if cfg!(target_os = "linux") {
+                SUBMIT_CHUNKS
+            } else {
+                if self.layout.n_layers * self.layout.l1_window >= 512 { 1 } else { 2 }
+            };
             while pos < n_steps {
                 let mut n_slots = 0usize;
                 let mut slot_pos = pos;
