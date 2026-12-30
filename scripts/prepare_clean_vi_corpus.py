@@ -357,6 +357,7 @@ def build_clean_corpus(args: argparse.Namespace) -> Path:
     val_blocklist_paths = [
         Path("data/vi_wiki/val.txt"),
         Path("data/benchmarks/viquad_val.jsonl"),
+        Path("data/benchmarks/viquad_validation.jsonl"),
         Path("data/benchmarks/belebele_vi.jsonl"),
         Path("data/vi_sft/val.txt"),
     ]
@@ -625,7 +626,7 @@ def push_corpus_hf(out_dir: Path, repo_id: str, private: bool = True, qa_only: b
 
     api = HfApi()
     api.create_repo(repo_id=repo_id, repo_type="dataset", private=private, exist_ok=True)
-    fnames = ("mem_qa_clean.txt", "manifest.json") if qa_only else ("train_clean.txt", "mem_qa_clean.txt", "manifest.json")
+    fnames = ("mem_qa_clean.txt", "manifest.json") if qa_only else ("train_clean.txt", "mem_qa_clean.txt", "manifest.json", "val.txt")
     for fname in fnames:
         fp = out_dir / fname
         if fp.exists():

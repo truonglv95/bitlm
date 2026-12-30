@@ -329,14 +329,14 @@ mod gpu_impl {
             let off_in_emb = 0u32;
             let off_layers_base = (v * d) as u32;
             // Per layer: gate_alpha(D), gate_beta(D), ssm_scale(D), delta_scale(D), delta_beta(H),
-            //            attn_log2_tau(H), attn_sink_bias(H), attn_scale(D), lut(2*(c+m+u))
-            let layer_stride_w = (5 * d + 3 * h + 2 * (c_cells + m_cells + u_cells)) as u32;
+            //            attn_log2_tau(H), attn_sink_bias(H), attn_scale(D), w_q(D), w_k(D), w_v(D), lut(2*(c+m+u))
+            let layer_stride_w = (8 * d + 3 * h + 2 * (c_cells + m_cells + u_cells)) as u32;
             let off_out_w = off_layers_base + (l as u32) * layer_stride_w;
             let off_out_b = off_out_w + ((v - 1) * d) as u32;
             let total_weights = off_out_b + (v - 1) as u32;
 
             let off_sq_layers_base = (v * d) as u32;
-            let layer_stride_sq = (5 * d + 3 * h + c_cells + m_cells + u_cells) as u32;
+            let layer_stride_sq = (8 * d + 3 * h + c_cells + m_cells + u_cells) as u32;
             let off_sq_out_w = off_sq_layers_base + (l as u32) * layer_stride_sq;
             let off_sq_out_b = off_sq_out_w + ((v - 1) * d) as u32;
             let total_sq = off_sq_out_b + (v - 1) as u32;
@@ -418,6 +418,9 @@ mod gpu_impl {
             for a in &layer.attn_log2_tau { w.push(a.load()); }
             for a in &layer.attn_sink_bias { w.push(a.load()); }
             for a in &layer.attn_scale { w.push(a.load()); }
+            for a in &layer.w_q { w.push(a.load()); }
+            for a in &layer.w_k { w.push(a.load()); }
+            for a in &layer.w_v { w.push(a.load()); }
             for p in &layer.lut.c_val { w.push(p[0].load()); w.push(p[1].load()); }
             for p in &layer.lut.m_val { w.push(p[0].load()); w.push(p[1].load()); }
             for p in &layer.lut.u_val { w.push(p[0].load()); w.push(p[1].load()); }
@@ -430,6 +433,9 @@ mod gpu_impl {
             for a in &layer.attn_log2_tau_sq { sq.push(a.load()); }
             for a in &layer.attn_sink_bias_sq { sq.push(a.load()); }
             for a in &layer.attn_scale_sq { sq.push(a.load()); }
+            for a in &layer.w_q_sq { sq.push(a.load()); }
+            for a in &layer.w_k_sq { sq.push(a.load()); }
+            for a in &layer.w_v_sq { sq.push(a.load()); }
             for a in &layer.lut.c_sq { sq.push(a.load()); }
             for a in &layer.lut.m_sq { sq.push(a.load()); }
             for a in &layer.lut.u_sq { sq.push(a.load()); }
@@ -491,6 +497,9 @@ mod gpu_impl {
             for a in &layer.attn_log2_tau { a.store(w[wi]); wi += 1; }
             for a in &layer.attn_sink_bias { a.store(w[wi]); wi += 1; }
             for a in &layer.attn_scale { a.store(w[wi]); wi += 1; }
+            for a in &layer.w_q { a.store(w[wi]); wi += 1; }
+            for a in &layer.w_k { a.store(w[wi]); wi += 1; }
+            for a in &layer.w_v { a.store(w[wi]); wi += 1; }
             for p in &layer.lut.c_val { p[0].store(w[wi]); p[1].store(w[wi + 1]); wi += 2; }
             for p in &layer.lut.m_val { p[0].store(w[wi]); p[1].store(w[wi + 1]); wi += 2; }
             for p in &layer.lut.u_val { p[0].store(w[wi]); p[1].store(w[wi + 1]); wi += 2; }
@@ -503,6 +512,9 @@ mod gpu_impl {
             for a in &layer.attn_log2_tau_sq { a.store(sq[si]); si += 1; }
             for a in &layer.attn_sink_bias_sq { a.store(sq[si]); si += 1; }
             for a in &layer.attn_scale_sq { a.store(sq[si]); si += 1; }
+            for a in &layer.w_q_sq { a.store(sq[si]); si += 1; }
+            for a in &layer.w_k_sq { a.store(sq[si]); si += 1; }
+            for a in &layer.w_v_sq { a.store(sq[si]); si += 1; }
             for a in &layer.lut.c_sq { a.store(sq[si]); si += 1; }
             for a in &layer.lut.m_sq { a.store(sq[si]); si += 1; }
             for a in &layer.lut.u_sq { a.store(sq[si]); si += 1; }
@@ -673,12 +685,12 @@ mod gpu_impl {
             }
 
             let layout = BufferLayout::compute(model);
-            // Auto-clamp batch size so `states_buf` stays cleanly inside `<= 512 MB` & adapter limits
-            // (avoids giant single-allocation driver failures & keeps each submit well under Windows 2s TDR!).
+            // Auto-clamp batch size so `states_buf` stays cleanly inside `<= 768 MB` & adapter limits
+            // (supports `BitLM-35M` L=8..10, W_L1=128 cleanly on 8GB GPUs while avoiding Windows 2s TDR!).
             let bytes_per_stream = (layout.stream_stride as u64) * 4;
             let max_binding = (lim.max_storage_buffer_binding_size as u64)
                 .min(lim.max_buffer_size)
-                .min(512 * 1024 * 1024);
+                .min(768 * 1024 * 1024);
             let max_safe_batch = ((max_binding * 85 / 100) / bytes_per_stream.max(1)).max(1) as usize;
             let batch_size = requested_batch.max(1).min(max_safe_batch);
             let vram_mb = (
@@ -948,11 +960,14 @@ mod gpu_impl {
             let total_chunks = (n_steps + BPTT_CHUNK - 1) / BPTT_CHUNK;
             let total_stage_toks = b * n_steps;
             let mut last_log = Instant::now();
+            // For deep/wide scaled models (`L * W_L1 >= 512`, e.g. BitLM-35M L=8 W=128), submit 1 chunk at a time
+            // so every Windows Vulkan submit stays well below the 2-second WDDM TDR watchdog!
+            let max_submit_slots = if self.layout.n_layers * self.layout.l1_window >= 512 { 1 } else { SUBMIT_CHUNKS };
             while pos < n_steps {
                 let mut n_slots = 0usize;
                 let mut slot_pos = pos;
                 let mut last_lr = lr_start;
-                while n_slots < SUBMIT_CHUNKS && slot_pos < n_steps {
+                while n_slots < max_submit_slots && slot_pos < n_steps {
                     let frac = slot_pos as f32 / n_steps as f32;
                     let cos_f = 0.5 * (1.0 + (std::f32::consts::PI * frac).cos());
                     let lr = lr_end + (lr_start - lr_end) * cos_f;
@@ -1033,7 +1048,10 @@ mod gpu_impl {
                         });
                         cpass.set_pipeline(&self.rms_pipeline);
                         cpass.set_bind_group(0, &self.bind_group, &[dyn_off]);
-                        cpass.dispatch_workgroups(rms_wgs, 1, 1);
+                        // 2D workgroup dispatch stays <= 32768 per dim (supports >100B params on ALL WebGPU/Vulkan/Metal GPUs!)
+                        let wg_x = rms_wgs.min(32_768);
+                        let wg_y = (rms_wgs + wg_x - 1) / wg_x;
+                        cpass.dispatch_workgroups(wg_x, wg_y, 1);
                     }
                 }
                 self.queue.submit(Some(encoder.finish()));
@@ -1200,6 +1218,48 @@ mod gpu_impl {
                 p_after > p_before + 0.5,
                 "GPU Hybrid BitLM-Unified+L1 ({}) failed to learn: before={p_before}, after={p_after}",
                 gpu.adapter_summary()
+            );
+        }
+
+        #[test]
+        fn test_gpu_unified_v5_l1_window128_learnable_qkv() {
+            let seq: Vec<u16> = (0..8192).map(|i| (i % 6) as u16).collect();
+            let counts = vec![100u64; 16];
+            let tree = BinaryOutputTree::build_semantic_from_tokens(&seq, &counts);
+            let lm = BitLmUnified::new_with_l1(64, 4, 128, tree, 2026);
+            let wq_init: Vec<f32> = lm.layers[0].w_q.iter().map(|a| a.load()).collect();
+            let wk_init: Vec<f32> = lm.layers[0].w_k.iter().map(|a| a.load()).collect();
+            let wv_init: Vec<f32> = lm.layers[0].w_v.iter().map(|a| a.load()).collect();
+
+            let Some(mut gpu) = UnifiedGpuTrainer::try_new(&lm, ComputeDevice::Auto, 8)
+                .expect("GPU init failed")
+            else {
+                return;
+            };
+            let mut sc = UnifiedScratch::new_with_l1(64, 4, 128);
+            let mut z = vec![0.0f32; 64];
+            let _ = lm.step_forward(0, 5, 4, None, &mut sc, &mut z);
+            let p_before = lm.tree_log_prob(&z, 1).exp();
+
+            for _ in 0..4 {
+                let _ = gpu.train_segment(&seq, 0.03, 0.012, 1e-5, 0.99);
+            }
+            gpu.sync_to_cpu(&lm);
+
+            // Verify learnable `w_q`, `w_k`, `w_v` genuinely updated and diverged from frozen signs!
+            let dq: f32 = lm.layers[0].w_q.iter().zip(&wq_init).map(|(a, &b)| (a.load() - b).abs()).sum();
+            let dk: f32 = lm.layers[0].w_k.iter().zip(&wk_init).map(|(a, &b)| (a.load() - b).abs()).sum();
+            let dv: f32 = lm.layers[0].w_v.iter().zip(&wv_init).map(|(a, &b)| (a.load() - b).abs()).sum();
+            assert!(dq > 1e-3 && dk > 1e-3 && dv > 1e-3, "v5 learnable Q/K/V did not update: dq={dq} dk={dk} dv={dv}");
+
+            sc.reset_doc();
+            for &tok in &[0u16, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0] {
+                let _ = lm.step_forward(tok, (tok + 5) % 6, (tok + 4) % 6, None, &mut sc, &mut z);
+            }
+            let p_after = lm.tree_log_prob(&z, 1).exp();
+            assert!(
+                p_after > p_before + 0.4,
+                "GPU BitLM-Unified v5 (W=128, L=4) failed to learn: before={p_before}, after={p_after}"
             );
         }
     }

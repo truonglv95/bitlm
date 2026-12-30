@@ -7,7 +7,7 @@ const MAX_D: u32 = 1024u;
 const HD: u32 = 32u;
 const TOP_K: u32 = 4u;
 const BPTT_CHUNK: u32 = 16u;
-const MAX_L1_WIN: u32 = 64u;
+const MAX_L1_WIN: u32 = 128u;
 const L1_T1: f32 = 0.03125; // 1/32
 const L1_T2: f32 = 0.06250; // 1/16
 const L1_EPS: f32 = 1e-4;
@@ -597,20 +597,24 @@ fn train_chunk(
             }
             workgroupBarrier();
 
-            // 1B. Sparse Top-4 2D WHT-DeltaNet
+            // 1B. Sparse Top-4 2D WHT-DeltaNet (v5 learnable Hadamard `w_q, w_k, w_v` — 0 Dense MatMul!)
+            let l_wq_base = lw + 5u * d + 3u * n_heads;
+            let l_wk_base = l_wq_base + d;
+            let l_wv_base = l_wk_base + d;
             // Step 1: Compute q_t in sh_t1 and k_t in sh_t2 (split-half WHT!)
             for (var i = tid; i < d; i += WG_SIZE) {
                 let n0 = states[tc_off + i];
                 let n1 = states[nm1_off + i];
                 let n2 = states[nm2_off + i];
-                let sqk = meta_f32(s_qk_off + i);
+                let wq = weights[l_wq_base + i];
+                let wk = weights[l_wk_base + i];
                 if (i < split) {
-                    sh_t1[i] = n0 * sqk;
-                    sh_t2[i] = n1 * sqk;
+                    sh_t1[i] = n0 * wq;
+                    sh_t2[i] = n1 * wk;
                 } else {
                     let sbi = meta_f32(s_bi_off + i);
-                    sh_t1[i] = (n0 + 0.5 * sbi * n1) * sqk;
-                    sh_t2[i] = (n1 + 0.5 * sbi * n2) * sqk;
+                    sh_t1[i] = (n0 + 0.5 * sbi * n1) * wq;
+                    sh_t2[i] = (n1 + 0.5 * sbi * n2) * wk;
                 }
             }
             fwht_split_sh_t1(tid, d);
@@ -734,9 +738,9 @@ fn train_chunk(
                 workgroupBarrier();
             }
 
-            // Step 2: Compute v_t in sh_t1 (split-half WHT!)
+            // Step 2: Compute v_t in sh_t1 (split-half WHT with v5 learnable `w_v`!)
             for (var i = tid; i < d; i += WG_SIZE) {
-                sh_t1[i] = states[tc_off + i] * meta_f32(s_v_off + i);
+                sh_t1[i] = states[tc_off + i] * weights[l_wv_base + i];
             }
             fwht_split_sh_t1(tid, d);
 
@@ -921,7 +925,7 @@ fn train_chunk(
                 states[tc_off + 7u * d + 1u] = inv_rms_c;
             }
             fwht_sh_t2(tid, d); // sh_t2 = z_c
-            let c_base = lw + 5u * d + 3u * n_heads;
+            let c_base = lw + 8u * d + 3u * n_heads;
             let m_base = c_base + n_groups * 16u * 2u;
             let u_base = m_base + n_groups * 256u * 2u;
             for (var g = tid; g < n_groups; g += WG_SIZE) {
@@ -1045,7 +1049,10 @@ fn train_chunk(
         let s_cout_off = ls + 6u * d;
         let gamma_off = ls + 7u * d;
 
-        let c_base = lw + 5u * d + 3u * n_heads;
+        let l_wq_base = lw + 5u * d + 3u * n_heads;
+        let l_wk_base = l_wq_base + d;
+        let l_wv_base = l_wk_base + d;
+        let c_base = lw + 8u * d + 3u * n_heads;
         let m_base = c_base + n_groups * 16u * 2u;
         let u_base = m_base + n_groups * 256u * 2u;
 
@@ -1299,8 +1306,17 @@ fn train_chunk(
                     }
                 }
                 fwht_split_sh_t2(tid, d);
+                let tc_t = lb + 3u * d + 2u * mat_len + t * pt_stride;
+                let tc_tm1 = lb + 3u * d + 2u * mat_len + select(0u, t - 1u, t >= 1u) * pt_stride;
                 for (var i = tid; i < d; i += WG_SIZE) {
-                    let vq = sh_t2[i] * meta_f32(s_qk_off + i);
+                    let dq_i = sh_t2[i];
+                    let wq = weights[l_wq_base + i];
+                    var nq = states[tc_t + i];
+                    if (i >= split && t >= 1u) {
+                        nq += 0.5 * meta_f32(s_bi_off + i) * states[tc_tm1 + i];
+                    }
+                    atomic_add_f32(l_wq_base + i, dq_i * nq);
+                    let vq = dq_i * wq;
                     states[dn_win_base + t * d + i] += vq;
                     if (i >= split && t >= 1u) {
                         states[dn_win_base + (t - 1u) * d + i] += 0.5 * vq * meta_f32(s_bi_off + i);
@@ -1309,7 +1325,7 @@ fn train_chunk(
                 workgroupBarrier();
             }
 
-            // Route accumulated `dv_win_base[t]` and `dk_win_base[t]` back into `dn_win_base`!
+            // Route accumulated `dv_win_base[t]` and `dk_win_base[t]` back into `dn_win_base` + `w_v, w_k` grads!
             for (var t = 0u; t <= last_t; t += 1u) {
                 for (var i = tid; i < d; i += WG_SIZE) {
                     sh_t1[i] = states[dv_win_base + t * d + i];
@@ -1317,10 +1333,21 @@ fn train_chunk(
                 }
                 fwht_split_sh_t1(tid, d);
                 fwht_split_sh_t2(tid, d);
+                let tc_t = lb + 3u * d + 2u * mat_len + t * pt_stride;
+                let tc_tm1 = lb + 3u * d + 2u * mat_len + select(0u, t - 1u, t >= 1u) * pt_stride;
+                let tc_tm2 = lb + 3u * d + 2u * mat_len + select(0u, t - 2u, t >= 2u) * pt_stride;
                 for (var i = tid; i < d; i += WG_SIZE) {
-                    states[dn_win_base + t * d + i] += sh_t1[i] * meta_f32(s_v_off + i);
+                    let dv_i = sh_t1[i];
+                    atomic_add_f32(l_wv_base + i, dv_i * states[tc_t + i]);
+                    states[dn_win_base + t * d + i] += dv_i * weights[l_wv_base + i];
                     if (t >= 1u) {
-                        let vk = sh_t2[i] * meta_f32(s_qk_off + i);
+                        let dk_i = sh_t2[i];
+                        var nk = states[tc_tm1 + i];
+                        if (i >= split && t >= 2u) {
+                            nk += 0.5 * meta_f32(s_bi_off + i) * states[tc_tm2 + i];
+                        }
+                        atomic_add_f32(l_wk_base + i, dk_i * nk);
+                        let vk = dk_i * weights[l_wk_base + i];
                         states[dn_win_base + (t - 1u) * d + i] += vk;
                         if (i >= split && t >= 2u) {
                             states[dn_win_base + (t - 2u) * d + i] += 0.5 * vk * meta_f32(s_bi_off + i);
@@ -1435,8 +1462,15 @@ fn train_chunk(
                     }
                 }
                 fwht_split_sh_t2(tid, d);
+                let tc_tm1 = lb + 3u * d + 2u * mat_len + select(0u, t - 1u, t >= 1u) * pt_stride;
                 for (var i = tid; i < d; i += WG_SIZE) {
-                    let vq = sh_t2[i] * meta_f32(s_qk_off + i);
+                    let dq_i = sh_t2[i];
+                    var nq = states[tc_off + i];
+                    if (i >= split && t >= 1u) {
+                        nq += 0.5 * meta_f32(s_bi_off + i) * states[tc_tm1 + i];
+                    }
+                    atomic_add_f32(l_wq_base + i, dq_i * nq);
+                    let vq = dq_i * weights[l_wq_base + i];
                     sh_x[i] += vq;
                     if (i >= split) {
                         states[dn_delay1_base + i] += 0.5 * vq * meta_f32(s_bi_off + i);
@@ -1519,12 +1553,24 @@ fn train_chunk(
                     states[cell] = clamp(gamma * d_eff - dv_r * kv, -6.0, 6.0);
                 }
             }
-            // Inverse split-half WHT on `dv` (`sh_t1`) and `dk` (`sh_t2`)
+            // Inverse split-half WHT on `dv` (`sh_t1`) and `dk` (`sh_t2`) + v5 `w_v, w_k` grads!
             fwht_split_sh_t1(tid, d);
             fwht_split_sh_t2(tid, d);
+            let tc_tm1_w = lb + 3u * d + 2u * mat_len + select(0u, t - 1u, t >= 1u) * pt_stride;
+            let tc_tm2_w = lb + 3u * d + 2u * mat_len + select(0u, t - 2u, t >= 2u) * pt_stride;
             for (var i = tid; i < d; i += WG_SIZE) {
-                sh_x[i] += sh_t1[i] * meta_f32(s_v_off + i);
-                let vk = sh_t2[i] * meta_f32(s_qk_off + i);
+                let dv_i = sh_t1[i];
+                atomic_add_f32(l_wv_base + i, dv_i * states[tc_off + i]);
+                sh_x[i] += dv_i * weights[l_wv_base + i];
+                let dk_i = sh_t2[i];
+                if (t >= 1u) {
+                    var nk = states[tc_tm1_w + i];
+                    if (i >= split && t >= 2u) {
+                        nk += 0.5 * meta_f32(s_bi_off + i) * states[tc_tm2_w + i];
+                    }
+                    atomic_add_f32(l_wk_base + i, dk_i * nk);
+                }
+                let vk = dk_i * weights[l_wk_base + i];
                 states[dn_delay1_base + i] += vk;
                 if (i >= split) {
                     states[dn_delay2_base + i] += 0.5 * vk * meta_f32(s_bi_off + i);
@@ -1641,8 +1687,8 @@ fn apply_rms_pair(w_idx: u32, sq_idx: u32, lr: f32, decay: f32, clip: f32) {
 }
 
 @compute @workgroup_size(256)
-fn rmsprop_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
+fn rmsprop_apply(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let idx = gid.y * (nwg.x * 256u) + gid.x;
     if (idx >= P.total_sq) {
         return;
     }
@@ -1692,9 +1738,11 @@ fn rmsprop_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
         apply_rms_scalar(lw + r, idx, lr * 0.15, 1.0, 10.0);  // attn_sink_bias
     } else if (r < 5u * d + 3u * n_heads) {
         apply_rms_scalar(lw + r, idx, lr * 0.35, decay, 2.5); // attn_scale
+    } else if (r < 8u * d + 3u * n_heads) {
+        apply_rms_scalar(lw + r, idx, lr * 0.25, decay, 2.5); // v5 learnable w_q, w_k, w_v
     } else {
-        let lut_r = r - (5u * d + 3u * n_heads);
-        let w_lut = lw + 5u * d + 3u * n_heads + lut_r * 2u;
+        let lut_r = r - (8u * d + 3u * n_heads);
+        let w_lut = lw + 8u * d + 3u * n_heads + lut_r * 2u;
         let lr_lut = lr * 1.4;
         if (lut_r < c_len) {
             apply_rms_pair(w_lut, idx, lr_lut, 1.0 - P.wd, 3.0);

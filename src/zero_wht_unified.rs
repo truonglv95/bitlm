@@ -160,7 +160,7 @@ fn rms_norm_backward(y_norm: &[f32], inv_rms: f32, g: &mut [f32]) {
     }
 }
 
-pub(crate) const MAX_L1_WIN: usize = 64;
+pub(crate) const MAX_L1_WIN: usize = 128;
 const L1_T1: f32 = 1.0 / 32.0;
 const L1_T2: f32 = 1.0 / 16.0;
 const L1_EPS: f32 = 1e-4;
@@ -772,8 +772,10 @@ pub(crate) struct UnifiedLayer {
     pub(crate) ssm_scale: Vec<AtomicF32>,
     pub(crate) ssm_scale_sq: Vec<AtomicF32>,
 
+    #[allow(dead_code)]
     pub(crate) s_qk: Vec<f32>,
     pub(crate) s_bi: Vec<f32>,
+    #[allow(dead_code)]
     pub(crate) s_v: Vec<f32>,
     pub(crate) s_o: Vec<f32>,
     pub(crate) gamma: Vec<f32>,
@@ -783,13 +785,21 @@ pub(crate) struct UnifiedLayer {
     pub(crate) delta_scale: Vec<AtomicF32>,
     pub(crate) delta_scale_sq: Vec<AtomicF32>,
 
-    /// Upgraded 4-Tech Multiplication-Free `L1` Sliding-Window Attention (`0` if `l1_window == 0`, else `1..=64`)
+    /// Upgraded 4-Tech Multiplication-Free `L1` Sliding-Window Attention (`0` if `l1_window == 0`, else `1..=128`)
     pub(crate) attn_log2_tau: Vec<AtomicF32>,
     pub(crate) attn_log2_tau_sq: Vec<AtomicF32>,
     pub(crate) attn_sink_bias: Vec<AtomicF32>,
     pub(crate) attn_sink_bias_sq: Vec<AtomicF32>,
     pub(crate) attn_scale: Vec<AtomicF32>,
     pub(crate) attn_scale_sq: Vec<AtomicF32>,
+
+    /// v5 Learnable Hadamard `Q / K / V` Projections (`0 Dense MatMul`, initialized to `s_qk, s_qk, s_v`!)
+    pub(crate) w_q: Vec<AtomicF32>,
+    pub(crate) w_q_sq: Vec<AtomicF32>,
+    pub(crate) w_k: Vec<AtomicF32>,
+    pub(crate) w_k_sq: Vec<AtomicF32>,
+    pub(crate) w_v: Vec<AtomicF32>,
+    pub(crate) w_v_sq: Vec<AtomicF32>,
 
     // --- Sub-block 2: Channel-Mix (`WHT` + `Smooth3ResLut` + `WHT`) ---
     pub(crate) s_c_in: Vec<f32>,
@@ -839,6 +849,10 @@ impl UnifiedLayer {
         let s_c_in = mk_signs(&mut st);
         let s_c_out = mk_signs(&mut st);
 
+        let w_q = s_qk.iter().map(|&s| AtomicF32::new(s)).collect();
+        let w_k = s_qk.iter().map(|&s| AtomicF32::new(s)).collect();
+        let w_v = s_v.iter().map(|&s| AtomicF32::new(s)).collect();
+
         let res_scale = ((2 * n_layers) as f32).sqrt().recip();
         Self {
             dim,
@@ -868,6 +882,12 @@ impl UnifiedLayer {
             attn_sink_bias_sq: (0..n_heads).map(|_| AtomicF32::new(1e-2)).collect(),
             attn_scale: (0..dim).map(|_| AtomicF32::new(0.35)).collect(),
             attn_scale_sq: (0..dim).map(|_| AtomicF32::new(1e-2)).collect(),
+            w_q,
+            w_q_sq: (0..dim).map(|_| AtomicF32::new(1e-2)).collect(),
+            w_k,
+            w_k_sq: (0..dim).map(|_| AtomicF32::new(1e-2)).collect(),
+            w_v,
+            w_v_sq: (0..dim).map(|_| AtomicF32::new(1e-2)).collect(),
             s_c_in,
             s_c_out,
             lut: Smooth3ResLut::new(dim, seed ^ 0xA11C_E000 ^ (layer_idx as u64 * 1009)),
@@ -875,7 +895,7 @@ impl UnifiedLayer {
     }
 
     fn total_params(&self) -> usize {
-        let base = self.lut.total_params() + self.dim * 4 + self.n_heads;
+        let base = self.lut.total_params() + self.dim * 7 + self.n_heads;
         if self.l1_window > 0 {
             base + self.dim + self.n_heads * 2
         } else {
@@ -960,16 +980,16 @@ impl UnifiedLayer {
         }
 
         // 1B. Sparse Top-4 2D `WHT-DeltaNet` at layer `l` over abstract representations `(n_cur, n_m1, n_m2)`!
-        // `tmp1 = q_t`, `tmp2 = k_t`, `tmp3 = v_t`
+        // `tmp1 = q_t`, `tmp2 = k_t`, `tmp3 = v_t` using v5 learnable Hadamard `w_q, w_k, w_v` (`0 Dense MatMul`)!
         for i in 0..split {
-            tmp1[i] = st.n_cur[i] * self.s_qk[i];
-            tmp2[i] = st.n_m1[i] * self.s_qk[i];
-            tmp3[i] = st.n_cur[i] * self.s_v[i];
+            tmp1[i] = st.n_cur[i] * self.w_q[i].load();
+            tmp2[i] = st.n_m1[i] * self.w_k[i].load();
+            tmp3[i] = st.n_cur[i] * self.w_v[i].load();
         }
         for i in split..d {
-            tmp1[i] = (st.n_cur[i] + 0.5 * self.s_bi[i] * st.n_m1[i]) * self.s_qk[i];
-            tmp2[i] = (st.n_m1[i] + 0.5 * self.s_bi[i] * st.n_m2[i]) * self.s_qk[i];
-            tmp3[i] = st.n_cur[i] * self.s_v[i];
+            tmp1[i] = (st.n_cur[i] + 0.5 * self.s_bi[i] * st.n_m1[i]) * self.w_q[i].load();
+            tmp2[i] = (st.n_m1[i] + 0.5 * self.s_bi[i] * st.n_m2[i]) * self.w_k[i].load();
+            tmp3[i] = st.n_cur[i] * self.w_v[i].load();
         }
         fwht_f32(&mut tmp1[..split]);
         fwht_f32(&mut tmp1[split..]);
@@ -1335,11 +1355,22 @@ impl UnifiedLayer {
                 }
                 fwht_f32(&mut tmp2[..split]);
                 fwht_f32(&mut tmp2[split..]);
+                let lr_qkv = lr * 0.25;
                 for i in 0..split {
-                    dn_win_acc[t][i] += tmp2[i] * self.s_qk[i];
+                    let wq = self.w_q[i].load();
+                    if lr > 0.0 {
+                        rms_update_fast(&self.w_q[i], &self.w_q_sq[i], tmp2[i] * st.c_ynorm_t[t][i], lr_qkv, decay, 2.5);
+                    }
+                    dn_win_acc[t][i] += tmp2[i] * wq;
                 }
                 for i in split..d {
-                    let vq = tmp2[i] * self.s_qk[i];
+                    let wq = self.w_q[i].load();
+                    let n1 = if t >= 1 { st.c_ynorm_t[t - 1][i] } else { 0.0 };
+                    let nq = st.c_ynorm_t[t][i] + 0.5 * self.s_bi[i] * n1;
+                    if lr > 0.0 {
+                        rms_update_fast(&self.w_q[i], &self.w_q_sq[i], tmp2[i] * nq, lr_qkv, decay, 2.5);
+                    }
+                    let vq = tmp2[i] * wq;
                     dn_win_acc[t][i] += vq;
                     if t >= 1 {
                         dn_win_acc[t - 1][i] += 0.5 * vq * self.s_bi[i];
@@ -1347,22 +1378,37 @@ impl UnifiedLayer {
                 }
             }
 
+            let lr_qkv = lr * 0.25;
             for t in 0..=last_t {
                 tmp1[..d].copy_from_slice(&dv_chunk[t]);
                 fwht_f32(&mut tmp1[..split]);
                 fwht_f32(&mut tmp1[split..]);
                 for i in 0..d {
-                    dn_win_acc[t][i] += tmp1[i] * self.s_v[i];
+                    let wv = self.w_v[i].load();
+                    if lr > 0.0 {
+                        rms_update_fast(&self.w_v[i], &self.w_v_sq[i], tmp1[i] * st.c_ynorm_t[t][i], lr_qkv, decay, 2.5);
+                    }
+                    dn_win_acc[t][i] += tmp1[i] * wv;
                 }
                 if t >= 1 {
                     tmp2[..d].copy_from_slice(&dk_chunk[t]);
                     fwht_f32(&mut tmp2[..split]);
                     fwht_f32(&mut tmp2[split..]);
                     for i in 0..split {
-                        dn_win_acc[t - 1][i] += tmp2[i] * self.s_qk[i];
+                        let wk = self.w_k[i].load();
+                        if lr > 0.0 {
+                            rms_update_fast(&self.w_k[i], &self.w_k_sq[i], tmp2[i] * st.c_ynorm_t[t - 1][i], lr_qkv, decay, 2.5);
+                        }
+                        dn_win_acc[t - 1][i] += tmp2[i] * wk;
                     }
                     for i in split..d {
-                        let vk = tmp2[i] * self.s_qk[i];
+                        let wk = self.w_k[i].load();
+                        let n2 = if t >= 2 { st.c_ynorm_t[t - 2][i] } else { 0.0 };
+                        let nk = st.c_ynorm_t[t - 1][i] + 0.5 * self.s_bi[i] * n2;
+                        if lr > 0.0 {
+                            rms_update_fast(&self.w_k[i], &self.w_k_sq[i], tmp2[i] * nk, lr_qkv, decay, 2.5);
+                        }
+                        let vk = tmp2[i] * wk;
                         dn_win_acc[t - 1][i] += vk;
                         if t >= 2 {
                             dn_win_acc[t - 2][i] += 0.5 * vk * self.s_bi[i];
@@ -1457,11 +1503,22 @@ impl UnifiedLayer {
                 }
                 fwht_f32(&mut tmp2[..split]);
                 fwht_f32(&mut tmp2[split..]);
+                let lr_qkv = lr * 0.25;
                 for i in 0..split {
-                    dn_s[i] += tmp2[i] * self.s_qk[i];
+                    let wq = self.w_q[i].load();
+                    if lr > 0.0 {
+                        rms_update_fast(&self.w_q[i], &self.w_q_sq[i], tmp2[i] * st.c_ynorm_t[t][i], lr_qkv, decay, 2.5);
+                    }
+                    dn_s[i] += tmp2[i] * wq;
                 }
                 for i in split..d {
-                    let vq = tmp2[i] * self.s_qk[i];
+                    let wq = self.w_q[i].load();
+                    let n1 = if t >= 1 { st.c_ynorm_t[t - 1][i] } else { 0.0 };
+                    let nq = st.c_ynorm_t[t][i] + 0.5 * self.s_bi[i] * n1;
+                    if lr > 0.0 {
+                        rms_update_fast(&self.w_q[i], &self.w_q_sq[i], tmp2[i] * nq, lr_qkv, decay, 2.5);
+                    }
+                    let vq = tmp2[i] * wq;
                     dn_s[i] += vq;
                     dn_delay1[i] += 0.5 * vq * self.s_bi[i];
                 }
@@ -1558,14 +1615,29 @@ impl UnifiedLayer {
             fwht_f32(&mut tmp1[split..]);
             fwht_f32(&mut tmp2[..split]);
             fwht_f32(&mut tmp2[split..]);
+            let lr_qkv = lr * 0.25;
             for i in 0..d {
-                dn_s[i] += tmp1[i] * self.s_v[i];
+                let wv = self.w_v[i].load();
+                if lr > 0.0 {
+                    rms_update_fast(&self.w_v[i], &self.w_v_sq[i], tmp1[i] * st.c_ynorm_t[t][i], lr_qkv, decay, 2.5);
+                }
+                dn_s[i] += tmp1[i] * wv;
             }
             for i in 0..split {
-                dn_delay1[i] += tmp2[i] * self.s_qk[i];
+                let wk = self.w_k[i].load();
+                if lr > 0.0 && t >= 1 {
+                    rms_update_fast(&self.w_k[i], &self.w_k_sq[i], tmp2[i] * st.c_ynorm_t[t - 1][i], lr_qkv, decay, 2.5);
+                }
+                dn_delay1[i] += tmp2[i] * wk;
             }
             for i in split..d {
-                let vk = tmp2[i] * self.s_qk[i];
+                let wk = self.w_k[i].load();
+                if lr > 0.0 && t >= 1 {
+                    let n2 = if t >= 2 { st.c_ynorm_t[t - 2][i] } else { 0.0 };
+                    let nk = st.c_ynorm_t[t - 1][i] + 0.5 * self.s_bi[i] * n2;
+                    rms_update_fast(&self.w_k[i], &self.w_k_sq[i], tmp2[i] * nk, lr_qkv, decay, 2.5);
+                }
+                let vk = tmp2[i] * wk;
                 dn_delay1[i] += vk;
                 dn_delay2[i] += 0.5 * vk * self.s_bi[i];
             }
@@ -2615,7 +2687,7 @@ pub fn run_zero_wht_unified_test(wiki_train: &str, wiki_val: &str, max_threads: 
 // ============================================================================
 
 const UNIFIED_MAGIC: &[u8; 8] = b"BLMUNIF1";
-const UNIFIED_VERSION: u32 = 4;
+const UNIFIED_VERSION: u32 = 5;
 
 fn write_atomic_slice<W: Write>(w: &mut W, slice: &[AtomicF32]) -> io::Result<()> {
     let mut buf = Vec::with_capacity(65_536);
@@ -2695,8 +2767,8 @@ impl UnifiedCheckpoint {
             let file = File::create(&tmp_path)?;
             let mut w = BufWriter::with_capacity(1 << 20, file);
 
-            // Header (write v2 when no v3 copy-reader is attached for full compatibility!)
-            let ver: u32 = if self.model.reader.is_some() { UNIFIED_VERSION } else { 2 };
+            // Header (always write v5 with learnable `w_q, w_k, w_v` + optional `UnifiedCopyReader`!)
+            let ver: u32 = UNIFIED_VERSION;
             w.write_all(UNIFIED_MAGIC)?;
             w.write_all(&ver.to_le_bytes())?;
             w.write_all(&(self.model.dim as u32).to_le_bytes())?;
@@ -2731,6 +2803,9 @@ impl UnifiedCheckpoint {
                     write_atomic_slice(&mut w, &layer.attn_sink_bias)?;
                     write_atomic_slice(&mut w, &layer.attn_scale)?;
                 }
+                write_atomic_slice(&mut w, &layer.w_q)?;
+                write_atomic_slice(&mut w, &layer.w_k)?;
+                write_atomic_slice(&mut w, &layer.w_v)?;
                 if include_optim {
                     write_atomic_slice(&mut w, &layer.gate_alpha_sq)?;
                     write_atomic_slice(&mut w, &layer.gate_beta_sq)?;
@@ -2742,6 +2817,9 @@ impl UnifiedCheckpoint {
                         write_atomic_slice(&mut w, &layer.attn_sink_bias_sq)?;
                         write_atomic_slice(&mut w, &layer.attn_scale_sq)?;
                     }
+                    write_atomic_slice(&mut w, &layer.w_q_sq)?;
+                    write_atomic_slice(&mut w, &layer.w_k_sq)?;
+                    write_atomic_slice(&mut w, &layer.w_v_sq)?;
                 }
                 write_atomic_pairs(&mut w, &layer.lut.c_val)?;
                 write_atomic_pairs(&mut w, &layer.lut.m_val)?;
@@ -2761,10 +2839,12 @@ impl UnifiedCheckpoint {
                 write_atomic_slice(&mut w, &self.model.out_b_sq)?;
             }
 
-            // Optional v3 0-MatMul `UnifiedCopyReader`
+            // Optional v3/v4/v5 0-MatMul `UnifiedCopyReader`
             if let Some(ref reader) = self.model.reader {
                 w.write_all(&[1u8])?;
                 reader.write_to(&mut w)?;
+            } else {
+                w.write_all(&[0u8])?;
             }
 
             w.flush()?;
@@ -2849,6 +2929,11 @@ impl UnifiedCheckpoint {
                 read_atomic_slice(&mut r, &layer.attn_sink_bias)?;
                 read_atomic_slice(&mut r, &layer.attn_scale)?;
             }
+            if version >= 5 {
+                read_atomic_slice(&mut r, &layer.w_q)?;
+                read_atomic_slice(&mut r, &layer.w_k)?;
+                read_atomic_slice(&mut r, &layer.w_v)?;
+            }
             if include_optim {
                 read_atomic_slice(&mut r, &layer.gate_alpha_sq)?;
                 read_atomic_slice(&mut r, &layer.gate_beta_sq)?;
@@ -2859,6 +2944,11 @@ impl UnifiedCheckpoint {
                     read_atomic_slice(&mut r, &layer.attn_log2_tau_sq)?;
                     read_atomic_slice(&mut r, &layer.attn_sink_bias_sq)?;
                     read_atomic_slice(&mut r, &layer.attn_scale_sq)?;
+                }
+                if version >= 5 {
+                    read_atomic_slice(&mut r, &layer.w_q_sq)?;
+                    read_atomic_slice(&mut r, &layer.w_k_sq)?;
+                    read_atomic_slice(&mut r, &layer.w_v_sq)?;
                 }
             }
             read_atomic_pairs(&mut r, &layer.lut.c_val)?;
