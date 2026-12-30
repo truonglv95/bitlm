@@ -2154,8 +2154,6 @@ impl BitLmUnified {
         let t0 = Instant::now();
         let mut sc = UnifiedScratch::new_with_l1(self.dim, self.n_layers, self.l1_window);
         let mut z = vec![0.0f32; self.dim];
-        let mut z_hist: Vec<Vec<f32>> = Vec::new();
-        let mut tok_hist: Vec<u16> = Vec::new();
 
         let mut fw_ind2: HashMap<u64, Vec<(u16, u32)>> = HashMap::with_capacity(512);
         let mut fw_ind1: HashMap<u16, Vec<(u16, u32)>> = HashMap::with_capacity(512);
@@ -2178,8 +2176,6 @@ impl BitLmUnified {
             let tr = ln.trim();
             if tr.len() < 20 || tr.starts_with('=') {
                 sc.reset_doc();
-                z_hist.clear();
-                tok_hist.clear();
                 fw_ind2.clear();
                 fw_ind1.clear();
                 fw_cache.clear();
@@ -2191,44 +2187,6 @@ impl BitLmUnified {
                 continue;
             }
             n_words += tr.split_whitespace().count();
-            // If v3 `UnifiedCopyReader` is attached, compute line hidden states & reader blend in one pass!
-            if let Some(ref reader) = self.reader {
-                let mut line_z = vec![vec![0.0f32; self.dim]; ids.len() - 1];
-                for i in 0..ids.len() - 1 {
-                    let cur = ids[i];
-                    let t_m1 = if i >= 1 { ids[i - 1] } else { cur };
-                    let t_m2 = if i >= 2 { ids[i - 2] } else { t_m1 };
-                    let _ = self.step_forward(cur, t_m1, t_m2, None, &mut sc, &mut line_z[i]);
-                }
-                let rf = reader.forward_seq(&line_z);
-                for i in 0..ids.len() - 1 {
-                    let nxt = ids[i + 1];
-                    let p_tree = self.tree_log_prob(&line_z[i], nxt).exp() as f64;
-                    let gc = rf.g_copy[i] as f64;
-                    let gs = rf.g_stop[i] as f64;
-                    let cur_len = (i + 1).min(reader.ptr_win);
-                    let mut p_copy = 0.0f64;
-                    for age in 1..cur_len {
-                        if ids[i - age] == nxt {
-                            p_copy += rf.alpha[i][age] as f64;
-                        }
-                    }
-                    let is_nl = if nxt == reader.nl_tok { 1.0 } else { 0.0 };
-                    let pf = ((1.0 - gs) * ((1.0 - gc) * p_tree + gc * p_copy) + gs * is_nl).max(1e-7);
-                    sum_nll += -(pf.ln());
-                    sum_bits += -(pf.log2());
-                    n_toks += 1;
-                    n_bytes += tok.decode(&[nxt]).len();
-                    if !use_fast_weight_cache && (n_toks & 15) == 0 {
-                        let top5 = self.tree_exact_top_k(&line_z[i], 5, 1.0);
-                        if top5.first().map_or(false, |&(t, _)| t == nxt) { top1_ok += 1; }
-                        if top5.iter().any(|&(t, _)| t == nxt) { top5_ok += 1; }
-                        top_checked += 1;
-                    }
-                    if n_bytes >= max_bytes { break; }
-                }
-                continue;
-            }
             for i in 0..ids.len() - 1 {
                 let cur = ids[i];
                 let nxt = ids[i + 1];
@@ -2333,21 +2291,31 @@ impl BitLmUnified {
         let t0 = Instant::now();
         let mut sc = UnifiedScratch::new_with_l1(self.dim, self.n_layers, self.l1_window);
         let mut z = vec![0.0f32; self.dim];
-        let mut z_hist: Vec<Vec<f32>> = Vec::new();
         let mut fw_ind2: HashMap<u64, Vec<(u16, u32)>> = HashMap::new();
         let mut ids = tok.encode(prompt.as_bytes());
         if ids.is_empty() {
             ids.push(b' ' as u16);
         }
-        let is_qa_prompt = prompt.contains("Đáp:");
+        let is_qa_prompt = prompt.contains("Đáp:") || prompt.contains("[MEM]");
+        let use_reader = self.reader.is_some() && is_qa_prompt;
+        let mut reader_kv = if use_reader {
+            self.reader.as_ref().map(crate::zero_wht_reader::ReaderInferState::new)
+        } else {
+            None
+        };
+        let mut last_reader_out: Option<(f32, f32, Vec<(u16, f32)>)> = None;
 
         for i in 0..ids.len() {
             let cur = ids[i];
             let t_m1 = if i >= 1 { ids[i - 1] } else { cur };
             let t_m2 = if i >= 2 { ids[i - 2] } else { t_m1 };
             let _ = self.step_forward(cur, t_m1, t_m2, None, &mut sc, &mut z);
-            if self.reader.is_some() {
-                z_hist.push(z.clone());
+            if let (Some(reader), Some(rkv)) = (&self.reader, &mut reader_kv) {
+                let need_p = i + 1 == ids.len();
+                let ro = reader.step_infer(&z, cur, rkv, need_p);
+                if need_p {
+                    last_reader_out = Some(ro);
+                }
             }
             if use_fw_induction && i >= 2 {
                 let k2 = pair_hash(0x99F2, ids[i - 2] as u64, ids[i - 1] as u64);
@@ -2355,16 +2323,15 @@ impl BitLmUnified {
             }
         }
 
+        let t_gen = Instant::now();
         let mut st = mix64(seed);
         let mut gen_ids: Vec<u16> = Vec::with_capacity(max_new);
         for _ in 0..max_new {
             let n = ids.len();
             let cur = ids[n - 1];
             let t_m1 = if n >= 2 { ids[n - 2] } else { cur };
-            let mut cands = self.tree_exact_top_k(&z, 20, if self.reader.is_some() { 1.0 } else { temp });
-            if let Some(ref reader) = self.reader {
-                let start = z_hist.len().saturating_sub(reader.ptr_win);
-                let (gc, gs, ptr_cands) = reader.predict_last_step(&z_hist[start..], &ids[start..]);
+            let mut cands = self.tree_exact_top_k(&z, 20, if use_reader { 1.0 } else { temp });
+            if let (Some(reader), Some((gc, gs, ptr_cands))) = (&self.reader, last_reader_out.take()) {
                 let base_w = (1.0 - gs) * (1.0 - gc);
                 let ptr_w = (1.0 - gs) * gc;
                 for (_, p) in &mut cands {
@@ -2387,7 +2354,6 @@ impl BitLmUnified {
                         cands.push((reader.nl_tok, base_w * p_tree + gs));
                     }
                 }
-                // Apply temperature sharpening after exact probability blending!
                 if temp < 0.99 {
                     let inv_t = 1.0 / temp.max(0.02);
                     let max_p = cands.iter().map(|c| c.1).fold(1e-12f32, f32::max);
@@ -2450,15 +2416,16 @@ impl BitLmUnified {
             let m1 = if n2 >= 2 { ids[n2 - 2] } else { c2 };
             let m2 = if n2 >= 3 { ids[n2 - 3] } else { m1 };
             let _ = self.step_forward(c2, m1, m2, None, &mut sc, &mut z);
-            if self.reader.is_some() {
-                z_hist.push(z.clone());
+            if let (Some(reader), Some(rkv)) = (&self.reader, &mut reader_kv) {
+                last_reader_out = Some(reader.step_infer(&z, c2, rkv, true));
             }
             if use_fw_induction && n2 >= 3 {
                 let k2 = pair_hash(0x99F2, m2 as u64, m1 as u64);
                 fw_ind2.entry(k2).or_default().push((c2, (n2 as u32) + 16));
             }
         }
-        let dt = t0.elapsed().as_secs_f64().max(1e-6);
+        let _ = t0;
+        let dt = t_gen.elapsed().as_secs_f64().max(1e-6);
         let bytes = tok.decode(&gen_ids);
         let txt = String::from_utf8_lossy(&bytes).replace('\n', " ");
         (txt, gen_ids.len() as f64 / dt)
@@ -2648,7 +2615,7 @@ pub fn run_zero_wht_unified_test(wiki_train: &str, wiki_val: &str, max_threads: 
 // ============================================================================
 
 const UNIFIED_MAGIC: &[u8; 8] = b"BLMUNIF1";
-const UNIFIED_VERSION: u32 = 3;
+const UNIFIED_VERSION: u32 = 4;
 
 fn write_atomic_slice<W: Write>(w: &mut W, slice: &[AtomicF32]) -> io::Result<()> {
     let mut buf = Vec::with_capacity(65_536);
@@ -2914,7 +2881,8 @@ impl UnifiedCheckpoint {
             let mut has_r = [0u8; 1];
             r.read_exact(&mut has_r)?;
             if has_r[0] != 0 {
-                model.reader = Some(crate::zero_wht_reader::UnifiedCopyReader::read_from(&mut r, dim)?);
+                let has_ffn = version >= 4;
+                model.reader = Some(crate::zero_wht_reader::UnifiedCopyReader::read_from(&mut r, dim, has_ffn)?);
             }
         }
 
