@@ -2483,6 +2483,22 @@ fn cmd_zero_wht_l1_test(args: &[String]) {
     );
 }
 
+fn cmd_zero_wht_butterfly_test(args: &[String]) {
+    let mut bench_dir = "data/benchmarks".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bench-dir" => bench_dir = next_arg(args, &mut i, "--bench-dir"),
+            other => {
+                eprintln!("Unknown flag for zero-wht-butterfly-test: {other}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+    bitlm::zero_wht_butterfly::run_zero_wht_butterfly_test(&bench_dir);
+}
+
 fn cmd_unified_train(args: &[String]) {
     let mut data_paths: Vec<String> = Vec::new();
     let mut val_path: Option<String> = Some("data/vi_wiki/val.txt".to_string());
@@ -2615,6 +2631,69 @@ fn cmd_unified_train(args: &[String]) {
     bitlm::zero_wht_unified::run_unified_train(&cfg);
 }
 
+fn cmd_unified_sft(args: &[String]) {
+    let mut load_path = "checkpoints/bitlm_unified_d512_l4_l1w64.unified".to_string();
+    let mut save_path = "checkpoints/bitlm_unified_d512_l4_l1w64_sft_v3.unified".to_string();
+    let mut viquad_train = "data/benchmarks/viquad_train.jsonl".to_string();
+    let mut viquad_val = "data/benchmarks/viquad_validation.jsonl".to_string();
+    let mut replay_corpus: Option<String> = Some("data/clean_vi_corpus/train_clean.txt".to_string());
+    let mut val_lm_path: Option<String> = Some("data/vi_wiki/val.txt".to_string());
+    let mut ptr_win: usize = bitlm::zero_wht_reader::DEFAULT_PTR_WIN;
+    let mut max_train: usize = 6_000;
+    let mut epochs: usize = 6;
+    let mut batch: usize = 16;
+    let mut lr_start: f32 = 0.006;
+    let mut lr_end: f32 = 0.0005;
+    let mut threads: usize = 0;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--load" => load_path = next_arg(args, &mut i, "--load"),
+            "--save" => save_path = next_arg(args, &mut i, "--save"),
+            "--viquad-train" => viquad_train = next_arg(args, &mut i, "--viquad-train"),
+            "--viquad-val" => viquad_val = next_arg(args, &mut i, "--viquad-val"),
+            "--replay" => {
+                let r = next_arg(args, &mut i, "--replay");
+                replay_corpus = if r == "none" || r.is_empty() { None } else { Some(r) };
+            }
+            "--val-lm" => {
+                let v = next_arg(args, &mut i, "--val-lm");
+                val_lm_path = if v == "none" || v.is_empty() { None } else { Some(v) };
+            }
+            "--ptr-win" => ptr_win = next_arg(args, &mut i, "--ptr-win").parse().unwrap_or(160),
+            "--max-train" => max_train = next_arg(args, &mut i, "--max-train").parse().unwrap_or(6_000),
+            "--epochs" => epochs = next_arg(args, &mut i, "--epochs").parse().unwrap_or(6),
+            "--batch" => batch = next_arg(args, &mut i, "--batch").parse().unwrap_or(16),
+            "--lr-start" | "--lr" => lr_start = next_arg(args, &mut i, "--lr-start").parse().unwrap_or(0.006),
+            "--lr-end" => lr_end = next_arg(args, &mut i, "--lr-end").parse().unwrap_or(0.0005),
+            "--threads" => threads = next_arg(args, &mut i, "--threads").parse().unwrap_or(0),
+            other => {
+                eprintln!("Unknown flag for unified-sft: {other}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+
+    let cfg = bitlm::zero_wht_reader::UnifiedSftConfig {
+        load_path,
+        save_path,
+        viquad_train,
+        viquad_val,
+        replay_corpus,
+        val_lm_path,
+        ptr_win,
+        max_train,
+        epochs,
+        batch,
+        lr_start,
+        lr_end,
+        threads: parse_threads(threads),
+    };
+    bitlm::zero_wht_reader::run_unified_sft(&cfg);
+}
+
 fn cmd_unified_chat(args: &[String]) {
     let mut model_path = String::new();
     let mut zero3_path: Option<String> = None;
@@ -2708,8 +2787,10 @@ fn main() {
         "zero-wht-delta-test" => cmd_zero_wht_delta_test(&args[2..]),
         "zero-wht-unified-test" => cmd_zero_wht_unified_test(&args[2..]),
         "zero-wht-l1-test" => cmd_zero_wht_l1_test(&args[2..]),
+        "zero-wht-butterfly-test" => cmd_zero_wht_butterfly_test(&args[2..]),
         "devices" => bitlm::zero_wht_gpu::print_compute_devices(),
         "unified-train" => cmd_unified_train(&args[2..]),
+        "unified-sft" => cmd_unified_sft(&args[2..]),
         "unified-chat" => cmd_unified_chat(&args[2..]),
         "hybrid-chat" => cmd_hybrid_chat(&args[2..]),
         "-h" | "--help" | "help" => print_usage(),

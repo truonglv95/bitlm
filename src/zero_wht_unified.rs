@@ -225,6 +225,7 @@ pub(crate) struct TreeNode {
     pub(crate) init_bias: f32,
 }
 
+#[derive(Clone)]
 pub(crate) struct BinaryOutputTree {
     pub(crate) vocab_size: usize,
     pub(crate) root: u32,
@@ -1728,6 +1729,7 @@ pub(crate) struct BitLmUnified {
     pub(crate) out_w_sq: Vec<AtomicF32>,
     pub(crate) out_b: Vec<AtomicF32>,
     pub(crate) out_b_sq: Vec<AtomicF32>,
+    pub(crate) reader: Option<crate::zero_wht_reader::UnifiedCopyReader>,
 }
 
 pub(crate) struct UnifiedScratch {
@@ -1829,14 +1831,16 @@ impl BitLmUnified {
             out_w_sq,
             out_b,
             out_b_sq,
+            reader: None,
         }
     }
 
-    fn total_params(&self) -> usize {
+    pub(crate) fn total_params(&self) -> usize {
         self.in_emb.len()
             + self.layers.iter().map(|l| l.total_params()).sum::<usize>()
             + self.out_w.len()
             + self.out_b.len()
+            + self.reader.as_ref().map(|r| r.param_count()).unwrap_or(0)
     }
 
     #[inline]
@@ -2140,7 +2144,7 @@ impl BitLmUnified {
         (dt, proc_n as f64 / dt, 100.0 * skip_n as f64 / proc_n.max(1) as f64)
     }
 
-    fn evaluate_unseen(
+    pub(crate) fn evaluate_unseen(
         &self,
         tok: &BpeTokenizer,
         val_text: &str,
@@ -2150,6 +2154,8 @@ impl BitLmUnified {
         let t0 = Instant::now();
         let mut sc = UnifiedScratch::new_with_l1(self.dim, self.n_layers, self.l1_window);
         let mut z = vec![0.0f32; self.dim];
+        let mut z_hist: Vec<Vec<f32>> = Vec::new();
+        let mut tok_hist: Vec<u16> = Vec::new();
 
         let mut fw_ind2: HashMap<u64, Vec<(u16, u32)>> = HashMap::with_capacity(512);
         let mut fw_ind1: HashMap<u16, Vec<(u16, u32)>> = HashMap::with_capacity(512);
@@ -2172,6 +2178,8 @@ impl BitLmUnified {
             let tr = ln.trim();
             if tr.len() < 20 || tr.starts_with('=') {
                 sc.reset_doc();
+                z_hist.clear();
+                tok_hist.clear();
                 fw_ind2.clear();
                 fw_ind1.clear();
                 fw_cache.clear();
@@ -2183,6 +2191,44 @@ impl BitLmUnified {
                 continue;
             }
             n_words += tr.split_whitespace().count();
+            // If v3 `UnifiedCopyReader` is attached, compute line hidden states & reader blend in one pass!
+            if let Some(ref reader) = self.reader {
+                let mut line_z = vec![vec![0.0f32; self.dim]; ids.len() - 1];
+                for i in 0..ids.len() - 1 {
+                    let cur = ids[i];
+                    let t_m1 = if i >= 1 { ids[i - 1] } else { cur };
+                    let t_m2 = if i >= 2 { ids[i - 2] } else { t_m1 };
+                    let _ = self.step_forward(cur, t_m1, t_m2, None, &mut sc, &mut line_z[i]);
+                }
+                let rf = reader.forward_seq(&line_z);
+                for i in 0..ids.len() - 1 {
+                    let nxt = ids[i + 1];
+                    let p_tree = self.tree_log_prob(&line_z[i], nxt).exp() as f64;
+                    let gc = rf.g_copy[i] as f64;
+                    let gs = rf.g_stop[i] as f64;
+                    let cur_len = (i + 1).min(reader.ptr_win);
+                    let mut p_copy = 0.0f64;
+                    for age in 1..cur_len {
+                        if ids[i - age] == nxt {
+                            p_copy += rf.alpha[i][age] as f64;
+                        }
+                    }
+                    let is_nl = if nxt == reader.nl_tok { 1.0 } else { 0.0 };
+                    let pf = ((1.0 - gs) * ((1.0 - gc) * p_tree + gc * p_copy) + gs * is_nl).max(1e-7);
+                    sum_nll += -(pf.ln());
+                    sum_bits += -(pf.log2());
+                    n_toks += 1;
+                    n_bytes += tok.decode(&[nxt]).len();
+                    if !use_fast_weight_cache && (n_toks & 15) == 0 {
+                        let top5 = self.tree_exact_top_k(&line_z[i], 5, 1.0);
+                        if top5.first().map_or(false, |&(t, _)| t == nxt) { top1_ok += 1; }
+                        if top5.iter().any(|&(t, _)| t == nxt) { top5_ok += 1; }
+                        top_checked += 1;
+                    }
+                    if n_bytes >= max_bytes { break; }
+                }
+                continue;
+            }
             for i in 0..ids.len() - 1 {
                 let cur = ids[i];
                 let nxt = ids[i + 1];
@@ -2275,7 +2321,7 @@ impl BitLmUnified {
         (bpb, word_eq_ppl, t1, t5, n_toks as f64 / dt)
     }
 
-    fn generate_text(
+    pub(crate) fn generate_text(
         &self,
         tok: &BpeTokenizer,
         prompt: &str,
@@ -2287,17 +2333,22 @@ impl BitLmUnified {
         let t0 = Instant::now();
         let mut sc = UnifiedScratch::new_with_l1(self.dim, self.n_layers, self.l1_window);
         let mut z = vec![0.0f32; self.dim];
+        let mut z_hist: Vec<Vec<f32>> = Vec::new();
         let mut fw_ind2: HashMap<u64, Vec<(u16, u32)>> = HashMap::new();
         let mut ids = tok.encode(prompt.as_bytes());
         if ids.is_empty() {
             ids.push(b' ' as u16);
         }
+        let is_qa_prompt = prompt.contains("Đáp:");
 
         for i in 0..ids.len() {
             let cur = ids[i];
             let t_m1 = if i >= 1 { ids[i - 1] } else { cur };
             let t_m2 = if i >= 2 { ids[i - 2] } else { t_m1 };
             let _ = self.step_forward(cur, t_m1, t_m2, None, &mut sc, &mut z);
+            if self.reader.is_some() {
+                z_hist.push(z.clone());
+            }
             if use_fw_induction && i >= 2 {
                 let k2 = pair_hash(0x99F2, ids[i - 2] as u64, ids[i - 1] as u64);
                 fw_ind2.entry(k2).or_default().push((cur, (i as u32) + 16));
@@ -2310,7 +2361,41 @@ impl BitLmUnified {
             let n = ids.len();
             let cur = ids[n - 1];
             let t_m1 = if n >= 2 { ids[n - 2] } else { cur };
-            let mut cands = self.tree_exact_top_k(&z, 20, temp);
+            let mut cands = self.tree_exact_top_k(&z, 20, if self.reader.is_some() { 1.0 } else { temp });
+            if let Some(ref reader) = self.reader {
+                let start = z_hist.len().saturating_sub(reader.ptr_win);
+                let (gc, gs, ptr_cands) = reader.predict_last_step(&z_hist[start..], &ids[start..]);
+                let base_w = (1.0 - gs) * (1.0 - gc);
+                let ptr_w = (1.0 - gs) * gc;
+                for (_, p) in &mut cands {
+                    *p *= base_w;
+                }
+                for (tk, pa) in ptr_cands {
+                    let add_m = ptr_w * pa;
+                    if let Some(e) = cands.iter_mut().find(|(id, _)| *id == tk) {
+                        e.1 += add_m;
+                    } else {
+                        let p_tree = self.tree_log_prob(&z, tk).exp();
+                        cands.push((tk, base_w * p_tree + add_m));
+                    }
+                }
+                if gs > 1e-4 {
+                    if let Some(e) = cands.iter_mut().find(|(id, _)| *id == reader.nl_tok) {
+                        e.1 += gs;
+                    } else {
+                        let p_tree = self.tree_log_prob(&z, reader.nl_tok).exp();
+                        cands.push((reader.nl_tok, base_w * p_tree + gs));
+                    }
+                }
+                // Apply temperature sharpening after exact probability blending!
+                if temp < 0.99 {
+                    let inv_t = 1.0 / temp.max(0.02);
+                    let max_p = cands.iter().map(|c| c.1).fold(1e-12f32, f32::max);
+                    for (_, p) in &mut cands {
+                        *p = ((*p / max_p).max(1e-12)).powf(inv_t);
+                    }
+                }
+            }
             if use_fw_induction {
                 let k2 = pair_hash(0x99F2, t_m1 as u64, cur as u64);
                 if let Some(v) = fw_ind2.get(&k2) {
@@ -2329,20 +2414,32 @@ impl BitLmUnified {
             let recent_start = gen_ids.len().saturating_sub(14);
             let mut sum_p = 0.0f32;
             for (tk, p) in &mut cands {
-                let rep = gen_ids[recent_start..].iter().filter(|&&r| r == *tk).count();
-                if rep > 0 {
-                    *p /= 1.0 + (rep as f32) * 2.2;
+                if self.reader.is_none() || !is_qa_prompt {
+                    let rep = gen_ids[recent_start..].iter().filter(|&&r| r == *tk).count();
+                    if rep > 0 {
+                        *p /= 1.0 + (rep as f32) * 2.2;
+                    }
                 }
                 sum_p += *p;
             }
-            st = mix64(st);
-            let u = (((st >> 40) as f32) / ((1u32 << 24) as f32)) * sum_p.max(1e-9);
-            let mut acc = 0.0f32;
-            let mut picked = cands[0].0;
-            for &(tk, p) in &cands {
-                acc += p;
-                if acc >= u {
-                    picked = tk;
+            let picked = if temp <= 0.05 {
+                cands.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|c| c.0).unwrap_or(cands[0].0)
+            } else {
+                st = mix64(st);
+                let u = (((st >> 40) as f32) / ((1u32 << 24) as f32)) * sum_p.max(1e-9);
+                let mut acc = 0.0f32;
+                let mut pk = cands[0].0;
+                for &(tk, p) in &cands {
+                    acc += p;
+                    if acc >= u {
+                        pk = tk;
+                        break;
+                    }
+                }
+                pk
+            };
+            if is_qa_prompt && self.reader.as_ref().map(|r| r.nl_tok) == Some(picked) {
+                if !gen_ids.is_empty() {
                     break;
                 }
             }
@@ -2353,6 +2450,9 @@ impl BitLmUnified {
             let m1 = if n2 >= 2 { ids[n2 - 2] } else { c2 };
             let m2 = if n2 >= 3 { ids[n2 - 3] } else { m1 };
             let _ = self.step_forward(c2, m1, m2, None, &mut sc, &mut z);
+            if self.reader.is_some() {
+                z_hist.push(z.clone());
+            }
             if use_fw_induction && n2 >= 3 {
                 let k2 = pair_hash(0x99F2, m2 as u64, m1 as u64);
                 fw_ind2.entry(k2).or_default().push((c2, (n2 as u32) + 16));
@@ -2548,7 +2648,7 @@ pub fn run_zero_wht_unified_test(wiki_train: &str, wiki_val: &str, max_threads: 
 // ============================================================================
 
 const UNIFIED_MAGIC: &[u8; 8] = b"BLMUNIF1";
-const UNIFIED_VERSION: u32 = 2;
+const UNIFIED_VERSION: u32 = 3;
 
 fn write_atomic_slice<W: Write>(w: &mut W, slice: &[AtomicF32]) -> io::Result<()> {
     let mut buf = Vec::with_capacity(65_536);
@@ -2610,14 +2710,14 @@ pub struct UnifiedCheckpointMeta {
     pub include_optim: bool,
 }
 
-struct UnifiedCheckpoint {
-    model: BitLmUnified,
-    tokenizer: BpeTokenizer,
-    meta: UnifiedCheckpointMeta,
+pub(crate) struct UnifiedCheckpoint {
+    pub(crate) model: BitLmUnified,
+    pub(crate) tokenizer: BpeTokenizer,
+    pub(crate) meta: UnifiedCheckpointMeta,
 }
 
 impl UnifiedCheckpoint {
-    fn save_atomic(&self, path: &Path, include_optim: bool) -> io::Result<u64> {
+    pub(crate) fn save_atomic(&self, path: &Path, include_optim: bool) -> io::Result<u64> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
@@ -2628,9 +2728,10 @@ impl UnifiedCheckpoint {
             let file = File::create(&tmp_path)?;
             let mut w = BufWriter::with_capacity(1 << 20, file);
 
-            // Header
+            // Header (write v2 when no v3 copy-reader is attached for full compatibility!)
+            let ver: u32 = if self.model.reader.is_some() { UNIFIED_VERSION } else { 2 };
             w.write_all(UNIFIED_MAGIC)?;
-            w.write_all(&UNIFIED_VERSION.to_le_bytes())?;
+            w.write_all(&ver.to_le_bytes())?;
             w.write_all(&(self.model.dim as u32).to_le_bytes())?;
             w.write_all(&(self.model.n_layers as u32).to_le_bytes())?;
             w.write_all(&(self.tokenizer.vocab_size as u32).to_le_bytes())?;
@@ -2693,13 +2794,19 @@ impl UnifiedCheckpoint {
                 write_atomic_slice(&mut w, &self.model.out_b_sq)?;
             }
 
+            // Optional v3 0-MatMul `UnifiedCopyReader`
+            if let Some(ref reader) = self.model.reader {
+                w.write_all(&[1u8])?;
+                reader.write_to(&mut w)?;
+            }
+
             w.flush()?;
         }
         fs::rename(&tmp_path, path)?;
         Ok(fs::metadata(path).map(|m| m.len()).unwrap_or(0))
     }
 
-    fn load(path: &Path) -> io::Result<Self> {
+    pub(crate) fn load(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
         let mut r = BufReader::with_capacity(1 << 20, file);
 
@@ -2717,7 +2824,7 @@ impl UnifiedCheckpoint {
 
         r.read_exact(&mut b4)?;
         let version = u32::from_le_bytes(b4);
-        if version != 1 && version != UNIFIED_VERSION {
+        if version < 1 || version > UNIFIED_VERSION {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("Unsupported .unified version: {version}"),
@@ -2757,7 +2864,7 @@ impl UnifiedCheckpoint {
             ));
         }
         let tree = BinaryOutputTree::read_from(&mut r)?;
-        let model = BitLmUnified::new_with_l1(dim, n_layers, l1_window, tree, seed);
+        let mut model = BitLmUnified::new_with_l1(dim, n_layers, l1_window, tree, seed);
 
         read_atomic_slice(&mut r, &model.in_emb)?;
         if include_optim {
@@ -2802,6 +2909,13 @@ impl UnifiedCheckpoint {
         if include_optim {
             read_atomic_slice(&mut r, &model.out_w_sq)?;
             read_atomic_slice(&mut r, &model.out_b_sq)?;
+        }
+        if version >= 3 {
+            let mut has_r = [0u8; 1];
+            r.read_exact(&mut has_r)?;
+            if has_r[0] != 0 {
+                model.reader = Some(crate::zero_wht_reader::UnifiedCopyReader::read_from(&mut r, dim)?);
+            }
         }
 
         Ok(Self {
@@ -3529,10 +3643,11 @@ pub fn run_unified_chat(cfg: &UnifiedChatConfig) {
         t0.elapsed().as_secs_f64()
     );
     println!(
-        "Core: D={} L={} W_L1={} V={} ({:.2}M params) | tokens_seen={:.2}M | best_bpb={:.4} | fw={} | temp={:.2}",
+        "Core: D={} L={} W_L1={} reader={} V={} ({:.2}M params) | tokens_seen={:.2}M | best_bpb={:.4} | fw={} | temp={:.2}",
         ckpt.model.dim,
         ckpt.model.n_layers,
         ckpt.model.l1_window,
+        ckpt.model.reader.as_ref().map(|r| format!("W{}", r.ptr_win)).unwrap_or_else(|| "none".to_string()),
         ckpt.tokenizer.vocab_size,
         ckpt.model.total_params() as f64 / 1e6,
         ckpt.meta.tokens_seen as f64 / 1e6,
