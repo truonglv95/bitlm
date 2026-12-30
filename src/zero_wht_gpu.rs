@@ -945,13 +945,18 @@ mod gpu_impl {
             let mut uniform_stage = vec![0u8; SUBMIT_CHUNKS * UNIFORM_STRIDE];
 
             let mut pos = 0usize;
+            let total_chunks = (n_steps + BPTT_CHUNK - 1) / BPTT_CHUNK;
+            let total_stage_toks = b * n_steps;
+            let mut last_log = Instant::now();
             while pos < n_steps {
                 let mut n_slots = 0usize;
                 let mut slot_pos = pos;
+                let mut last_lr = lr_start;
                 while n_slots < SUBMIT_CHUNKS && slot_pos < n_steps {
                     let frac = slot_pos as f32 / n_steps as f32;
                     let cos_f = 0.5 * (1.0 + (std::f32::consts::PI * frac).cos());
                     let lr = lr_end + (lr_start - lr_end) * cos_f;
+                    last_lr = lr;
                     let c_len = (n_steps - slot_pos).min(BPTT_CHUNK);
                     let gp = GpuParams {
                         dim: self.layout.dim as u32,
@@ -1042,6 +1047,28 @@ mod gpu_impl {
                     }
                 }
                 pos = slot_pos;
+                if pos < n_steps && last_log.elapsed().as_secs_f64() >= 10.0 {
+                    let elapsed = t0.elapsed().as_secs_f64().max(1e-6);
+                    let done_toks = b * pos;
+                    let tps_now = done_toks as f64 / elapsed;
+                    let pct = (done_toks as f64 / total_stage_toks.max(1) as f64) * 100.0;
+                    let eta = (total_stage_toks.saturating_sub(done_toks) as f64) / tps_now.max(1.0);
+                    let cur_chunk = (pos + BPTT_CHUNK - 1) / BPTT_CHUNK;
+                    println!(
+                        "    [GPU Step {:>4}/{:<4}] {:>5.2}M / {:.2}M tok ({:>5.1}%) | lr={:.5} | {:>6.0} tok/s | elapsed={:.0}s | ETA={:.0}s",
+                        cur_chunk,
+                        total_chunks,
+                        done_toks as f64 / 1e6,
+                        total_stage_toks as f64 / 1e6,
+                        pct,
+                        last_lr,
+                        tps_now,
+                        elapsed,
+                        eta
+                    );
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    last_log = Instant::now();
+                }
             }
             self.device.poll(wgpu::Maintain::Wait);
             let dt = t0.elapsed().as_secs_f64().max(1e-6);

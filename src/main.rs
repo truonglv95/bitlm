@@ -2504,6 +2504,7 @@ fn cmd_unified_train(args: &[String]) {
     let mut filter_bot_stubs: bool = true;
     let mut hf_repo: Option<String> = None;
     let mut hf_run = "d512_l4".to_string();
+    let mut hf_push_milestones: Vec<u64> = Vec::new();
     let mut corpus_dir: Option<String> = None;
     let mut device = bitlm::zero_wht_gpu::ComputeDevice::Auto;
     let mut gpu_batch: usize = 128;
@@ -2547,6 +2548,23 @@ fn cmd_unified_train(args: &[String]) {
                 }
             }
             "--hf-run" => hf_run = next_arg(args, &mut i, "--hf-run"),
+            "--hf-push-milestones" => {
+                let raw = next_arg(args, &mut i, "--hf-push-milestones");
+                hf_push_milestones.clear();
+                for part in raw.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    let cleaned = part.trim_end_matches(|c| c == 'M' || c == 'm');
+                    if let Ok(v) = cleaned.parse::<f64>() {
+                        if v > 0.0 {
+                            let toks = if v <= 100_000.0 {
+                                (v * 1_000_000.0).round() as u64
+                            } else {
+                                v.round() as u64
+                            };
+                            hf_push_milestones.push(toks);
+                        }
+                    }
+                }
+            }
             "--corpus-dir" => corpus_dir = Some(next_arg(args, &mut i, "--corpus-dir")),
             "--device" => {
                 let dv = next_arg(args, &mut i, "--device");
@@ -2588,6 +2606,7 @@ fn cmd_unified_train(args: &[String]) {
         filter_bot_stubs,
         hf_repo,
         hf_run,
+        hf_push_milestones,
         corpus_dir,
         device,
         gpu_batch,

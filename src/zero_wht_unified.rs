@@ -2842,6 +2842,7 @@ pub struct UnifiedTrainConfig {
     pub filter_bot_stubs: bool,
     pub hf_repo: Option<String>,
     pub hf_run: String,
+    pub hf_push_milestones: Vec<u64>,
     pub corpus_dir: Option<String>,
     pub device: ComputeDevice,
     pub gpu_batch: usize,
@@ -3163,13 +3164,26 @@ pub fn run_unified_train(cfg: &UnifiedTrainConfig) {
     };
 
     let stage_target = cfg.stage_tokens.max(50_000);
+    let mut milestones: Vec<u64> = cfg.hf_push_milestones.clone();
+    milestones.sort_unstable();
+    milestones.dedup();
     let mut trained_this_run = 0u64;
     let mut stage_idx = 0usize;
+    let mut best_dirty_for_hf = false;
     let mut sft_cursor = (ckpt.meta.data_cursor as usize) % sft_docs.len().max(1);
     let mem_mix = if sft_docs.is_empty() { 0.0 } else { cfg.mem_mix.clamp(0.0, 0.5) };
+    let ms_banner = if milestones.is_empty() {
+        "every-stage".to_string()
+    } else {
+        milestones
+            .iter()
+            .map(|m| format!("{:.0}M", *m as f64 / 1e6))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
 
     println!(
-        "Plan: +{:.2}M tokens (stage={:.2}M) | backend={} | lr={:.5}->{:.5} | wd={:.1e} | skip_thr={:.2} | mem_mix={:.0}% | save={}\n",
+        "Plan: +{:.2}M tokens (stage={:.2}M) | backend={} | lr={:.5}->{:.5} | wd={:.1e} | skip_thr={:.2} | mem_mix={:.0}% | hf_push={} | save={}\n",
         cfg.target_tokens as f64 / 1e6,
         stage_target as f64 / 1e6,
         backend_banner,
@@ -3178,13 +3192,20 @@ pub fn run_unified_train(cfg: &UnifiedTrainConfig) {
         cfg.wd,
         cfg.skip_thr,
         mem_mix * 100.0,
+        ms_banner,
         cfg.save_path
     );
 
     while trained_this_run < cfg.target_tokens {
         stage_idx += 1;
         let remain = cfg.target_tokens - trained_this_run;
-        let this_stage_toks = remain.min(stage_target) as usize;
+        let prev_seen = ckpt.meta.tokens_seen;
+        let mut this_stage_u64 = remain.min(stage_target);
+        // Align stage boundary cleanly onto the next requested HF milestone (e.g. exact 40M, 80M, 100M!)
+        if let Some(&next_ms) = milestones.iter().find(|&&m| m > prev_seen && m < prev_seen + this_stage_u64) {
+            this_stage_u64 = next_ms - prev_seen;
+        }
+        let this_stage_toks = this_stage_u64 as usize;
 
         // Materialize streaming token buffer for this stage from `data_cursor` (plus optional `[MEM]` QA mix!)
         let mut stage_buf: Vec<u16> = Vec::with_capacity(this_stage_toks + 4096);
@@ -3285,6 +3306,7 @@ pub fn run_unified_train(cfg: &UnifiedTrainConfig) {
                 if !star.is_empty() {
                     let best_p = save_p.with_extension("best.unified");
                     let _ = ckpt.save_atomic(&best_p, true);
+                    best_dirty_for_hf = true;
                 }
                 let (sample, gen_tps) = ckpt.model.generate_text(
                     &ckpt.tokenizer,
@@ -3302,14 +3324,44 @@ pub fn run_unified_train(cfg: &UnifiedTrainConfig) {
                     sample
                 );
                 if let Some(ref repo) = cfg.hf_repo {
-                    let _ = sync_unified_hf(
-                        "push",
-                        repo,
-                        &cfg.save_path,
-                        &cfg.hf_run,
-                        cfg.corpus_dir.as_deref(),
-                        !star.is_empty(),
-                    );
+                    let is_final = trained_this_run >= cfg.target_tokens;
+                    let hit_ms = milestones
+                        .iter()
+                        .copied()
+                        .find(|&m| prev_seen < m && ckpt.meta.tokens_seen >= m);
+                    let should_push = milestones.is_empty() || hit_ms.is_some() || is_final;
+                    if should_push {
+                        if let Some(m) = hit_ms {
+                            println!(
+                                "  [HF-SYNC] Reached milestone {:.0}M (seen={:.2}M) -> pushing to {repo}/{} ...",
+                                m as f64 / 1e6,
+                                ckpt.meta.tokens_seen as f64 / 1e6,
+                                cfg.hf_run
+                            );
+                        } else if !milestones.is_empty() && is_final {
+                            println!(
+                                "  [HF-SYNC] Final stage (seen={:.2}M) -> pushing to {repo}/{} ...",
+                                ckpt.meta.tokens_seen as f64 / 1e6,
+                                cfg.hf_run
+                            );
+                        }
+                        if sync_unified_hf(
+                            "push",
+                            repo,
+                            &cfg.save_path,
+                            &cfg.hf_run,
+                            cfg.corpus_dir.as_deref(),
+                            best_dirty_for_hf || !star.is_empty(),
+                        ) {
+                            best_dirty_for_hf = false;
+                        }
+                    } else if let Some(&next_ms) = milestones.iter().find(|&&m| m > ckpt.meta.tokens_seen) {
+                        println!(
+                            "  [HF-SYNC] Local checkpoint updated; next HF push at {:.0}M (current seen={:.2}M)",
+                            next_ms as f64 / 1e6,
+                            ckpt.meta.tokens_seen as f64 / 1e6
+                        );
+                    }
                 }
             }
             Err(e) => eprintln!("  [ERROR] Failed to save checkpoint {}: {e}", cfg.save_path),
