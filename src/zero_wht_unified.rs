@@ -2369,6 +2369,12 @@ impl BitLmUnified {
             ids.push(b' ' as u16);
         }
         let is_qa_prompt = prompt.contains("Đáp:") || prompt.contains("[MEM]");
+        let qa_start_step = prompt.trim_end().ends_with("Đáp:");
+        let qa_spans = if is_qa_prompt {
+            crate::zero_wht_reader::locate_qa_spans(tok, prompt, &ids)
+        } else {
+            None
+        };
         let use_reader = self.reader.is_some() && is_qa_prompt;
         let mut reader_kv = if use_reader {
             self.reader.as_ref().map(crate::zero_wht_reader::ReaderInferState::new)
@@ -2384,7 +2390,7 @@ impl BitLmUnified {
             let _ = self.step_forward(cur, t_m1, t_m2, None, &mut sc, &mut z);
             if let (Some(reader), Some(rkv)) = (&self.reader, &mut reader_kv) {
                 let need_p = i + 1 == ids.len();
-                let ro = reader.step_infer(&z, cur, rkv, need_p);
+                let ro = reader.step_infer(&z, cur, rkv, need_p, need_p && qa_start_step, if need_p { qa_spans } else { None });
                 if need_p {
                     last_reader_out = Some(ro);
                 }
@@ -2489,7 +2495,7 @@ impl BitLmUnified {
             let m2 = if n2 >= 3 { ids[n2 - 3] } else { m1 };
             let _ = self.step_forward(c2, m1, m2, None, &mut sc, &mut z);
             if let (Some(reader), Some(rkv)) = (&self.reader, &mut reader_kv) {
-                last_reader_out = Some(reader.step_infer(&z, c2, rkv, true));
+                last_reader_out = Some(reader.step_infer(&z, c2, rkv, true, false, None));
             }
             if use_fw_induction && n2 >= 3 {
                 let k2 = pair_hash(0x99F2, m2 as u64, m1 as u64);
@@ -2687,7 +2693,7 @@ pub fn run_zero_wht_unified_test(wiki_train: &str, wiki_val: &str, max_threads: 
 // ============================================================================
 
 const UNIFIED_MAGIC: &[u8; 8] = b"BLMUNIF1";
-const UNIFIED_VERSION: u32 = 5;
+const UNIFIED_VERSION: u32 = 6;
 
 fn write_atomic_slice<W: Write>(w: &mut W, slice: &[AtomicF32]) -> io::Result<()> {
     let mut buf = Vec::with_capacity(65_536);
@@ -2767,8 +2773,10 @@ impl UnifiedCheckpoint {
             let file = File::create(&tmp_path)?;
             let mut w = BufWriter::with_capacity(1 << 20, file);
 
-            // Header (always write v5 with learnable `w_q, w_k, w_v` + optional `UnifiedCopyReader`!)
-            let ver: u32 = UNIFIED_VERSION;
+            // Header (write v5 for pure backbones / v5 readers so Windows RTX 4060 v5 binary stays compatible;
+            // write v6 when Query-First / Split-Pointer / custom FFN reader flags are set!)
+            let write_v6 = self.model.reader.as_ref().map(|r| r.needs_v6()).unwrap_or(false);
+            let ver: u32 = if write_v6 { UNIFIED_VERSION } else { 5 };
             w.write_all(UNIFIED_MAGIC)?;
             w.write_all(&ver.to_le_bytes())?;
             w.write_all(&(self.model.dim as u32).to_le_bytes())?;
@@ -2839,10 +2847,10 @@ impl UnifiedCheckpoint {
                 write_atomic_slice(&mut w, &self.model.out_b_sq)?;
             }
 
-            // Optional v3/v4/v5 0-MatMul `UnifiedCopyReader`
+            // Optional v3–v6 0-MatMul `UnifiedCopyReader`
             if let Some(ref reader) = self.model.reader {
                 w.write_all(&[1u8])?;
-                reader.write_to(&mut w)?;
+                reader.write_to(&mut w, write_v6)?;
             } else {
                 w.write_all(&[0u8])?;
             }
@@ -2971,8 +2979,7 @@ impl UnifiedCheckpoint {
             let mut has_r = [0u8; 1];
             r.read_exact(&mut has_r)?;
             if has_r[0] != 0 {
-                let has_ffn = version >= 4;
-                model.reader = Some(crate::zero_wht_reader::UnifiedCopyReader::read_from(&mut r, dim, has_ffn)?);
+                model.reader = Some(crate::zero_wht_reader::UnifiedCopyReader::read_from(&mut r, dim, version)?);
             }
         }
 
@@ -3705,7 +3712,13 @@ pub fn run_unified_chat(cfg: &UnifiedChatConfig) {
         ckpt.model.dim,
         ckpt.model.n_layers,
         ckpt.model.l1_window,
-        ckpt.model.reader.as_ref().map(|r| format!("W{}", r.ptr_win)).unwrap_or_else(|| "none".to_string()),
+        ckpt.model.reader.as_ref().map(|r| format!(
+            "W{}{}{}{}",
+            r.ptr_win,
+            if r.query_first { ",qf" } else { "" },
+            if r.split_ptr { ",split" } else { "" },
+            if r.use_qc_ptr { ",qc" } else { "" }
+        )).unwrap_or_else(|| "none".to_string()),
         ckpt.tokenizer.vocab_size,
         ckpt.model.total_params() as f64 / 1e6,
         ckpt.meta.tokens_seen as f64 / 1e6,
@@ -3746,12 +3759,13 @@ pub fn run_unified_chat(cfg: &UnifiedChatConfig) {
         }
         let ret_ms = tm.elapsed().as_secs_f64() * 1e3;
 
+        let query_first = ckpt.model.reader.as_ref().map(|r| r.query_first).unwrap_or(false);
         let prompt = if raw_override {
             q.to_string()
         } else if mem_facts.is_empty() {
             format!("Hỏi: {q}\nĐáp:")
         } else {
-            format!("[MEM] {} [/MEM]\nHỏi: {q}\nĐáp:", mem_facts.join(" "))
+            crate::zero_wht_reader::format_qa_prompt(&mem_facts.join(" "), q, query_first)
         };
         if !mem_facts.is_empty() {
             println!("  [MEM ({:.2} ms, 0 MatMul)]: {}", ret_ms, mem_facts.join(" | "));

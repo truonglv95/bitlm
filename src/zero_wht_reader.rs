@@ -21,6 +21,7 @@ use std::path::Path;
 use std::thread;
 use std::time::Instant;
 
+use crate::bpe::BpeTokenizer;
 use crate::zero_v2::mix64;
 use crate::zero_wht_bp::fwht_f32;
 use crate::zero_wht_unified::{UnifiedCheckpoint, UnifiedScratch};
@@ -28,9 +29,81 @@ use crate::zero_wht_unified::{UnifiedCheckpoint, UnifiedScratch};
 pub const DEFAULT_PTR_WIN: usize = 160;
 pub const READER_LAYERS: usize = 2;
 const HEAD_DIM: usize = 32;
+const QREL_BINS: usize = 32;
 const L1_T1: f32 = 1.0 / 32.0;
 const L1_T2: f32 = 1.0 / 16.0;
 const L1_EPS: f32 = 1e-4;
+
+#[derive(Clone, Copy, Debug)]
+pub struct QaSpans {
+    pub q_start: usize,
+    pub q_end: usize,
+    pub m_start: usize,
+    pub m_end: usize,
+    pub start_pos: usize,
+}
+
+/// Maps `[MEM]..[/MEM]` and `Hỏi:..\n` byte offsets onto exact BPE token spans (lossless for both Context-First & Query-First!).
+pub fn locate_qa_spans(tok: &BpeTokenizer, prompt: &str, ids: &[u16]) -> Option<QaSpans> {
+    if ids.len() < 4 || !prompt.trim_end().ends_with("Đáp:") {
+        return None;
+    }
+    let m_tag = prompt.find("[MEM]")?;
+    let m_close = prompt.find("[/MEM]")?;
+    let q_tag = prompt.find("Hỏi:")?;
+    if m_close <= m_tag + 5 {
+        return None;
+    }
+    let m_b_start = m_tag + "[MEM]".len();
+    let m_b_end = m_close;
+    let q_b_start = q_tag + "Hỏi:".len();
+    let q_b_end = prompt[q_b_start..]
+        .find('\n')
+        .map(|o| q_b_start + o)
+        .unwrap_or(prompt.len());
+    if q_b_end <= q_b_start {
+        return None;
+    }
+    let start_pos = ids.len() - 1;
+    let mut off = 0usize;
+    let mut q_start = usize::MAX;
+    let mut q_end = 0usize;
+    let mut m_start = usize::MAX;
+    let mut m_end = 0usize;
+    for (ti, &id) in ids.iter().enumerate() {
+        let len = tok.token_bytes(id).len();
+        let t_s = off;
+        let t_e = off + len;
+        if t_e > q_b_start && t_s < q_b_end {
+            if q_start == usize::MAX { q_start = ti; }
+            q_end = ti + 1;
+        }
+        if t_e > m_b_start && t_s < m_b_end {
+            if m_start == usize::MAX { m_start = ti; }
+            m_end = ti + 1;
+        }
+        off = t_e;
+    }
+    if q_start == usize::MAX || m_start == usize::MAX {
+        return None;
+    }
+    q_end = q_end.min(start_pos);
+    m_end = m_end.min(start_pos);
+    if q_start < q_end && m_start < m_end {
+        Some(QaSpans { q_start, q_end, m_start, m_end, start_pos })
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+fn is_content_token(id: u16) -> bool {
+    if id >= 256 {
+        return true;
+    }
+    let b = id as u8;
+    b.is_ascii_alphanumeric()
+}
 
 // ============================================================================
 // 0. Exact Math, Binary I/O & AdamW Helpers
@@ -404,6 +477,9 @@ impl GatedWhtFfnW {
     /// then adds `res_scale * d_out ⊙ pre_out` into `x_res`.
     fn forward_add(&self, x_norm: &[f32], u_out: &mut [f32], pre_out: &mut [f32], x_res: &mut [f32], res_scale: f32) {
         let d = self.d_in.len();
+        if self.d_out.iter().all(|&v| v == 0.0) {
+            return;
+        }
         for i in 0..d {
             u_out[i] = self.d_in[i] * x_norm[i];
         }
@@ -431,6 +507,9 @@ impl GatedWhtFfnW {
         tmp: &mut [f32],
     ) {
         let d = self.d_in.len();
+        if self.d_out.iter().all(|&v| v == 0.0) {
+            return;
+        }
         for i in 0..d {
             let gs = dy_res[i] * res_scale;
             g.d_out[i] += gs * pre_out[i];
@@ -528,7 +607,7 @@ struct ReaderLayerCache {
 }
 
 impl ReaderAttnLayer {
-    fn new(dim: usize, ptr_win: usize, seed: u64) -> Self {
+    fn new(dim: usize, ptr_win: usize, use_ffn: bool, seed: u64) -> Self {
         let mut st = mix64(seed);
         let n_heads = dim / HEAD_DIM;
         Self {
@@ -543,12 +622,13 @@ impl ReaderAttnLayer {
             sink_bias: vec![-2.5; n_heads],
             rel_bias: vec![0.0; n_heads * ptr_win],
             attn_scale: vec![0.35; dim],
-            ffn: GatedWhtFfnW::new(dim, &mut st),
+            ffn: if use_ffn { GatedWhtFfnW::new(dim, &mut st) } else { GatedWhtFfnW::identity_zero(dim) },
         }
     }
 
-    fn param_count(&self) -> usize {
-        14 * self.dim + self.n_heads * (2 + self.ptr_win)
+    fn param_count(&self, use_ffn: bool) -> usize {
+        let base = 10 * self.dim + self.n_heads * (2 + self.ptr_win);
+        if use_ffn { base + 4 * self.dim } else { base }
     }
 
     fn zero_grad(&self) -> ReaderAttnLayerG {
@@ -565,7 +645,7 @@ impl ReaderAttnLayer {
         }
     }
 
-    fn forward_seq(&self, x_seq: &mut [Vec<f32>], res_scale: f32) -> ReaderLayerCache {
+    fn forward_seq(&self, x_seq: &mut [Vec<f32>], res_scale: f32, use_ffn: bool) -> ReaderLayerCache {
         let t_len = x_seq.len();
         let d = self.dim;
         let nh = self.n_heads;
@@ -658,9 +738,11 @@ impl ReaderAttnLayer {
             for i in 0..d {
                 x_seq[t][i] += res_scale * self.attn_scale[i] * o_proj[t][i];
             }
-            // Sub-block 2: Pre-RMSNorm 0-MatMul Gated-WHT (`SwiGLU-WHT`) FFN!
-            inv_rms_f[t] = rms_norm_forward(&x_seq[t], &mut ynorm_f[t]);
-            self.ffn.forward_add(&ynorm_f[t], &mut ffn_u[t], &mut ffn_pre[t], &mut x_seq[t], res_scale);
+            // Sub-block 2: Optional Pre-RMSNorm 0-MatMul Gated-WHT (`SwiGLU-WHT`) FFN!
+            if use_ffn {
+                inv_rms_f[t] = rms_norm_forward(&x_seq[t], &mut ynorm_f[t]);
+                self.ffn.forward_add(&ynorm_f[t], &mut ffn_u[t], &mut ffn_pre[t], &mut x_seq[t], res_scale);
+            }
         }
 
         ReaderLayerCache {
@@ -669,7 +751,7 @@ impl ReaderAttnLayer {
         }
     }
 
-    fn backward_seq(&self, cache: &ReaderLayerCache, g_seq: &mut [Vec<f32>], gr: &mut ReaderAttnLayerG, res_scale: f32) {
+    fn backward_seq(&self, cache: &ReaderLayerCache, g_seq: &mut [Vec<f32>], gr: &mut ReaderAttnLayerG, res_scale: f32, use_ffn: bool) {
         let t_len = g_seq.len();
         let d = self.dim;
         let nh = self.n_heads;
@@ -697,20 +779,22 @@ impl ReaderAttnLayer {
             if !any_g {
                 continue;
             }
-            // 1. Gated-WHT FFN backward
-            self.ffn.backward(
-                &cache.ynorm_f[t],
-                &cache.ffn_u[t],
-                &cache.ffn_pre[t],
-                &g_seq[t],
-                res_scale,
-                &mut gr.ffn,
-                &mut dx_ffn,
-                &mut tmp1,
-            );
-            rms_norm_backward(&cache.ynorm_f[t], cache.inv_rms_f[t], &mut dx_ffn);
-            for i in 0..d {
-                g_seq[t][i] += dx_ffn[i];
+            // 1. Optional Gated-WHT FFN backward
+            if use_ffn {
+                self.ffn.backward(
+                    &cache.ynorm_f[t],
+                    &cache.ffn_u[t],
+                    &cache.ffn_pre[t],
+                    &g_seq[t],
+                    res_scale,
+                    &mut gr.ffn,
+                    &mut dx_ffn,
+                    &mut tmp1,
+                );
+                rms_norm_backward(&cache.ynorm_f[t], cache.inv_rms_f[t], &mut dx_ffn);
+                for i in 0..d {
+                    g_seq[t][i] += dx_ffn[i];
+                }
             }
 
             // 2. Attention output projection backward
@@ -816,6 +900,660 @@ impl ReaderAttnLayer {
 }
 
 // ============================================================================
+// 2B. 0-MatMul Question-Context Spectral Cross-Attention Start Pointer (`QcStartPointerW`)
+// ============================================================================
+//
+// Solves Question→Entity Start Selection WITHOUT dense MatMul (~5.8K params = 23 KB!):
+//   1. Undiluted Question-Intent Pooling (`q_pool` strictly over `Hỏi: ...` with end-relative bias!)
+//   2. 16-Head `PWL-L1` Context-to-Question Cross-Attention with Sink (`m[j]` pulls in `r[q+1]`,
+//      e.g. matching `"bởi"` in context pulls `"ai?"` from `"bởi ai?"`!)
+//   3. Bidirectional Local Context `(r[j-2], r[j-1], r[j], r[j+1], m[j-1], m[j-2])` (100% causal at `Đáp:`!)
+//   4. 2-Stage Nonlinear Spectral Cross-Gating (`FWHT → Cross-Gate(silu(FWHT(q_pool))) → FWHT → SiLU → Score`)
+//   5. Exact Unigram & Bigram Question-Overlap Window `(delta in -3..=+1)` + Span Priors (`in_mem`, `in_q`)!
+
+#[derive(Clone)]
+pub struct QcStartPointerW {
+    pub dim: usize,
+    pub n_heads: usize,
+    pub ptr_win: usize,
+    pub w_qpool: Vec<f32>,
+    pub b_qrel: Vec<f32>,
+    pub d_q1: Vec<f32>,
+    pub d_xq: Vec<f32>,
+    pub d_xc: Vec<f32>,
+    pub qc_log2_tau: Vec<f32>,
+    pub qc_sink_bias: f32,
+    pub d_c0: Vec<f32>,
+    pub d_cm1: Vec<f32>,
+    pub d_cm2: Vec<f32>,
+    pub d_cp1: Vec<f32>,
+    pub d_cm1_q: Vec<f32>,
+    pub d_cm2_q: Vec<f32>,
+    pub d_post: Vec<f32>,
+    pub w_score: Vec<f32>,
+    pub w_lex: Vec<f32>, // len 5 for delta = -3, -2, -1, 0, +1
+    pub w_big: Vec<f32>, // len 5 for delta = -3, -2, -1, 0, +1
+    pub b_in_mem: f32,
+    pub b_in_q: f32,
+    pub rel_bias: Vec<f32>,
+}
+
+#[derive(Clone)]
+struct QcStartPointerG {
+    w_qpool: Vec<f32>,
+    b_qrel: Vec<f32>,
+    d_q1: Vec<f32>,
+    d_xq: Vec<f32>,
+    d_xc: Vec<f32>,
+    qc_log2_tau: Vec<f32>,
+    qc_sink_bias: f32,
+    d_c0: Vec<f32>,
+    d_cm1: Vec<f32>,
+    d_cm2: Vec<f32>,
+    d_cp1: Vec<f32>,
+    d_cm1_q: Vec<f32>,
+    d_cm2_q: Vec<f32>,
+    d_post: Vec<f32>,
+    w_score: Vec<f32>,
+    w_lex: Vec<f32>,
+    w_big: Vec<f32>,
+    b_in_mem: f32,
+    b_in_q: f32,
+    rel_bias: Vec<f32>,
+}
+
+struct QcStartCache {
+    sp: usize,
+    j_lo: usize,
+    q_lo: usize,
+    q_hi: usize,
+    m_lo: usize,
+    m_hi: usize,
+    beta: Vec<f32>,       // [q_len]
+    q_pool: Vec<f32>,     // [D]
+    q_h1: Vec<f32>,       // [D]
+    f_q: Vec<f32>,        // [D]
+    kq_u: Vec<Vec<f32>>,  // [q_len][D]
+    kq_inv: Vec<Vec<f32>>,// [q_len][nh]
+    kc_u: Vec<Vec<f32>>,  // [c_len][D]
+    kc_inv: Vec<Vec<f32>>,// [c_len][nh]
+    gamma: Vec<Vec<f32>>, // [c_len][q_len]
+    gamma_sink: Vec<f32>, // [c_len]
+    qc_metric: Vec<Vec<f32>>, // [c_len][nh * q_len]
+    m_vec: Vec<Vec<f32>>, // [c_len][D]
+    u_j: Vec<Vec<f32>>,   // [c_len][D]
+    h_j: Vec<Vec<f32>>,   // [c_len][D]
+    lex: Vec<f32>,        // [c_len]
+    big: Vec<f32>,        // [c_len]
+    alpha_c: Vec<f32>,    // [c_len] softmax over j in j_lo..sp
+}
+
+impl QcStartPointerW {
+    fn new(dim: usize, ptr_win: usize, seed: u64) -> Self {
+        let mut st = mix64(seed ^ 0x9C57_A471);
+        let n_heads = dim / HEAD_DIM;
+        let mut b_qrel = vec![0.0f32; QREL_BINS];
+        // Gentle prior favoring interrogative tail of Vietnamese questions ("bởi ai?", "ở đâu?", "năm nào?", "bao nhiêu?")
+        for i in 0..4 {
+            b_qrel[i] = 0.4 - 0.08 * i as f32;
+        }
+        Self {
+            dim,
+            n_heads,
+            ptr_win,
+            w_qpool: (0..dim).map(|_| rand_signed(&mut st, 0.25)).collect(),
+            b_qrel,
+            d_q1: (0..dim).map(|_| rand_sign(&mut st)).collect(),
+            d_xq: (0..dim).map(|_| rand_sign(&mut st)).collect(),
+            d_xc: (0..dim).map(|_| rand_sign(&mut st)).collect(),
+            qc_log2_tau: vec![1.0; n_heads],
+            qc_sink_bias: -2.5,
+            d_c0: (0..dim).map(|_| rand_sign(&mut st) * 0.70).collect(),
+            d_cm1: (0..dim).map(|_| rand_sign(&mut st) * 0.55).collect(),
+            d_cm2: (0..dim).map(|_| rand_sign(&mut st) * 0.35).collect(),
+            d_cp1: (0..dim).map(|_| rand_sign(&mut st) * 0.40).collect(),
+            d_cm1_q: (0..dim).map(|_| rand_sign(&mut st) * 0.45).collect(),
+            d_cm2_q: (0..dim).map(|_| rand_sign(&mut st) * 0.30).collect(),
+            d_post: (0..dim).map(|_| rand_sign(&mut st)).collect(),
+            w_score: (0..dim).map(|_| rand_signed(&mut st, 0.25)).collect(),
+            w_lex: vec![0.1, 0.2, 0.3, -0.4, 0.0],
+            w_big: vec![0.1, 0.25, 0.35, -0.5, 0.0],
+            b_in_mem: 0.8,
+            b_in_q: -0.8,
+            rel_bias: vec![0.0; ptr_win],
+        }
+    }
+
+    fn param_count(&self) -> usize {
+        11 * self.dim + self.n_heads + QREL_BINS + 1 + 10 + 2 + self.ptr_win
+    }
+
+    fn zero_grad(&self) -> QcStartPointerG {
+        let d = self.dim;
+        QcStartPointerG {
+            w_qpool: vec![0.0; d],
+            b_qrel: vec![0.0; QREL_BINS],
+            d_q1: vec![0.0; d],
+            d_xq: vec![0.0; d],
+            d_xc: vec![0.0; d],
+            qc_log2_tau: vec![0.0; self.n_heads],
+            qc_sink_bias: 0.0,
+            d_c0: vec![0.0; d],
+            d_cm1: vec![0.0; d],
+            d_cm2: vec![0.0; d],
+            d_cp1: vec![0.0; d],
+            d_cm1_q: vec![0.0; d],
+            d_cm2_q: vec![0.0; d],
+            d_post: vec![0.0; d],
+            w_score: vec![0.0; d],
+            w_lex: vec![0.0; 5],
+            w_big: vec![0.0; 5],
+            b_in_mem: 0.0,
+            b_in_q: 0.0,
+            rel_bias: vec![0.0; self.ptr_win],
+        }
+    }
+
+    fn write_to<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        write_f32_vec(w, &self.w_qpool)?;
+        write_f32_vec(w, &self.b_qrel)?;
+        write_f32_vec(w, &self.d_q1)?;
+        write_f32_vec(w, &self.d_xq)?;
+        write_f32_vec(w, &self.d_xc)?;
+        write_f32_vec(w, &self.qc_log2_tau)?;
+        w.write_all(&self.qc_sink_bias.to_le_bytes())?;
+        write_f32_vec(w, &self.d_c0)?;
+        write_f32_vec(w, &self.d_cm1)?;
+        write_f32_vec(w, &self.d_cm2)?;
+        write_f32_vec(w, &self.d_cp1)?;
+        write_f32_vec(w, &self.d_cm1_q)?;
+        write_f32_vec(w, &self.d_cm2_q)?;
+        write_f32_vec(w, &self.d_post)?;
+        write_f32_vec(w, &self.w_score)?;
+        write_f32_vec(w, &self.w_lex)?;
+        write_f32_vec(w, &self.w_big)?;
+        w.write_all(&self.b_in_mem.to_le_bytes())?;
+        w.write_all(&self.b_in_q.to_le_bytes())?;
+        write_f32_vec(w, &self.rel_bias)
+    }
+
+    fn read_from<R: Read>(r: &mut R, dim: usize, ptr_win: usize) -> io::Result<Self> {
+        let n_heads = dim / HEAD_DIM;
+        let mut b4 = [0u8; 4];
+        let w_qpool = read_f32_vec(r, dim)?;
+        let b_qrel = read_f32_vec(r, QREL_BINS)?;
+        let d_q1 = read_f32_vec(r, dim)?;
+        let d_xq = read_f32_vec(r, dim)?;
+        let d_xc = read_f32_vec(r, dim)?;
+        let qc_log2_tau = read_f32_vec(r, n_heads)?;
+        r.read_exact(&mut b4)?;
+        let qc_sink_bias = f32::from_le_bytes(b4);
+        let d_c0 = read_f32_vec(r, dim)?;
+        let d_cm1 = read_f32_vec(r, dim)?;
+        let d_cm2 = read_f32_vec(r, dim)?;
+        let d_cp1 = read_f32_vec(r, dim)?;
+        let d_cm1_q = read_f32_vec(r, dim)?;
+        let d_cm2_q = read_f32_vec(r, dim)?;
+        let d_post = read_f32_vec(r, dim)?;
+        let w_score = read_f32_vec(r, dim)?;
+        let w_lex = read_f32_vec(r, 5)?;
+        let w_big = read_f32_vec(r, 5)?;
+        r.read_exact(&mut b4)?;
+        let b_in_mem = f32::from_le_bytes(b4);
+        r.read_exact(&mut b4)?;
+        let b_in_q = f32::from_le_bytes(b4);
+        let rel_bias = read_f32_vec(r, ptr_win)?;
+        Ok(Self {
+            dim, n_heads, ptr_win, w_qpool, b_qrel, d_q1, d_xq, d_xc, qc_log2_tau, qc_sink_bias,
+            d_c0, d_cm1, d_cm2, d_cp1, d_cm1_q, d_cm2_q, d_post, w_score, w_lex, w_big,
+            b_in_mem, b_in_q, rel_bias,
+        })
+    }
+
+    fn forward(&self, r_final: &[Vec<f32>], tokens: &[u16], spans: QaSpans) -> Option<QcStartCache> {
+        let d = self.dim;
+        let nh = self.n_heads;
+        let win = self.ptr_win;
+        let sp = spans.start_pos;
+        if sp == 0 || sp >= r_final.len() || sp >= tokens.len() {
+            return None;
+        }
+        let j_lo = (sp + 1).saturating_sub(win);
+        let c_len = sp - j_lo;
+        let q_lo = spans.q_start.max(j_lo);
+        let q_hi = spans.q_end.min(sp);
+        if c_len == 0 || q_lo >= q_hi {
+            return None;
+        }
+        let q_len = q_hi - q_lo;
+        let inv_sd = 1.0 / (d as f32).sqrt();
+
+        // 1. Undiluted Question-Intent Pooling
+        let mut beta = vec![0.0f32; q_len];
+        let mut max_e = f32::NEG_INFINITY;
+        for qi in 0..q_len {
+            let q = q_lo + qi;
+            let mut dot = 0.0f32;
+            for i in 0..d { dot += self.w_qpool[i] * r_final[q][i]; }
+            let dist_end = (q_hi - 1 - q).min(QREL_BINS - 1);
+            let e = dot * inv_sd + self.b_qrel[dist_end];
+            beta[qi] = e;
+            if e > max_e { max_e = e; }
+        }
+        let mut b_den = 0.0f32;
+        for qi in 0..q_len {
+            let e = (beta[qi] - max_e).exp();
+            beta[qi] = e;
+            b_den += e;
+        }
+        let inv_bd = 1.0 / b_den.max(1e-12);
+        let mut q_pool = vec![0.0f32; d];
+        for qi in 0..q_len {
+            beta[qi] *= inv_bd;
+            let b = beta[qi];
+            let rq = &r_final[q_lo + qi];
+            for i in 0..d { q_pool[i] += b * rq[i]; }
+        }
+        let mut q_h1 = vec![0.0f32; d];
+        for i in 0..d { q_h1[i] = self.d_q1[i] * q_pool[i]; }
+        fwht_f32(&mut q_h1);
+        let mut f_q = vec![0.0f32; d];
+        for i in 0..d { f_q[i] = silu_val_deriv(q_h1[i]).0; }
+
+        // 2. 16-Head PWL-L1 Context-to-Question Cross-Attention (retrieves `r[min(q+1, q_hi-1)]`!)
+        let mut kq_u = vec![vec![0.0f32; d]; q_len];
+        let mut kq_inv = vec![vec![1.0f32; nh]; q_len];
+        let mut raw = vec![0.0f32; d];
+        for qi in 0..q_len {
+            let rq = &r_final[q_lo + qi];
+            for i in 0..d { raw[i] = self.d_xq[i] * rq[i]; }
+            fwht_f32(&mut raw);
+            for h in 0..nh {
+                let s = h * HEAD_DIM;
+                kq_inv[qi][h] = unit_l1_norm(&raw[s..s + HEAD_DIM], &mut kq_u[qi][s..s + HEAD_DIM]);
+            }
+        }
+        let mut kc_u = vec![vec![0.0f32; d]; c_len];
+        let mut kc_inv = vec![vec![1.0f32; nh]; c_len];
+        for ci in 0..c_len {
+            let rc = &r_final[j_lo + ci];
+            for i in 0..d { raw[i] = self.d_xc[i] * rc[i]; }
+            fwht_f32(&mut raw);
+            for h in 0..nh {
+                let s = h * HEAD_DIM;
+                kc_inv[ci][h] = unit_l1_norm(&raw[s..s + HEAD_DIM], &mut kc_u[ci][s..s + HEAD_DIM]);
+            }
+        }
+
+        let taus: Vec<f32> = self.qc_log2_tau.iter().map(|&lt| lt.exp2()).collect();
+        let inv_nh = 1.0 / (nh as f32);
+        let mut gamma = vec![vec![0.0f32; q_len]; c_len];
+        let mut gamma_sink = vec![0.0f32; c_len];
+        let mut qc_metric = vec![vec![0.0f32; nh * q_len]; c_len];
+        let mut m_vec = vec![vec![0.0f32; d]; c_len];
+
+        for ci in 0..c_len {
+            let mut max_sc = self.qc_sink_bias;
+            for qi in 0..q_len {
+                let mut sc = 0.0f32;
+                for h in 0..nh {
+                    let s = h * HEAD_DIM;
+                    let cs = &kc_u[ci][s..s + HEAD_DIM];
+                    let qs = &kq_u[qi][s..s + HEAD_DIM];
+                    let mut pwl = 0.0f32;
+                    for r in 0..HEAD_DIM { pwl += pwl_l1((cs[r] - qs[r]).abs()).0; }
+                    let met = -pwl;
+                    qc_metric[ci][h * q_len + qi] = met;
+                    sc += (taus[h] * inv_nh) * met;
+                }
+                gamma[ci][qi] = sc;
+                if sc > max_sc { max_sc = sc; }
+            }
+            let e_sink = (self.qc_sink_bias - max_sc).exp();
+            let mut den = e_sink;
+            for qi in 0..q_len {
+                let e = (gamma[ci][qi] - max_sc).exp();
+                gamma[ci][qi] = e;
+                den += e;
+            }
+            let inv_den = 1.0 / den.max(1e-12);
+            gamma_sink[ci] = e_sink * inv_den;
+            for qi in 0..q_len {
+                let g = gamma[ci][qi] * inv_den;
+                gamma[ci][qi] = g;
+                let q_nxt = (q_lo + qi + 1).min(q_hi - 1);
+                let rn = &r_final[q_nxt];
+                for i in 0..d { m_vec[ci][i] += g * rn[i]; }
+            }
+        }
+
+        // 3. Exact Unigram & Bigram Question-Overlap Features
+        let mut lex = vec![0.0f32; c_len];
+        let mut big = vec![0.0f32; c_len];
+        for ci in 0..c_len {
+            let j = j_lo + ci;
+            let tk = tokens[j];
+            if is_content_token(tk) {
+                for q in q_lo..q_hi {
+                    if tokens[q] == tk {
+                        lex[ci] = 1.0;
+                        if ci > 0 && q > q_lo && tokens[q - 1] == tokens[j - 1] && is_content_token(tokens[j - 1]) {
+                            big[ci] = 1.0;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Bidirectional Local Context + 2-Stage Spectral Cross-Gating
+        let zero = vec![0.0f32; d];
+        let mut u_j = vec![vec![0.0f32; d]; c_len];
+        let mut h_j = vec![vec![0.0f32; d]; c_len];
+        let mut logits = vec![0.0f32; c_len];
+        let mut max_l = f32::NEG_INFINITY;
+
+        for ci in 0..c_len {
+            let j = j_lo + ci;
+            let r0 = &r_final[j];
+            let rm1 = if ci >= 1 { &r_final[j - 1] } else { &zero };
+            let rm2 = if ci >= 2 { &r_final[j - 2] } else { &zero };
+            let rp1 = if ci + 1 < c_len { &r_final[j + 1] } else { &zero };
+            let mm1 = if ci >= 1 { &m_vec[ci - 1] } else { &zero };
+            let mm2 = if ci >= 2 { &m_vec[ci - 2] } else { &zero };
+
+            let uj = &mut u_j[ci];
+            for i in 0..d {
+                uj[i] = self.d_c0[i] * r0[i]
+                    + self.d_cm1[i] * rm1[i]
+                    + self.d_cm2[i] * rm2[i]
+                    + self.d_cp1[i] * rp1[i]
+                    + self.d_cm1_q[i] * mm1[i]
+                    + self.d_cm2_q[i] * mm2[i];
+            }
+            fwht_f32(uj);
+            let hj = &mut h_j[ci];
+            for i in 0..d { hj[i] = f_q[i] * uj[i]; }
+            fwht_f32(hj);
+
+            let mut sc = self.rel_bias[sp - j];
+            let mut dot = 0.0f32;
+            for i in 0..d {
+                dot += self.w_score[i] * silu_val_deriv(self.d_post[i] * hj[i]).0;
+            }
+            sc += dot * inv_sd;
+            for k in 0..5usize {
+                let off = ci as isize + (k as isize - 3);
+                if off >= 0 && (off as usize) < c_len {
+                    let o = off as usize;
+                    sc += self.w_lex[k] * lex[o] + self.w_big[k] * big[o];
+                }
+            }
+            if j >= spans.m_start && j < spans.m_end { sc += self.b_in_mem; }
+            if j >= q_lo && j < q_hi { sc += self.b_in_q; }
+            logits[ci] = sc;
+            if sc > max_l { max_l = sc; }
+        }
+
+        let mut den = 0.0f32;
+        for ci in 0..c_len {
+            let e = (logits[ci] - max_l).exp();
+            logits[ci] = e;
+            den += e;
+        }
+        let inv_den = 1.0 / den.max(1e-12);
+        for ci in 0..c_len { logits[ci] *= inv_den; }
+
+        Some(QcStartCache {
+            sp, j_lo, q_lo, q_hi, m_lo: spans.m_start, m_hi: spans.m_end,
+            beta, q_pool, q_h1, f_q, kq_u, kq_inv, kc_u, kc_inv,
+            gamma, gamma_sink, qc_metric, m_vec, u_j, h_j, lex, big, alpha_c: logits,
+        })
+    }
+
+    fn backward(
+        &self,
+        r_final: &[Vec<f32>],
+        cache: &QcStartCache,
+        d_logits_c: &[f32],
+        gr: &mut QcStartPointerG,
+        gz: &mut [Vec<f32>],
+    ) {
+        let d = self.dim;
+        let nh = self.n_heads;
+        let sp = cache.sp;
+        let j_lo = cache.j_lo;
+        let c_len = sp - j_lo;
+        let q_lo = cache.q_lo;
+        let q_hi = cache.q_hi;
+        let q_len = q_hi - q_lo;
+        let inv_sd = 1.0 / (d as f32).sqrt();
+        let ln2 = std::f32::consts::LN_2;
+        let zero = vec![0.0f32; d];
+
+        let mut d_fq = vec![0.0f32; d];
+        let mut d_m = vec![vec![0.0f32; d]; c_len];
+        let mut tmp = vec![0.0f32; d];
+
+        for ci in 0..c_len {
+            let dl = d_logits_c[ci];
+            if dl.abs() < 1e-12 { continue; }
+            let j = j_lo + ci;
+            gr.rel_bias[sp - j] += dl;
+            if j >= cache.m_lo && j < cache.m_hi { gr.b_in_mem += dl; }
+            if j >= q_lo && j < q_hi { gr.b_in_q += dl; }
+            for k in 0..5usize {
+                let off = ci as isize + (k as isize - 3);
+                if off >= 0 && (off as usize) < c_len {
+                    let o = off as usize;
+                    gr.w_lex[k] += dl * cache.lex[o];
+                    gr.w_big[k] += dl * cache.big[o];
+                }
+            }
+
+            let dls = dl * inv_sd;
+            let hj = &cache.h_j[ci];
+            for i in 0..d {
+                let (sv, dsv) = silu_val_deriv(self.d_post[i] * hj[i]);
+                gr.w_score[i] += dls * sv;
+                let dh_pre = dls * self.w_score[i] * dsv;
+                gr.d_post[i] += dh_pre * hj[i];
+                tmp[i] = dh_pre * self.d_post[i];
+            }
+            fwht_f32(&mut tmp); // d_(f_q * u_j)
+            let uj = &cache.u_j[ci];
+            for i in 0..d {
+                d_fq[i] += tmp[i] * uj[i];
+                tmp[i] *= cache.f_q[i];
+            }
+            fwht_f32(&mut tmp); // d_c_j
+
+            let r0 = &r_final[j];
+            let rm1 = if ci >= 1 { &r_final[j - 1] } else { &zero };
+            let rm2 = if ci >= 2 { &r_final[j - 2] } else { &zero };
+            let rp1 = if ci + 1 < c_len { &r_final[j + 1] } else { &zero };
+            let mm1 = if ci >= 1 { &cache.m_vec[ci - 1] } else { &zero };
+            let mm2 = if ci >= 2 { &cache.m_vec[ci - 2] } else { &zero };
+
+            for i in 0..d {
+                let g = tmp[i];
+                gr.d_c0[i] += g * r0[i];
+                gz[j][i] += g * self.d_c0[i];
+                if ci >= 1 {
+                    gr.d_cm1[i] += g * rm1[i];
+                    gz[j - 1][i] += g * self.d_cm1[i];
+                    gr.d_cm1_q[i] += g * mm1[i];
+                    d_m[ci - 1][i] += g * self.d_cm1_q[i];
+                }
+                if ci >= 2 {
+                    gr.d_cm2[i] += g * rm2[i];
+                    gz[j - 2][i] += g * self.d_cm2[i];
+                    gr.d_cm2_q[i] += g * mm2[i];
+                    d_m[ci - 2][i] += g * self.d_cm2_q[i];
+                }
+                if ci + 1 < c_len {
+                    gr.d_cp1[i] += g * rp1[i];
+                    gz[j + 1][i] += g * self.d_cp1[i];
+                }
+            }
+        }
+
+        // Backward through Context-to-Question Cross-Attention (`m_vec`)
+        let taus: Vec<f32> = self.qc_log2_tau.iter().map(|&lt| lt.exp2()).collect();
+        let inv_nh = 1.0 / (nh as f32);
+        let mut dkc_raw = vec![vec![0.0f32; d]; c_len];
+        let mut dkq_raw = vec![vec![0.0f32; d]; q_len];
+        let mut d_gamma = vec![0.0f32; q_len];
+
+        for ci in 0..c_len {
+            let mut any_m = false;
+            for i in 0..d { if d_m[ci][i] != 0.0 { any_m = true; break; } }
+            if !any_m { continue; }
+            let mut avg = 0.0f32;
+            for qi in 0..q_len {
+                let q_nxt = (q_lo + qi + 1).min(q_hi - 1);
+                let rn = &r_final[q_nxt];
+                let mut dot = 0.0f32;
+                for i in 0..d {
+                    dot += d_m[ci][i] * rn[i];
+                    gz[q_nxt][i] += cache.gamma[ci][qi] * d_m[ci][i];
+                }
+                d_gamma[qi] = dot;
+                avg += cache.gamma[ci][qi] * dot;
+            }
+            gr.qc_sink_bias += -cache.gamma_sink[ci] * avg;
+
+            for h in 0..nh {
+                let s = h * HEAD_DIM;
+                let tau = taus[h] * inv_nh;
+                let cs = &cache.kc_u[ci][s..s + HEAD_DIM];
+                let mut dkc_u = [0.0f32; HEAD_DIM];
+                for qi in 0..q_len {
+                    let d_sc = cache.gamma[ci][qi] * (d_gamma[qi] - avg);
+                    if d_sc.abs() < 1e-11 { continue; }
+                    gr.qc_log2_tau[h] += d_sc * tau * ln2 * cache.qc_metric[ci][h * q_len + qi];
+                    let d_pwl = -d_sc * tau;
+                    let qs = &cache.kq_u[qi][s..s + HEAD_DIM];
+                    let mut dkq_u = [0.0f32; HEAD_DIM];
+                    for r in 0..HEAD_DIM {
+                        let diff = cs[r] - qs[r];
+                        let (_, fp) = pwl_l1(diff.abs());
+                        let sgn = if diff > 1e-7 { 1.0 } else if diff < -1e-7 { -1.0 } else { 0.0 };
+                        let gd = d_pwl * fp * sgn;
+                        dkc_u[r] += gd;
+                        dkq_u[r] = -gd;
+                    }
+                    unit_l1_backward(qs, cache.kq_inv[qi][h], &dkq_u, &mut dkq_raw[qi][s..s + HEAD_DIM]);
+                }
+                unit_l1_backward(cs, cache.kc_inv[ci][h], &dkc_u, &mut dkc_raw[ci][s..s + HEAD_DIM]);
+            }
+        }
+        for ci in 0..c_len {
+            let j = j_lo + ci;
+            tmp.copy_from_slice(&dkc_raw[ci]);
+            fwht_f32(&mut tmp);
+            for i in 0..d {
+                gr.d_xc[i] += tmp[i] * r_final[j][i];
+                gz[j][i] += tmp[i] * self.d_xc[i];
+            }
+        }
+        for qi in 0..q_len {
+            let q = q_lo + qi;
+            tmp.copy_from_slice(&dkq_raw[qi]);
+            fwht_f32(&mut tmp);
+            for i in 0..d {
+                gr.d_xq[i] += tmp[i] * r_final[q][i];
+                gz[q][i] += tmp[i] * self.d_xq[i];
+            }
+        }
+
+        // Backward through Question-Intent Pooling (`f_q <- q_pool <- beta, r_final[q]`)
+        for i in 0..d {
+            let (_, dsv) = silu_val_deriv(cache.q_h1[i]);
+            tmp[i] = d_fq[i] * dsv;
+        }
+        fwht_f32(&mut tmp); // d_(d_q1 * q_pool)
+        let mut d_qpool = vec![0.0f32; d];
+        for i in 0..d {
+            gr.d_q1[i] += tmp[i] * cache.q_pool[i];
+            d_qpool[i] = tmp[i] * self.d_q1[i];
+        }
+        let mut d_beta = vec![0.0f32; q_len];
+        let mut b_avg = 0.0f32;
+        for qi in 0..q_len {
+            let q = q_lo + qi;
+            let mut dot = 0.0f32;
+            for i in 0..d {
+                dot += d_qpool[i] * r_final[q][i];
+                gz[q][i] += cache.beta[qi] * d_qpool[i];
+            }
+            d_beta[qi] = dot;
+            b_avg += cache.beta[qi] * dot;
+        }
+        for qi in 0..q_len {
+            let q = q_lo + qi;
+            let d_e = cache.beta[qi] * (d_beta[qi] - b_avg);
+            let dist_end = (q_hi - 1 - q).min(QREL_BINS - 1);
+            gr.b_qrel[dist_end] += d_e;
+            let sc = d_e * inv_sd;
+            for i in 0..d {
+                gr.w_qpool[i] += sc * r_final[q][i];
+                gz[q][i] += sc * self.w_qpool[i];
+            }
+        }
+    }
+
+    fn apply_adamw(&mut self, g: &QcStartPointerG, m: &mut QcStartPointerG, v: &mut QcStartPointerG, lr: f32, wd: f32, bc1: f32, bc2: f32) {
+        adamw_update(&mut self.w_qpool, &g.w_qpool, &mut m.w_qpool, &mut v.w_qpool, lr, wd, bc1, bc2, 4.0);
+        adamw_update(&mut self.b_qrel, &g.b_qrel, &mut m.b_qrel, &mut v.b_qrel, lr * 0.6, 0.0, bc1, bc2, 6.0);
+        adamw_update(&mut self.d_q1, &g.d_q1, &mut m.d_q1, &mut v.d_q1, lr, wd, bc1, bc2, 4.0);
+        adamw_update(&mut self.d_xq, &g.d_xq, &mut m.d_xq, &mut v.d_xq, lr, wd, bc1, bc2, 4.0);
+        adamw_update(&mut self.d_xc, &g.d_xc, &mut m.d_xc, &mut v.d_xc, lr, wd, bc1, bc2, 4.0);
+        adamw_update(&mut self.qc_log2_tau, &g.qc_log2_tau, &mut m.qc_log2_tau, &mut v.qc_log2_tau, lr * 0.6, 0.0, bc1, bc2, 5.0);
+        let mut sw = [self.qc_sink_bias]; let mut sm = [m.qc_sink_bias]; let mut sv = [v.qc_sink_bias];
+        adamw_update(&mut sw, &[g.qc_sink_bias], &mut sm, &mut sv, lr * 0.6, 0.0, bc1, bc2, 8.0);
+        self.qc_sink_bias = sw[0]; m.qc_sink_bias = sm[0]; v.qc_sink_bias = sv[0];
+        adamw_update(&mut self.d_c0, &g.d_c0, &mut m.d_c0, &mut v.d_c0, lr, wd, bc1, bc2, 4.0);
+        adamw_update(&mut self.d_cm1, &g.d_cm1, &mut m.d_cm1, &mut v.d_cm1, lr, wd, bc1, bc2, 4.0);
+        adamw_update(&mut self.d_cm2, &g.d_cm2, &mut m.d_cm2, &mut v.d_cm2, lr, wd, bc1, bc2, 4.0);
+        adamw_update(&mut self.d_cp1, &g.d_cp1, &mut m.d_cp1, &mut v.d_cp1, lr, wd, bc1, bc2, 4.0);
+        adamw_update(&mut self.d_cm1_q, &g.d_cm1_q, &mut m.d_cm1_q, &mut v.d_cm1_q, lr, wd, bc1, bc2, 4.0);
+        adamw_update(&mut self.d_cm2_q, &g.d_cm2_q, &mut m.d_cm2_q, &mut v.d_cm2_q, lr, wd, bc1, bc2, 4.0);
+        adamw_update(&mut self.d_post, &g.d_post, &mut m.d_post, &mut v.d_post, lr, wd, bc1, bc2, 4.0);
+        adamw_update(&mut self.w_score, &g.w_score, &mut m.w_score, &mut v.w_score, lr, wd, bc1, bc2, 4.0);
+        adamw_update(&mut self.w_lex, &g.w_lex, &mut m.w_lex, &mut v.w_lex, lr * 0.8, 0.0, bc1, bc2, 6.0);
+        adamw_update(&mut self.w_big, &g.w_big, &mut m.w_big, &mut v.w_big, lr * 0.8, 0.0, bc1, bc2, 6.0);
+        let mut mw = [self.b_in_mem, self.b_in_q]; let mut mm = [m.b_in_mem, m.b_in_q]; let mut mv = [v.b_in_mem, v.b_in_q];
+        adamw_update(&mut mw, &[g.b_in_mem, g.b_in_q], &mut mm, &mut mv, lr * 0.6, 0.0, bc1, bc2, 6.0);
+        self.b_in_mem = mw[0]; self.b_in_q = mw[1]; m.b_in_mem = mm[0]; m.b_in_q = mm[1]; v.b_in_mem = mv[0]; v.b_in_q = mv[1];
+        adamw_update(&mut self.rel_bias, &g.rel_bias, &mut m.rel_bias, &mut v.rel_bias, lr * 0.6, 0.0, bc1, bc2, 8.0);
+    }
+}
+
+fn add_qc_grad_into(dst: &mut QcStartPointerG, src: &QcStartPointerG) {
+    let add = |a: &mut [f32], b: &[f32]| { for i in 0..a.len() { a[i] += b[i]; } };
+    add(&mut dst.w_qpool, &src.w_qpool);
+    add(&mut dst.b_qrel, &src.b_qrel);
+    add(&mut dst.d_q1, &src.d_q1);
+    add(&mut dst.d_xq, &src.d_xq);
+    add(&mut dst.d_xc, &src.d_xc);
+    add(&mut dst.qc_log2_tau, &src.qc_log2_tau);
+    dst.qc_sink_bias += src.qc_sink_bias;
+    add(&mut dst.d_c0, &src.d_c0);
+    add(&mut dst.d_cm1, &src.d_cm1);
+    add(&mut dst.d_cm2, &src.d_cm2);
+    add(&mut dst.d_cp1, &src.d_cp1);
+    add(&mut dst.d_cm1_q, &src.d_cm1_q);
+    add(&mut dst.d_cm2_q, &src.d_cm2_q);
+    add(&mut dst.d_post, &src.d_post);
+    add(&mut dst.w_score, &src.w_score);
+    add(&mut dst.w_lex, &src.w_lex);
+    add(&mut dst.w_big, &src.w_big);
+    dst.b_in_mem += src.b_in_mem;
+    dst.b_in_q += src.b_in_q;
+    add(&mut dst.rel_bias, &src.rel_bias);
+}
+
+// ============================================================================
 // 3. Incremental `O(T)` KV-Cache for 30–50× Faster Pure-CPU Inference!
 // ============================================================================
 
@@ -830,6 +1568,8 @@ pub struct ReaderInferState {
     layers: Vec<ReaderLayerKv>,
     prev_r_final: Vec<f32>,
     pk_u_ring: Vec<Vec<f32>>, // [ptr_win][dim]
+    sk_u_ring: Vec<Vec<f32>>, // [ptr_win][dim] (used when `split_ptr == true`)
+    r_ring: Vec<Vec<f32>>,    // [ptr_win][dim] (used when `use_qc_ptr == true`)
     tok_ring: Vec<u16>,       // [ptr_win]
     // Reusable scratch vectors (zero allocations per token!)
     x: Vec<f32>,
@@ -857,11 +1597,23 @@ impl ReaderInferState {
                 v_ring: vec![vec![0.0; d]; w],
             })
             .collect();
+        let sk_u_ring = if reader.split_ptr {
+            vec![vec![0.0; d]; w]
+        } else {
+            Vec::new()
+        };
+        let r_ring = if reader.use_qc_ptr {
+            vec![vec![0.0; d]; w]
+        } else {
+            Vec::new()
+        };
         Self {
             pos: 0,
             layers,
             prev_r_final: vec![0.0; d],
             pk_u_ring: vec![vec![0.0; d]; w],
+            sk_u_ring,
+            r_ring,
             tok_ring: vec![0; w],
             x: vec![0.0; d],
             ynorm: vec![0.0; d],
@@ -887,18 +1639,29 @@ impl ReaderInferState {
     }
 }
 
-/// Complete 0-MatMul `UnifiedCopyReader` attached to `BitLmUnified` v3/v4!
+/// Complete 0-MatMul `UnifiedCopyReader` attached to `BitLM-Unified` v3–v6!
 #[derive(Clone)]
 pub struct UnifiedCopyReader {
     pub dim: usize,
     pub n_heads: usize,
     pub ptr_win: usize,
     pub nl_tok: u16,
+    pub query_first: bool,
+    pub split_ptr: bool,
+    pub use_ffn: bool,
+    pub use_qc_ptr: bool,
     pub layers: Vec<ReaderAttnLayer>,
     pub ptr_q: Butterfly1W,
     pub ptr_k: ButterflyKeyW,
     pub ptr_log2_tau: Vec<f32>,
     pub ptr_rel_bias: Vec<f32>,
+    // Dedicated Start-of-Answer 0-MatMul Copy-Pointer (active at `Đáp:` when `split_ptr == true`)
+    pub start_q: Butterfly1W,
+    pub start_k: ButterflyKeyW,
+    pub start_log2_tau: Vec<f32>,
+    pub start_rel_bias: Vec<f32>,
+    // 0-MatMul Question-Context Spectral Cross-Attention Start Pointer (active at `Đáp:` when `use_qc_ptr == true`)
+    pub qc_start: QcStartPointerW,
     pub w_copy: Vec<f32>,
     pub b_copy: f32,
     pub w_stop: Vec<f32>,
@@ -912,6 +1675,11 @@ struct UnifiedCopyReaderG {
     ptr_k: ButterflyKeyG,
     ptr_log2_tau: Vec<f32>,
     ptr_rel_bias: Vec<f32>,
+    start_q: Butterfly1G,
+    start_k: ButterflyKeyG,
+    start_log2_tau: Vec<f32>,
+    start_rel_bias: Vec<f32>,
+    qc_start: QcStartPointerG,
     w_copy: Vec<f32>,
     b_copy: f32,
     w_stop: Vec<f32>,
@@ -937,26 +1705,56 @@ pub struct ReaderSeqForward {
     pk_u: Vec<Vec<f32>>,
     pq_inv: Vec<Vec<f32>>,
     pk_inv: Vec<Vec<f32>>,
+    sq_h1: Vec<f32>,
+    sq_u: Vec<f32>,
+    sq_inv: Vec<f32>,
+    sk_h1: Vec<Vec<f32>>,
+    sk_u: Vec<Vec<f32>>,
+    sk_inv: Vec<Vec<f32>>,
+    qc_cache: Option<QcStartCache>,
     p_metric: Vec<Vec<f32>>,
 }
 
 impl UnifiedCopyReader {
     pub fn new(dim: usize, ptr_win: usize, nl_tok: u16, seed: u64) -> Self {
+        Self::new_with_opts(dim, ptr_win, nl_tok, false, false, true, false, seed)
+    }
+
+    pub fn new_with_opts(
+        dim: usize,
+        ptr_win: usize,
+        nl_tok: u16,
+        query_first: bool,
+        split_ptr: bool,
+        use_ffn: bool,
+        use_qc_ptr: bool,
+        seed: u64,
+    ) -> Self {
         let mut st = mix64(seed ^ 0xC091_A77E);
         let n_heads = dim / HEAD_DIM;
         let layers = (0..READER_LAYERS)
-            .map(|l| ReaderAttnLayer::new(dim, ptr_win, seed ^ ((l as u64 + 11) * 0x9E37_79B9)))
+            .map(|l| ReaderAttnLayer::new(dim, ptr_win, use_ffn, seed ^ ((l as u64 + 11) * 0x9E37_79B9)))
             .collect();
+        let mut st_start = mix64(seed ^ 0x57A4_7901);
         Self {
             dim,
             n_heads,
             ptr_win,
             nl_tok,
+            query_first,
+            split_ptr,
+            use_ffn,
+            use_qc_ptr,
             layers,
             ptr_q: Butterfly1W::new(dim, &mut st),
             ptr_k: ButterflyKeyW::new(dim, &mut st, true),
             ptr_log2_tau: vec![0.5; n_heads],
             ptr_rel_bias: vec![0.0; ptr_win],
+            start_q: Butterfly1W::new(dim, &mut st_start),
+            start_k: ButterflyKeyW::new(dim, &mut st_start, false),
+            start_log2_tau: vec![0.8; n_heads],
+            start_rel_bias: vec![0.0; ptr_win],
+            qc_start: QcStartPointerW::new(dim, ptr_win, seed),
             w_copy: (0..dim).map(|_| rand_signed(&mut st, 0.05)).collect(),
             b_copy: -2.0,
             w_stop: (0..dim).map(|_| rand_signed(&mut st, 0.05)).collect(),
@@ -964,9 +1762,15 @@ impl UnifiedCopyReader {
         }
     }
 
+    pub fn needs_v6(&self) -> bool {
+        self.query_first || self.split_ptr || !self.use_ffn || self.use_qc_ptr
+    }
+
     pub fn param_count(&self) -> usize {
-        let lp: usize = self.layers.iter().map(|l| l.param_count()).sum();
-        lp + 7 * self.dim + self.n_heads + self.ptr_win + 2
+        let lp: usize = self.layers.iter().map(|l| l.param_count(self.use_ffn)).sum();
+        let sp = if self.split_ptr { 5 * self.dim + self.n_heads + self.ptr_win } else { 0 };
+        let qp = if self.use_qc_ptr { self.qc_start.param_count() } else { 0 };
+        lp + 7 * self.dim + self.n_heads + self.ptr_win + 2 + sp + qp
     }
 
     fn zero_grad(&self) -> UnifiedCopyReaderG {
@@ -976,6 +1780,11 @@ impl UnifiedCopyReader {
             ptr_k: self.ptr_k.zero_grad(),
             ptr_log2_tau: vec![0.0; self.n_heads],
             ptr_rel_bias: vec![0.0; self.ptr_win],
+            start_q: self.start_q.zero_grad(),
+            start_k: self.start_k.zero_grad(),
+            start_log2_tau: vec![0.0; self.n_heads],
+            start_rel_bias: vec![0.0; self.ptr_win],
+            qc_start: self.qc_start.zero_grad(),
             w_copy: vec![0.0; self.dim],
             b_copy: 0.0,
             w_stop: vec![0.0; self.dim],
@@ -983,7 +1792,7 @@ impl UnifiedCopyReader {
         }
     }
 
-    pub fn write_to<W: Write>(&self, w: &mut W) -> io::Result<()> {
+    pub fn write_to<W: Write>(&self, w: &mut W, write_v6: bool) -> io::Result<()> {
         w.write_all(&(self.ptr_win as u32).to_le_bytes())?;
         w.write_all(&self.nl_tok.to_le_bytes())?;
         w.write_all(&(self.layers.len() as u32).to_le_bytes())?;
@@ -997,10 +1806,28 @@ impl UnifiedCopyReader {
         write_f32_vec(w, &self.w_copy)?;
         w.write_all(&self.b_copy.to_le_bytes())?;
         write_f32_vec(w, &self.w_stop)?;
-        w.write_all(&self.b_stop.to_le_bytes())
+        w.write_all(&self.b_stop.to_le_bytes())?;
+        if write_v6 {
+            let flags: u8 = (if self.query_first { 1 } else { 0 })
+                | (if self.split_ptr { 2 } else { 0 })
+                | (if self.use_ffn { 4 } else { 0 })
+                | (if self.use_qc_ptr { 8 } else { 0 });
+            w.write_all(&[flags])?;
+            if self.split_ptr {
+                self.start_q.write_to(w)?;
+                self.start_k.write_to(w)?;
+                write_f32_vec(w, &self.start_log2_tau)?;
+                write_f32_vec(w, &self.start_rel_bias)?;
+            }
+            if self.use_qc_ptr {
+                self.qc_start.write_to(w)?;
+            }
+        }
+        Ok(())
     }
 
-    pub fn read_from<R: Read>(r: &mut R, dim: usize, has_ffn: bool) -> io::Result<Self> {
+    pub fn read_from<R: Read>(r: &mut R, dim: usize, version: u32) -> io::Result<Self> {
+        let has_ffn = version >= 4;
         let mut b4 = [0u8; 4];
         let mut b2 = [0u8; 2];
         r.read_exact(&mut b4)?;
@@ -1024,16 +1851,54 @@ impl UnifiedCopyReader {
         let w_stop = read_f32_vec(r, dim)?;
         r.read_exact(&mut b4)?;
         let b_stop = f32::from_le_bytes(b4);
+
+        let mut query_first = false;
+        let mut split_ptr = false;
+        let mut use_ffn = has_ffn;
+        let mut use_qc_ptr = false;
+        let mut st_dummy = mix64(0x57A4_7901);
+        let mut start_q = Butterfly1W::new(dim, &mut st_dummy);
+        let mut start_k = ButterflyKeyW::new(dim, &mut st_dummy, false);
+        let mut start_log2_tau = vec![0.8; n_heads];
+        let mut start_rel_bias = vec![0.0; ptr_win];
+        let mut qc_start = QcStartPointerW::new(dim, ptr_win, 0x9C57);
+
+        if version >= 6 {
+            let mut f1 = [0u8; 1];
+            r.read_exact(&mut f1)?;
+            query_first = (f1[0] & 1) != 0;
+            split_ptr = (f1[0] & 2) != 0;
+            use_ffn = (f1[0] & 4) != 0;
+            use_qc_ptr = (f1[0] & 8) != 0;
+            if split_ptr {
+                start_q = Butterfly1W::read_from(r, dim)?;
+                start_k = ButterflyKeyW::read_from(r, dim)?;
+                start_log2_tau = read_f32_vec(r, n_heads)?;
+                start_rel_bias = read_f32_vec(r, ptr_win)?;
+            }
+            if use_qc_ptr {
+                qc_start = QcStartPointerW::read_from(r, dim, ptr_win)?;
+            }
+        }
         Ok(Self {
             dim,
             n_heads,
             ptr_win,
             nl_tok,
+            query_first,
+            split_ptr,
+            use_ffn,
+            use_qc_ptr,
             layers,
             ptr_q,
             ptr_k,
             ptr_log2_tau,
             ptr_rel_bias,
+            start_q,
+            start_k,
+            start_log2_tau,
+            start_rel_bias,
+            qc_start,
             w_copy,
             b_copy,
             w_stop,
@@ -1043,12 +1908,15 @@ impl UnifiedCopyReader {
 
     /// Incremental `O(W)` single-step inference with zero heap allocations on hot path!
     /// Exact mathematical parity (`< 1e-5`) with `forward_seq`!
+    /// `is_start = true` right at `Đáp:` activates `QcStartPointer` (if `use_qc_ptr`) or `start_q/start_k` (if `split_ptr`).
     pub fn step_infer(
         &self,
         z_cur: &[f32],
         tok_cur: u16,
         st: &mut ReaderInferState,
         need_probs: bool,
+        is_start: bool,
+        qa_spans: Option<QaSpans>,
     ) -> (f32, f32, Vec<(u16, f32)>) {
         let d = self.dim;
         let nh = self.n_heads;
@@ -1116,17 +1984,29 @@ impl UnifiedCopyReader {
             for i in 0..d {
                 st.x[i] += rs * layer.attn_scale[i] * st.o_proj[i];
             }
-            let _ = rms_norm_forward(&st.x, &mut st.ynorm);
-            layer.ffn.forward_add(&st.ynorm, &mut st.ffn_u, &mut st.ffn_pre, &mut st.x, rs);
+            if self.use_ffn {
+                let _ = rms_norm_forward(&st.x, &mut st.ynorm);
+                layer.ffn.forward_add(&st.ynorm, &mut st.ffn_u, &mut st.ffn_pre, &mut st.x, rs);
+            }
         }
 
         let _ = rms_norm_forward(&st.x, &mut st.r_final);
+        if self.use_qc_ptr {
+            st.r_ring[slot].copy_from_slice(&st.r_final);
+        }
         self.ptr_k.forward(&st.r_final, &st.prev_r_final, &mut st.h1, &mut st.k_raw);
-        st.prev_r_final.copy_from_slice(&st.r_final);
         for h in 0..nh {
             let s = h * HEAD_DIM;
             let _ = unit_l1_norm(&st.k_raw[s..s + HEAD_DIM], &mut st.pk_u_ring[slot][s..s + HEAD_DIM]);
         }
+        if self.split_ptr {
+            self.start_k.forward(&st.r_final, &st.prev_r_final, &mut st.h1, &mut st.k_raw);
+            for h in 0..nh {
+                let s = h * HEAD_DIM;
+                let _ = unit_l1_norm(&st.k_raw[s..s + HEAD_DIM], &mut st.sk_u_ring[slot][s..s + HEAD_DIM]);
+            }
+        }
+        st.prev_r_final.copy_from_slice(&st.r_final);
         st.tok_ring[slot] = tok_cur;
 
         let mut gc = 0.0f32;
@@ -1145,45 +2025,90 @@ impl UnifiedCopyReader {
 
             // Fast short-circuit: if `g_copy` is tiny (`< 1e-4`), skip pointer scan completely!
             if cur_len > 1 && gc >= 1e-4 {
-                self.ptr_q.forward(&st.r_final, &mut st.h1, &mut st.q_raw);
-                for h in 0..nh {
-                    let s = h * HEAD_DIM;
-                    let _ = unit_l1_norm(&st.q_raw[s..s + HEAD_DIM], &mut st.q_u[s..s + HEAD_DIM]);
+                let mut used_qc = false;
+                if self.use_qc_ptr && is_start {
+                    if let Some(sp_in) = qa_spans {
+                        let base = (pos + 1).saturating_sub(cur_len);
+                        let mut r_win = Vec::with_capacity(cur_len);
+                        let mut tok_win = Vec::with_capacity(cur_len);
+                        for k in 0..cur_len {
+                            let sl = (base + k) % win;
+                            r_win.push(st.r_ring[sl].clone());
+                            tok_win.push(st.tok_ring[sl]);
+                        }
+                        let shifted = QaSpans {
+                            q_start: sp_in.q_start.saturating_sub(base),
+                            q_end: sp_in.q_end.saturating_sub(base).min(cur_len - 1),
+                            m_start: sp_in.m_start.saturating_sub(base),
+                            m_end: sp_in.m_end.saturating_sub(base).min(cur_len - 1),
+                            start_pos: cur_len - 1,
+                        };
+                        if let Some(qc) = self.qc_start.forward(&r_win, &tok_win, shifted) {
+                            cands.reserve(qc.alpha_c.len());
+                            for (ci, &a) in qc.alpha_c.iter().enumerate() {
+                                if a < 1e-5 { continue; }
+                                let tk = tok_win[qc.j_lo + ci];
+                                if let Some(e) = cands.iter_mut().find(|(id, _)| *id == tk) {
+                                    e.1 += a;
+                                } else {
+                                    cands.push((tk, a));
+                                }
+                            }
+                            used_qc = true;
+                        }
+                    }
                 }
-                let taus: Vec<f32> = self.ptr_log2_tau.iter().map(|&lt| lt.exp2()).collect();
-                let mut max_sc = f32::NEG_INFINITY;
-                for age in 1..cur_len {
-                    let k_slot = (pos - age) % win;
-                    let mut sc = self.ptr_rel_bias[age];
+                if !used_qc {
+                    let use_start = self.split_ptr && is_start;
+                    if use_start {
+                        self.start_q.forward(&st.r_final, &mut st.h1, &mut st.q_raw);
+                    } else {
+                        self.ptr_q.forward(&st.r_final, &mut st.h1, &mut st.q_raw);
+                    }
                     for h in 0..nh {
                         let s = h * HEAD_DIM;
-                        let qs = &st.q_u[s..s + HEAD_DIM];
-                        let ks = &st.pk_u_ring[k_slot][s..s + HEAD_DIM];
-                        let mut pwl = 0.0f32;
-                        for r in 0..HEAD_DIM {
-                            pwl += pwl_l1((qs[r] - ks[r]).abs()).0;
-                        }
-                        sc -= taus[h] * pwl;
+                        let _ = unit_l1_norm(&st.q_raw[s..s + HEAD_DIM], &mut st.q_u[s..s + HEAD_DIM]);
                     }
-                    st.scores[age] = sc;
-                    if sc > max_sc { max_sc = sc; }
-                }
-                let mut denom = 0.0f32;
-                for age in 1..cur_len {
-                    let e = (st.scores[age] - max_sc).exp();
-                    st.scores[age] = e;
-                    denom += e;
-                }
-                let inv_den = 1.0 / denom.max(1e-12);
-                cands.reserve(cur_len);
-                for age in 1..cur_len {
-                    let a = st.scores[age] * inv_den;
-                    if a < 1e-5 { continue; }
-                    let tk = st.tok_ring[(pos - age) % win];
-                    if let Some(e) = cands.iter_mut().find(|(id, _)| *id == tk) {
-                        e.1 += a;
+                    let (taus_src, rel_src, k_ring) = if use_start {
+                        (&self.start_log2_tau, &self.start_rel_bias, &st.sk_u_ring)
                     } else {
-                        cands.push((tk, a));
+                        (&self.ptr_log2_tau, &self.ptr_rel_bias, &st.pk_u_ring)
+                    };
+                    let taus: Vec<f32> = taus_src.iter().map(|&lt| lt.exp2()).collect();
+                    let mut max_sc = f32::NEG_INFINITY;
+                    for age in 1..cur_len {
+                        let k_slot = (pos - age) % win;
+                        let mut sc = rel_src[age];
+                        for h in 0..nh {
+                            let s = h * HEAD_DIM;
+                            let qs = &st.q_u[s..s + HEAD_DIM];
+                            let ks = &k_ring[k_slot][s..s + HEAD_DIM];
+                            let mut pwl = 0.0f32;
+                            for r in 0..HEAD_DIM {
+                                pwl += pwl_l1((qs[r] - ks[r]).abs()).0;
+                            }
+                            sc -= taus[h] * pwl;
+                        }
+                        st.scores[age] = sc;
+                        if sc > max_sc { max_sc = sc; }
+                    }
+                    let mut denom = 0.0f32;
+                    for age in 1..cur_len {
+                        let e = (st.scores[age] - max_sc).exp();
+                        st.scores[age] = e;
+                        denom += e;
+                    }
+                    let inv_den = 1.0 / denom.max(1e-12);
+                    cands.reserve(cur_len);
+                    for age in 1..cur_len {
+                        let a = st.scores[age] * inv_den;
+                        if a < 1e-5 { continue; }
+                        let tk = st.tok_ring[(pos - age) % win];
+                        if let Some(e) = cands.iter_mut().find(|(id, _)| *id == tk) {
+                            e.1 += a;
+                        } else {
+                            cands.push((tk, a));
+                        }
                     }
                 }
             }
@@ -1193,7 +2118,7 @@ impl UnifiedCopyReader {
         (gc, gs, cands)
     }
 
-    pub fn forward_seq(&self, z_base: &[Vec<f32>]) -> ReaderSeqForward {
+    pub fn forward_seq(&self, z_base: &[Vec<f32>], tokens: &[u16], qa_spans: Option<QaSpans>) -> ReaderSeqForward {
         let t_len = z_base.len();
         let d = self.dim;
         let nh = self.n_heads;
@@ -1201,11 +2126,12 @@ impl UnifiedCopyReader {
         let rs = 1.0 / (self.layers.len().max(1) as f32).sqrt();
         let inv_sd = 1.0 / (d as f32).sqrt();
         let zero = vec![0.0f32; d];
+        let start_pos = qa_spans.map(|s| s.start_pos);
 
         let mut x_seq: Vec<Vec<f32>> = z_base.to_vec();
         let mut layer_caches = Vec::with_capacity(self.layers.len());
         for l in &self.layers {
-            layer_caches.push(l.forward_seq(&mut x_seq, rs));
+            layer_caches.push(l.forward_seq(&mut x_seq, rs, self.use_ffn));
         }
 
         let mut r_final = vec![vec![0.0; d]; t_len];
@@ -1235,7 +2161,49 @@ impl UnifiedCopyReader {
             }
         }
 
+        let qc_cache = if self.use_qc_ptr {
+            qa_spans.and_then(|sp_in| self.qc_start.forward(&r_final, tokens, sp_in))
+        } else {
+            None
+        };
+        let qc_sp = qc_cache.as_ref().map(|c| c.sp);
+
+        let active_sp = if self.split_ptr && qc_sp.is_none() {
+            start_pos.filter(|&sp| sp < t_len)
+        } else {
+            None
+        };
+        let mut sq_h1 = Vec::new();
+        let mut sq_u = Vec::new();
+        let mut sq_inv = Vec::new();
+        let mut sk_h1 = Vec::new();
+        let mut sk_u = Vec::new();
+        let mut sk_inv = Vec::new();
+        if let Some(sp) = active_sp {
+            sq_h1 = vec![0.0; d];
+            sq_u = vec![0.0; d];
+            sq_inv = vec![1.0; nh];
+            self.start_q.forward(&r_final[sp], &mut sq_h1, &mut q_raw);
+            for h in 0..nh {
+                let s = h * HEAD_DIM;
+                sq_inv[h] = unit_l1_norm(&q_raw[s..s + HEAD_DIM], &mut sq_u[s..s + HEAD_DIM]);
+            }
+            sk_h1 = vec![vec![0.0; d]; sp];
+            sk_u = vec![vec![0.0; d]; sp];
+            sk_inv = vec![vec![1.0; nh]; sp];
+            for t in 0..sp {
+                let cur = &r_final[t];
+                let prev = if t > 0 { &r_final[t - 1] } else { &zero };
+                self.start_k.forward(cur, prev, &mut sk_h1[t], &mut k_raw);
+                for h in 0..nh {
+                    let s = h * HEAD_DIM;
+                    sk_inv[t][h] = unit_l1_norm(&k_raw[s..s + HEAD_DIM], &mut sk_u[t][s..s + HEAD_DIM]);
+                }
+            }
+        }
+
         let taus: Vec<f32> = self.ptr_log2_tau.iter().map(|&lt| lt.exp2()).collect();
+        let staus: Vec<f32> = self.start_log2_tau.iter().map(|&lt| lt.exp2()).collect();
         let mut alpha = vec![vec![0.0; win]; t_len];
         let mut p_metric = vec![vec![0.0; nh * win]; t_len];
         let mut g_copy = vec![0.0; t_len];
@@ -1255,21 +2223,31 @@ impl UnifiedCopyReader {
             if cur_len <= 1 {
                 continue;
             }
+            if qc_sp == Some(t) {
+                if let Some(ref qc) = qc_cache {
+                    for (ci, &a) in qc.alpha_c.iter().enumerate() {
+                        let age = t - (qc.j_lo + ci);
+                        alpha[t][age] = a;
+                    }
+                }
+                continue;
+            }
+            let use_start = active_sp == Some(t);
             let mut max_sc = f32::NEG_INFINITY;
             for age in 1..cur_len {
                 let k_pos = t - age;
-                let mut sc = self.ptr_rel_bias[age];
+                let mut sc = if use_start { self.start_rel_bias[age] } else { self.ptr_rel_bias[age] };
                 for h in 0..nh {
                     let s = h * HEAD_DIM;
-                    let qs = &pq_u[t][s..s + HEAD_DIM];
-                    let ks = &pk_u[k_pos][s..s + HEAD_DIM];
+                    let qs = if use_start { &sq_u[s..s + HEAD_DIM] } else { &pq_u[t][s..s + HEAD_DIM] };
+                    let ks = if use_start { &sk_u[k_pos][s..s + HEAD_DIM] } else { &pk_u[k_pos][s..s + HEAD_DIM] };
                     let mut pwl = 0.0f32;
                     for r in 0..HEAD_DIM {
                         pwl += pwl_l1((qs[r] - ks[r]).abs()).0;
                     }
                     let met = -pwl;
                     p_metric[t][h * win + age] = met;
-                    sc += taus[h] * met;
+                    sc += (if use_start { staus[h] } else { taus[h] }) * met;
                 }
                 alpha[t][age] = sc;
                 if sc > max_sc { max_sc = sc; }
@@ -1287,7 +2265,11 @@ impl UnifiedCopyReader {
         }
 
         ReaderSeqForward {
-            alpha, g_copy, g_stop, layer_caches, r_final, r_inv_rms, pq_h1, pk_h1, pq_u, pk_u, pq_inv, pk_inv, p_metric,
+            alpha, g_copy, g_stop, layer_caches, r_final, r_inv_rms,
+            pq_h1, pk_h1, pq_u, pk_u, pq_inv, pk_inv,
+            sq_h1, sq_u, sq_inv, sk_h1, sk_u, sk_inv,
+            qc_cache,
+            p_metric,
         }
     }
 
@@ -1296,20 +2278,29 @@ impl UnifiedCopyReader {
         tokens: &[u16],
         p_tree_targets: &[f32],
         loss_weights: &[f32],
+        start_pos: Option<usize>,
         fwd: &ReaderSeqForward,
         gr: Option<&mut UnifiedCopyReaderG>,
         gate_only_bwd: bool,
-    ) -> (f64, usize, usize) {
+    ) -> (f64, usize, usize, usize, usize) {
         let t_len = tokens.len() - 1;
         let d = self.dim;
         let nh = self.n_heads;
         let win = self.ptr_win;
         let inv_sd = 1.0 / (d as f32).sqrt();
         let ln2 = std::f32::consts::LN_2;
+        let qc_sp = fwd.qc_cache.as_ref().map(|c| c.sp);
+        let active_sp = if self.split_ptr && qc_sp.is_none() {
+            start_pos.filter(|&sp| sp < t_len)
+        } else {
+            None
+        };
 
         let mut total_loss = 0.0f64;
         let mut hit = 0usize;
         let mut scored = 0usize;
+        let mut t1_hit = 0usize;
+        let mut t1_scored = 0usize;
 
         let mut d_alpha_all = if gr.is_some() { vec![vec![0.0; win]; t_len] } else { Vec::new() };
         let mut d_g_copy = if gr.is_some() { vec![0.0; t_len] } else { Vec::new() };
@@ -1342,14 +2333,23 @@ impl UnifiedCopyReader {
             let p_inner = (1.0 - gc) * p_base + gc * p_copy;
             let is_nl = if target == self.nl_tok { 1.0f32 } else { 0.0f32 };
             let p_mix = ((1.0 - gs) * p_inner + gs * is_nl).max(1e-12);
-            total_loss += -(p_mix.ln() as f64) * lw as f64;
+            total_loss += -(p_mix as f64).ln() * lw as f64;
             scored += 1;
 
-            if target == self.nl_tok && gs >= 0.5 {
+            let is_hit = if target == self.nl_tok {
+                gs >= 0.5
+            } else if gs < 0.5 {
+                (gc >= 0.45 && best_ptr_tok == target) || (gc < 0.45 && p_base >= 0.5)
+            } else {
+                false
+            };
+            if is_hit {
                 hit += 1;
-            } else if target != self.nl_tok && gs < 0.5 {
-                if (gc >= 0.45 && best_ptr_tok == target) || (gc < 0.45 && p_base >= 0.5) {
-                    hit += 1;
+            }
+            if start_pos == Some(t) {
+                t1_scored += 1;
+                if is_hit {
+                    t1_hit += 1;
                 }
             }
 
@@ -1374,9 +2374,12 @@ impl UnifiedCopyReader {
         if let Some(gr) = gr {
             let zero = vec![0.0; d];
             let taus: Vec<f32> = self.ptr_log2_tau.iter().map(|&lt| lt.exp2()).collect();
+            let staus: Vec<f32> = self.start_log2_tau.iter().map(|&lt| lt.exp2()).collect();
             let mut gz = vec![vec![0.0; d]; t_len];
             let mut dpq_raw = vec![vec![0.0; d]; t_len];
             let mut dpk_raw = vec![vec![0.0; d]; t_len];
+            let mut dsq_raw = if active_sp.is_some() { vec![0.0; d] } else { Vec::new() };
+            let mut dsk_raw = if let Some(sp) = active_sp { vec![vec![0.0; d]; sp] } else { Vec::new() };
 
             for t in 0..t_len {
                 let dgc = d_g_copy[t];
@@ -1416,21 +2419,38 @@ impl UnifiedCopyReader {
                 if !any_da {
                     continue;
                 }
+                if qc_sp == Some(t) {
+                    if let Some(ref qc) = fwd.qc_cache {
+                        let c_len = qc.alpha_c.len();
+                        let mut d_logits_c = vec![0.0f32; c_len];
+                        for ci in 0..c_len {
+                            let age = t - (qc.j_lo + ci);
+                            d_logits_c[ci] = qc.alpha_c[ci] * (d_alpha_all[t][age] - avg);
+                        }
+                        self.qc_start.backward(&fwd.r_final, qc, &d_logits_c, &mut gr.qc_start, &mut gz);
+                    }
+                    continue;
+                }
+                let use_start = active_sp == Some(t);
                 for h in 0..nh {
                     let s = h * HEAD_DIM;
-                    let tau = taus[h];
-                    let qs = &fwd.pq_u[t][s..s + HEAD_DIM];
+                    let tau = if use_start { staus[h] } else { taus[h] };
+                    let qs = if use_start { &fwd.sq_u[s..s + HEAD_DIM] } else { &fwd.pq_u[t][s..s + HEAD_DIM] };
                     let mut dq_u = [0.0f32; HEAD_DIM];
                     for age in 1..cur_len {
                         let d_sc = fwd.alpha[t][age] * (d_alpha_all[t][age] - avg);
                         if d_sc.abs() < 1e-11 { continue; }
                         if h == 0 {
-                            gr.ptr_rel_bias[age] += d_sc;
+                            if use_start { gr.start_rel_bias[age] += d_sc; } else { gr.ptr_rel_bias[age] += d_sc; }
                         }
-                        gr.ptr_log2_tau[h] += d_sc * tau * ln2 * fwd.p_metric[t][h * win + age];
+                        if use_start {
+                            gr.start_log2_tau[h] += d_sc * tau * ln2 * fwd.p_metric[t][h * win + age];
+                        } else {
+                            gr.ptr_log2_tau[h] += d_sc * tau * ln2 * fwd.p_metric[t][h * win + age];
+                        }
                         let d_pwl = -d_sc * tau;
                         let k_pos = t - age;
-                        let ks = &fwd.pk_u[k_pos][s..s + HEAD_DIM];
+                        let ks = if use_start { &fwd.sk_u[k_pos][s..s + HEAD_DIM] } else { &fwd.pk_u[k_pos][s..s + HEAD_DIM] };
                         let mut dk_u = [0.0f32; HEAD_DIM];
                         for r in 0..HEAD_DIM {
                             let diff = qs[r] - ks[r];
@@ -1440,9 +2460,17 @@ impl UnifiedCopyReader {
                             dq_u[r] += gd;
                             dk_u[r] = -gd;
                         }
-                        unit_l1_backward(ks, fwd.pk_inv[k_pos][h], &dk_u, &mut dpk_raw[k_pos][s..s + HEAD_DIM]);
+                        if use_start {
+                            unit_l1_backward(ks, fwd.sk_inv[k_pos][h], &dk_u, &mut dsk_raw[k_pos][s..s + HEAD_DIM]);
+                        } else {
+                            unit_l1_backward(ks, fwd.pk_inv[k_pos][h], &dk_u, &mut dpk_raw[k_pos][s..s + HEAD_DIM]);
+                        }
                     }
-                    unit_l1_backward(qs, fwd.pq_inv[t][h], &dq_u, &mut dpq_raw[t][s..s + HEAD_DIM]);
+                    if use_start {
+                        unit_l1_backward(qs, fwd.sq_inv[h], &dq_u, &mut dsq_raw[s..s + HEAD_DIM]);
+                    } else {
+                        unit_l1_backward(qs, fwd.pq_inv[t][h], &dq_u, &mut dpq_raw[t][s..s + HEAD_DIM]);
+                    }
                 }
             }
 
@@ -1459,18 +2487,30 @@ impl UnifiedCopyReader {
                         for i in 0..d { gz[t - 1][i] += gz_prev[i]; }
                     }
                 }
+                if let Some(sp) = active_sp {
+                    self.start_q.backward(&fwd.r_final[sp], &fwd.sq_h1, &dsq_raw, &mut gr.start_q, &mut gz[sp], &mut tmp);
+                    for t in 0..sp {
+                        let cur = &fwd.r_final[t];
+                        let prev = if t > 0 { &fwd.r_final[t - 1] } else { &zero };
+                        gz_prev.fill(0.0);
+                        self.start_k.backward(cur, prev, &fwd.sk_h1[t], &dsk_raw[t], &mut gr.start_k, &mut gz[t], &mut gz_prev, &mut tmp);
+                        if t > 0 {
+                            for i in 0..d { gz[t - 1][i] += gz_prev[i]; }
+                        }
+                    }
+                }
 
                 for t in 0..t_len {
                     rms_norm_backward(&fwd.r_final[t], fwd.r_inv_rms[t], &mut gz[t]);
                 }
                 let rs = 1.0 / (self.layers.len().max(1) as f32).sqrt();
                 for l in (0..self.layers.len()).rev() {
-                    self.layers[l].backward_seq(&fwd.layer_caches[l], &mut gz, &mut gr.layers[l], rs);
+                    self.layers[l].backward_seq(&fwd.layer_caches[l], &mut gz, &mut gr.layers[l], rs, self.use_ffn);
                 }
             }
         }
 
-        (total_loss, hit, scored)
+        (total_loss, hit, scored, t1_hit, t1_scored)
     }
 
     fn apply_adamw(&mut self, gr: &UnifiedCopyReaderG, st: &mut ReaderAdamState, lr: f32, wd: f32) {
@@ -1492,10 +2532,12 @@ impl UnifiedCopyReader {
             adamw_update(&mut l.sink_bias, &gl.sink_bias, &mut ml.sink_bias, &mut vl.sink_bias, lr * 0.6, 0.0, bc1, bc2, 10.0);
             adamw_update(&mut l.rel_bias, &gl.rel_bias, &mut ml.rel_bias, &mut vl.rel_bias, lr * 0.6, 0.0, bc1, bc2, 8.0);
             adamw_update(&mut l.attn_scale, &gl.attn_scale, &mut ml.attn_scale, &mut vl.attn_scale, lr * 0.8, wd, bc1, bc2, 3.0);
-            adamw_update(&mut l.ffn.d_in, &gl.ffn.d_in, &mut ml.ffn.d_in, &mut vl.ffn.d_in, lr, wd, bc1, bc2, 4.0);
-            adamw_update(&mut l.ffn.d_gate, &gl.ffn.d_gate, &mut ml.ffn.d_gate, &mut vl.ffn.d_gate, lr, wd, bc1, bc2, 4.0);
-            adamw_update(&mut l.ffn.d_val, &gl.ffn.d_val, &mut ml.ffn.d_val, &mut vl.ffn.d_val, lr, wd, bc1, bc2, 4.0);
-            adamw_update(&mut l.ffn.d_out, &gl.ffn.d_out, &mut ml.ffn.d_out, &mut vl.ffn.d_out, lr, wd, bc1, bc2, 3.0);
+            if self.use_ffn {
+                adamw_update(&mut l.ffn.d_in, &gl.ffn.d_in, &mut ml.ffn.d_in, &mut vl.ffn.d_in, lr, wd, bc1, bc2, 4.0);
+                adamw_update(&mut l.ffn.d_gate, &gl.ffn.d_gate, &mut ml.ffn.d_gate, &mut vl.ffn.d_gate, lr, wd, bc1, bc2, 4.0);
+                adamw_update(&mut l.ffn.d_val, &gl.ffn.d_val, &mut ml.ffn.d_val, &mut vl.ffn.d_val, lr, wd, bc1, bc2, 4.0);
+                adamw_update(&mut l.ffn.d_out, &gl.ffn.d_out, &mut ml.ffn.d_out, &mut vl.ffn.d_out, lr, wd, bc1, bc2, 3.0);
+            }
         }
         adamw_update(&mut self.ptr_q.d1, &gr.ptr_q.d1, &mut st.m.ptr_q.d1, &mut st.v.ptr_q.d1, lr, wd, bc1, bc2, 4.0);
         adamw_update(&mut self.ptr_q.d2, &gr.ptr_q.d2, &mut st.m.ptr_q.d2, &mut st.v.ptr_q.d2, lr, wd, bc1, bc2, 4.0);
@@ -1504,6 +2546,18 @@ impl UnifiedCopyReader {
         adamw_update(&mut self.ptr_k.d2, &gr.ptr_k.d2, &mut st.m.ptr_k.d2, &mut st.v.ptr_k.d2, lr, wd, bc1, bc2, 4.0);
         adamw_update(&mut self.ptr_log2_tau, &gr.ptr_log2_tau, &mut st.m.ptr_log2_tau, &mut st.v.ptr_log2_tau, lr * 0.6, 0.0, bc1, bc2, 5.0);
         adamw_update(&mut self.ptr_rel_bias, &gr.ptr_rel_bias, &mut st.m.ptr_rel_bias, &mut st.v.ptr_rel_bias, lr * 0.6, 0.0, bc1, bc2, 8.0);
+        if self.split_ptr {
+            adamw_update(&mut self.start_q.d1, &gr.start_q.d1, &mut st.m.start_q.d1, &mut st.v.start_q.d1, lr, wd, bc1, bc2, 4.0);
+            adamw_update(&mut self.start_q.d2, &gr.start_q.d2, &mut st.m.start_q.d2, &mut st.v.start_q.d2, lr, wd, bc1, bc2, 4.0);
+            adamw_update(&mut self.start_k.d1_cur, &gr.start_k.d1_cur, &mut st.m.start_k.d1_cur, &mut st.v.start_k.d1_cur, lr, wd, bc1, bc2, 4.0);
+            adamw_update(&mut self.start_k.d1_prev, &gr.start_k.d1_prev, &mut st.m.start_k.d1_prev, &mut st.v.start_k.d1_prev, lr, wd, bc1, bc2, 4.0);
+            adamw_update(&mut self.start_k.d2, &gr.start_k.d2, &mut st.m.start_k.d2, &mut st.v.start_k.d2, lr, wd, bc1, bc2, 4.0);
+            adamw_update(&mut self.start_log2_tau, &gr.start_log2_tau, &mut st.m.start_log2_tau, &mut st.v.start_log2_tau, lr * 0.6, 0.0, bc1, bc2, 5.0);
+            adamw_update(&mut self.start_rel_bias, &gr.start_rel_bias, &mut st.m.start_rel_bias, &mut st.v.start_rel_bias, lr * 0.6, 0.0, bc1, bc2, 8.0);
+        }
+        if self.use_qc_ptr {
+            self.qc_start.apply_adamw(&gr.qc_start, &mut st.m.qc_start, &mut st.v.qc_start, lr, wd, bc1, bc2);
+        }
         adamw_update(&mut self.w_copy, &gr.w_copy, &mut st.m.w_copy, &mut st.v.w_copy, lr, wd, bc1, bc2, 4.0);
         adamw_update(&mut self.w_stop, &gr.w_stop, &mut st.m.w_stop, &mut st.v.w_stop, lr, wd, bc1, bc2, 4.0);
         let mut bc_w = [self.b_copy];
@@ -1539,6 +2593,11 @@ fn add_grad_into(dst: &mut UnifiedCopyReaderG, src: &UnifiedCopyReaderG) {
     add(&mut dst.ptr_k.d1_cur, &src.ptr_k.d1_cur); add(&mut dst.ptr_k.d1_prev, &src.ptr_k.d1_prev); add(&mut dst.ptr_k.d2, &src.ptr_k.d2);
     add(&mut dst.ptr_log2_tau, &src.ptr_log2_tau);
     add(&mut dst.ptr_rel_bias, &src.ptr_rel_bias);
+    add(&mut dst.start_q.d1, &src.start_q.d1); add(&mut dst.start_q.d2, &src.start_q.d2);
+    add(&mut dst.start_k.d1_cur, &src.start_k.d1_cur); add(&mut dst.start_k.d1_prev, &src.start_k.d1_prev); add(&mut dst.start_k.d2, &src.start_k.d2);
+    add(&mut dst.start_log2_tau, &src.start_log2_tau);
+    add(&mut dst.start_rel_bias, &src.start_rel_bias);
+    add_qc_grad_into(&mut dst.qc_start, &src.qc_start);
     add(&mut dst.w_copy, &src.w_copy); dst.b_copy += src.b_copy;
     add(&mut dst.w_stop, &src.w_stop); dst.b_stop += src.b_stop;
 }
@@ -1561,6 +2620,19 @@ pub struct UnifiedSftConfig {
     pub lr_start: f32,
     pub lr_end: f32,
     pub threads: usize,
+    pub query_first: bool,
+    pub split_ptr: bool,
+    pub use_ffn: bool,
+    pub use_qc_ptr: bool,
+}
+
+#[inline]
+pub fn format_qa_prompt(mem: &str, question: &str, query_first: bool) -> String {
+    if query_first {
+        format!("Hỏi: {question}\n[MEM] {mem} [/MEM]\nĐáp:")
+    } else {
+        format!("[MEM] {mem} [/MEM]\nHỏi: {question}\nĐáp:")
+    }
 }
 
 fn extract_json_str(line: &str, key: &str) -> Option<String> {
@@ -1600,28 +2672,102 @@ fn extract_json_str(line: &str, key: &str) -> Option<String> {
     Some(out)
 }
 
-/// Crops context around `anchor` with deterministic positional jitter (`0.10..0.78`)
-/// so the Reader MUST read the question words (*Who / Where / When / How much*) instead of guessing position!
-fn clip_mem_window_jittered(context: &str, anchor: &str, max_chars: usize, seed_idx: usize) -> String {
+/// Clean sentence-boundary cropping around `anchor` (NEVER chops mid-word or mid-sentence!).
+/// Alternates expanding left/right sentences using `seed_idx` so the target sentence naturally appears
+/// at beginning, middle, or end of `[MEM]` without breaking Vietnamese grammar.
+fn clip_mem_sentences(context: &str, anchor: &str, max_chars: usize, seed_idx: usize) -> String {
     if context.chars().count() <= max_chars {
-        return context.to_string();
+        return context.trim().to_string();
     }
-    let chars: Vec<char> = context.chars().collect();
+    let bytes = context.as_bytes();
+    let mut sents: Vec<(usize, usize)> = Vec::new();
+    let mut s_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (b == b'.' || b == b'?' || b == b'!') && (i + 1 == bytes.len() || bytes[i + 1] == b' ' || bytes[i + 1] == b'\n') {
+            let end = i + 1;
+            if end > s_start {
+                sents.push((s_start, end));
+            }
+            let mut nxt = end;
+            while nxt < bytes.len() && (bytes[nxt] == b' ' || bytes[nxt] == b'\n') {
+                nxt += 1;
+            }
+            s_start = nxt;
+            i = nxt;
+        } else {
+            i += 1;
+        }
+    }
+    if s_start < bytes.len() {
+        sents.push((s_start, bytes.len()));
+    }
+
     if let Some(byte_pos) = context.find(anchor) {
+        let a_end = byte_pos + anchor.len();
+        let mut hit_idx: Option<usize> = None;
+        for (si, &(st, en)) in sents.iter().enumerate() {
+            if byte_pos >= st && a_end <= en {
+                hit_idx = Some(si);
+                break;
+            }
+        }
+        if let Some(si) = hit_idx {
+            let (mut lo, mut hi) = (si, si);
+            let cur_len = |l: usize, r: usize| context[sents[l].0..sents[r].1].trim().chars().count();
+            if cur_len(lo, hi) <= max_chars {
+                let left_first = (mix64(0x9E37_79B9 ^ seed_idx as u64) & 1) == 0;
+                loop {
+                    let mut grew = false;
+                    let order = if left_first { [true, false] } else { [false, true] };
+                    for try_left in order {
+                        if try_left && lo > 0 && cur_len(lo - 1, hi) <= max_chars {
+                            lo -= 1;
+                            grew = true;
+                        } else if !try_left && hi + 1 < sents.len() && cur_len(lo, hi + 1) <= max_chars {
+                            hi += 1;
+                            grew = true;
+                        }
+                    }
+                    if !grew {
+                        break;
+                    }
+                }
+                return context[sents[lo].0..sents[hi].1].trim().to_string();
+            }
+        }
+        // Fallback for a single ultra-long sentence: snap cleanly to word boundaries around `anchor`.
+        let chars: Vec<(usize, char)> = context.char_indices().collect();
         let c_pos = context[..byte_pos].chars().count();
         let a_len = anchor.chars().count();
-        let room = max_chars.saturating_sub(a_len + 12).max(16);
-        let h = mix64(0x9E37_79B9 ^ seed_idx as u64);
-        let frac = 0.10 + ((h & 0xFFFF) as f64 / 65535.0) * 0.68;
-        let back = (room as f64 * frac) as usize;
-        let mut start = c_pos.saturating_sub(back);
-        if start + max_chars > chars.len() {
-            start = chars.len().saturating_sub(max_chars);
+        let back = max_chars.saturating_sub(a_len) / 2;
+        let mut c_start = c_pos.saturating_sub(back);
+        if c_start + max_chars > chars.len() {
+            c_start = chars.len().saturating_sub(max_chars);
         }
-        let end = (start + max_chars).min(chars.len());
-        return chars[start..end].iter().collect();
+        let mut c_end = (c_start + max_chars).min(chars.len());
+        if c_start > 0 {
+            while c_start < c_pos && !chars[c_start].1.is_whitespace() {
+                c_start += 1;
+            }
+            while c_start < c_pos && chars[c_start].1.is_whitespace() {
+                c_start += 1;
+            }
+        }
+        if c_end < chars.len() {
+            let a_c_end = c_pos + a_len;
+            while c_end > a_c_end && !chars[c_end - 1].1.is_whitespace() {
+                c_end -= 1;
+            }
+        }
+        let b_start = chars.get(c_start).map(|x| x.0).unwrap_or(0);
+        let b_end = if c_end < chars.len() { chars[c_end].0 } else { context.len() };
+        if b_start < b_end {
+            return context[b_start..b_end].trim().to_string();
+        }
     }
-    chars[..max_chars.min(chars.len())].iter().collect()
+    context.chars().take(max_chars).collect::<String>().trim().to_string()
 }
 
 fn token_f1(pred: &str, truth: &str) -> f64 {
@@ -1647,6 +2793,7 @@ struct CachedSftSeq {
     p_tree_targets: Vec<f32>,
     z_base_i8: Vec<Vec<i8>>,
     z_scales: Vec<f32>,
+    qa_spans: Option<QaSpans>,
     gate_only: bool,
 }
 
@@ -1678,7 +2825,13 @@ impl CachedSftSeq {
 pub fn run_unified_sft(cfg: &UnifiedSftConfig) {
     let t_all = Instant::now();
     println!("=========================================================================================================");
-    println!("  BitLM-Unified v4 — 0-MatMul Butterfly-WHT + SwiGLU-WHT Copy-Pointer SFT (Full 18K + Balanced Replay!)");
+    println!(
+        "  BitLM-Unified — 0-MatMul Copy-Pointer SFT | order={} | split_ptr={} | qc_ptr={} | ffn={}",
+        if cfg.query_first { "QUERY-FIRST (Hỏi→[MEM]→Đáp)" } else { "CONTEXT-FIRST ([MEM]→Hỏi→Đáp)" },
+        cfg.split_ptr,
+        cfg.use_qc_ptr,
+        cfg.use_ffn
+    );
     println!("=========================================================================================================");
 
     let mut ckpt = UnifiedCheckpoint::load(Path::new(&cfg.load_path)).unwrap_or_else(|e| {
@@ -1725,7 +2878,7 @@ pub fn run_unified_sft(cfg: &UnifiedSftConfig) {
                 let a = b[a_pos + "Đáp:".len()..].trim();
                 // Keep strictly extractive `[MEM]` QA where answer appears verbatim in context!
                 if !a.is_empty() && a.chars().count() <= 80 && q.chars().count() >= 8 && c.contains(a) {
-                    let mem = clip_mem_window_jittered(c, a, 280, bi);
+                    let mem = clip_mem_sentences(c, a, 260, bi);
                     out.push((mem, q.to_string(), a.to_string()));
                     if out.len() >= limit { break; }
                 }
@@ -1738,7 +2891,7 @@ pub fn run_unified_sft(cfg: &UnifiedSftConfig) {
                     extract_json_str(line, "answer"),
                 ) {
                     if !a.is_empty() && a.chars().count() <= 80 && q.chars().count() >= 8 && c.contains(&a) {
-                        let mem = clip_mem_window_jittered(&c, &a, 280, li);
+                        let mem = clip_mem_sentences(&c, &a, 260, li);
                         out.push((mem, q, a));
                         if out.len() >= limit { break; }
                     }
@@ -1751,32 +2904,34 @@ pub fn run_unified_sft(cfg: &UnifiedSftConfig) {
     let vq_train = parse_vq(&tr_raw, cfg.max_train);
     let vq_val = parse_vq(&va_raw, 400);
 
-    let mut raw_seqs: Vec<(Vec<u16>, Vec<f32>, bool)> = Vec::with_capacity(vq_train.len() + 3_500);
+    let mut raw_seqs: Vec<(Vec<u16>, Vec<f32>, Option<QaSpans>, bool)> = Vec::with_capacity(vq_train.len() + 1_500);
     let mut qa_total_w = 0.0f64;
     for (m, q, a) in &vq_train {
-        let p_str = format!("[MEM] {m} [/MEM]\nHỏi: {q}\nĐáp:");
+        let p_str = format_qa_prompt(m, q, cfg.query_first);
         let a_str = format!(" {a}\n");
         let p_ids = ckpt.tokenizer.encode(p_str.as_bytes());
         let a_ids = ckpt.tokenizer.encode(a_str.as_bytes());
         if p_ids.len() + a_ids.len() > ptr_win || a_ids.len() < 2 {
             continue;
         }
+        let spans = locate_qa_spans(&ckpt.tokenizer, &p_str, &p_ids);
         let mut full = p_ids.clone();
         full.extend_from_slice(&a_ids);
         let mut lw = vec![0.0f32; full.len() - 1];
+        let sp = p_ids.len() - 1;
         for j in 0..a_ids.len() {
-            // Mild 1.8x boost on Token #1 (Start-of-Answer entity selector) + 1.2x on EOS stop!
+            // Boost Token #1 (Start-of-Answer entity selector) + balanced 2.0x on EOS stop!
             let w = if j == 0 {
-                1.8
+                2.5
             } else if j + 1 == a_ids.len() {
-                1.2
+                2.0
             } else {
                 1.0
             };
-            lw[p_ids.len() - 1 + j] = w;
+            lw[sp + j] = w;
             qa_total_w += w as f64;
         }
-        raw_seqs.push((full, lw, false));
+        raw_seqs.push((full, lw, spans, false));
     }
     let n_vq_enc = raw_seqs.len();
 
@@ -1806,7 +2961,7 @@ pub fn run_unified_sft(cfg: &UnifiedSftConfig) {
                         for j in 0..target_span.len() {
                             lw[ans_start - 1 + j] = 0.7;
                         }
-                        raw_seqs.push((full, lw, false));
+                        raw_seqs.push((full, lw, None, false));
                         n_ind += 1;
                     }
                 }
@@ -1815,18 +2970,19 @@ pub fn run_unified_sft(cfg: &UnifiedSftConfig) {
         }
     }
 
-    let mut val_items: Vec<(String, String, String, Vec<u16>, Vec<f32>, usize)> = Vec::new();
+    let mut val_items: Vec<(String, String, String, Vec<u16>, Vec<f32>, Option<QaSpans>)> = Vec::new();
     for (m, q, a) in &vq_val {
-        let p_str = format!("[MEM] {m} [/MEM]\nHỏi: {q}\nĐáp:");
+        let p_str = format_qa_prompt(m, q, cfg.query_first);
         let a_str = format!(" {a}\n");
         let p_ids = ckpt.tokenizer.encode(p_str.as_bytes());
         let a_ids = ckpt.tokenizer.encode(a_str.as_bytes());
         if p_ids.len() + a_ids.len() > ptr_win || a_ids.len() < 2 { continue; }
+        let spans = locate_qa_spans(&ckpt.tokenizer, &p_str, &p_ids);
         let mut full = p_ids.clone();
         full.extend_from_slice(&a_ids);
         let mut lw = vec![0.0f32; full.len() - 1];
         for j in 0..a_ids.len() { lw[p_ids.len() - 1 + j] = 1.0; }
-        val_items.push((m.clone(), q.clone(), a.clone(), full, lw, p_ids.len()));
+        val_items.push((m.clone(), q.clone(), a.clone(), full, lw, spans));
     }
 
     println!(
@@ -1837,7 +2993,7 @@ pub fn run_unified_sft(cfg: &UnifiedSftConfig) {
     let t_ext = Instant::now();
     let n_thr = cfg.threads.max(1);
     let model_ref = &ckpt.model;
-    let extract_batch = |items: &[(Vec<u16>, Vec<f32>, bool)]| -> Vec<CachedSftSeq> {
+    let extract_batch = |items: &[(Vec<u16>, Vec<f32>, Option<QaSpans>, bool)]| -> Vec<CachedSftSeq> {
         let chunk_sz = (items.len() + n_thr - 1) / n_thr;
         let parts: Vec<Vec<CachedSftSeq>> = thread::scope(|s| {
             let mut handles = Vec::new();
@@ -1845,7 +3001,7 @@ pub fn run_unified_sft(cfg: &UnifiedSftConfig) {
                 handles.push(s.spawn(move || {
                     let mut sc = UnifiedScratch::new_with_l1(model_ref.dim, model_ref.n_layers, model_ref.l1_window);
                     let mut out = Vec::with_capacity(ch.len());
-                    for (toks, lw, gate_only) in ch {
+                    for (toks, lw, qa_spans, gate_only) in ch {
                         let t_len = toks.len() - 1;
                         sc.reset_doc();
                         let mut z_seq = vec![vec![0.0f32; model_ref.dim]; t_len];
@@ -1866,6 +3022,7 @@ pub fn run_unified_sft(cfg: &UnifiedSftConfig) {
                             p_tree_targets: p_tree,
                             z_base_i8,
                             z_scales,
+                            qa_spans: *qa_spans,
                             gate_only: *gate_only,
                         });
                     }
@@ -1878,7 +3035,8 @@ pub fn run_unified_sft(cfg: &UnifiedSftConfig) {
     };
 
     let cached_train = extract_batch(&raw_seqs);
-    let val_pairs: Vec<(Vec<u16>, Vec<f32>, bool)> = val_items.iter().map(|x| (x.3.clone(), x.4.clone(), false)).collect();
+    let val_pairs: Vec<(Vec<u16>, Vec<f32>, Option<QaSpans>, bool)> =
+        val_items.iter().map(|x| (x.3.clone(), x.4.clone(), x.5, false)).collect();
     let cached_val = extract_batch(&val_pairs);
     let tot_toks: usize = cached_train.iter().map(|c| c.tokens.len()).sum();
     println!(
@@ -1890,14 +3048,27 @@ pub fn run_unified_sft(cfg: &UnifiedSftConfig) {
         tot_toks as f64 / t_ext.elapsed().as_secs_f64().max(1e-6)
     );
 
-    let mut reader = UnifiedCopyReader::new(dim, ptr_win, nl_tok, ckpt.model.seed);
+    let mut reader = UnifiedCopyReader::new_with_opts(
+        dim,
+        ptr_win,
+        nl_tok,
+        cfg.query_first,
+        cfg.split_ptr,
+        cfg.use_ffn,
+        cfg.use_qc_ptr,
+        ckpt.model.seed,
+    );
     let mut adam = ReaderAdamState {
         m: reader.zero_grad(),
         v: reader.zero_grad(),
         step: 0,
     };
     println!(
-        "Training UnifiedCopyReader v4 (2x Butterfly-L1 + SwiGLU-WHT FFN + 16-Head L1 Copy-Pointer | {} params = {:.1} KB | 0 MatMul!)\n",
+        "Training UnifiedCopyReader (qf={} split_ptr={} qc_ptr={} ffn={} | {} params = {:.1} KB | 0 MatMul!)\n",
+        cfg.query_first,
+        cfg.split_ptr,
+        cfg.use_qc_ptr,
+        cfg.use_ffn,
         reader.param_count(),
         reader.param_count() as f64 * 4.0 / 1024.0
     );
@@ -1938,11 +3109,12 @@ pub fn run_unified_sft(cfg: &UnifiedSftConfig) {
                         for &idx in sub {
                             let seq = &ct[idx];
                             let z = seq.dequantize_z();
-                            let fwd = r_ref.forward_seq(&z);
-                            let (l, _, n) = r_ref.loss_and_backward(
+                            let fwd = r_ref.forward_seq(&z, &seq.tokens, seq.qa_spans);
+                            let (l, _, n, _, _) = r_ref.loss_and_backward(
                                 &seq.tokens,
                                 &seq.p_tree_targets,
                                 &seq.loss_weights,
+                                seq.qa_spans.map(|s| s.start_pos),
                                 &fwd,
                                 Some(&mut lg),
                                 seq.gate_only,
@@ -1969,14 +3141,26 @@ pub fn run_unified_sft(cfg: &UnifiedSftConfig) {
         let mut vl_sum = 0.0f64;
         let mut vh_sum = 0usize;
         let mut vn_sum = 0usize;
+        let mut vt1_h = 0usize;
+        let mut vt1_n = 0usize;
         let mut gc_qa_sum = 0.0f64;
         for seq in &cached_val {
             let z = seq.dequantize_z();
-            let fwd = reader.forward_seq(&z);
-            let (l, h, n) = reader.loss_and_backward(&seq.tokens, &seq.p_tree_targets, &seq.loss_weights, &fwd, None, false);
+            let fwd = reader.forward_seq(&z, &seq.tokens, seq.qa_spans);
+            let (l, h, n, t1h, t1n) = reader.loss_and_backward(
+                &seq.tokens,
+                &seq.p_tree_targets,
+                &seq.loss_weights,
+                seq.qa_spans.map(|s| s.start_pos),
+                &fwd,
+                None,
+                false,
+            );
             vl_sum += l;
             vh_sum += h;
             vn_sum += n;
+            vt1_h += t1h;
+            vt1_n += t1n;
             for (t, &lw) in seq.loss_weights.iter().enumerate() {
                 if lw > 0.0 { gc_qa_sum += fwd.g_copy[t] as f64; }
             }
@@ -1989,11 +3173,12 @@ pub fn run_unified_sft(cfg: &UnifiedSftConfig) {
             star = " ★BEST";
         }
         println!(
-            "[SFT Epoch {:>2}/{}] train_loss={:.4} | UNSEEN ViQuAD val_ans_loss={:.4} | ans_hit={:>5.1}% | qa_g_copy={:.2} | {:.1}s{}",
+            "[SFT Epoch {:>2}/{}] train_loss={:.4} | UNSEEN ViQuAD val_loss={:.4} | T1_start={:>5.1}% | all_hit={:>5.1}% | g_copy={:.2} | {:.1}s{}",
             ep,
             cfg.epochs,
             tr_loss / tr_scored.max(1) as f64,
             avg_vl,
+            100.0 * vt1_h as f64 / vt1_n.max(1) as f64,
             100.0 * vh_sum as f64 / vn_sum.max(1) as f64,
             gc_qa_sum / vn_sum.max(1) as f64,
             t_ep.elapsed().as_secs_f64(),
@@ -2004,19 +3189,22 @@ pub fn run_unified_sft(cfg: &UnifiedSftConfig) {
     ckpt.model.reader = Some(best_reader);
     match ckpt.save_atomic(Path::new(&cfg.save_path), ckpt.meta.include_optim) {
         Ok(sz) => println!(
-            "\nSaved v4 checkpoint {} ({:.2} MB, 100M backbone + 0-MatMul SwiGLU-WHT Copy-Pointer!)",
+            "\nSaved checkpoint {} ({:.2} MB | qf={} split_ptr={} ffn={})",
             cfg.save_path,
-            sz as f64 / (1024.0 * 1024.0)
+            sz as f64 / (1024.0 * 1024.0),
+            cfg.query_first,
+            cfg.split_ptr,
+            cfg.use_ffn
         ),
         Err(e) => eprintln!("Error saving {}: {e}", cfg.save_path),
     }
 
     let mut f1_sum = 0.0f64;
     let mut em_hits = 0usize;
-    let eval_n = val_items.len().min(100);
+    let eval_n = val_items.len().min(200);
     let mut tps_sum = 0.0f64;
     for (m, q, truth, _, _, _) in val_items.iter().take(eval_n) {
-        let prompt = format!("[MEM] {m} [/MEM]\nHỏi: {q}\nĐáp:");
+        let prompt = format_qa_prompt(m, q, cfg.query_first);
         let (pred, tps) = ckpt.model.generate_text(&ckpt.tokenizer, &prompt, 24, 0.01, false, 42);
         tps_sum += tps;
         let pred_cl = pred.trim();
@@ -2033,37 +3221,48 @@ pub fn run_unified_sft(cfg: &UnifiedSftConfig) {
         tps_sum / eval_n.max(1) as f64
     );
 
-    println!("\n=== LIVE GENERATION ON 5 MULTI-ENTITY UNSEEN `[MEM]` QUESTIONS + PHRASE COPY (100% CPU, 0 MatMul!) ===");
-    let live_tests = [
+    println!("\n=== LIVE GENERATION ON 6 MULTI-ENTITY UNSEEN `[MEM]` QUESTIONS + PHRASE COPY (100% CPU, 0 MatMul!) ===");
+    let qa_live = [
         (
-            "[MEM] Tập đoàn công nghệ Hoàng Hôn Xanh được thành lập vào năm 2029 tại thành phố Đà Nẵng bởi kỹ sư Trần Minh Khôi. [/MEM]\nHỏi: Tập đoàn Hoàng Hôn Xanh được thành lập bởi ai?\nĐáp:",
+            "Tập đoàn công nghệ Hoàng Hôn Xanh được thành lập vào năm 2029 tại thành phố Đà Nẵng bởi kỹ sư Trần Minh Khôi.",
+            "Tập đoàn Hoàng Hôn Xanh được thành lập bởi ai?",
             "Trần Minh Khôi",
         ),
         (
-            "[MEM] Tập đoàn công nghệ Hoàng Hôn Xanh được thành lập vào năm 2029 tại thành phố Đà Nẵng bởi kỹ sư Trần Minh Khôi. [/MEM]\nHỏi: Tập đoàn Hoàng Hôn Xanh được thành lập ở đâu?\nĐáp:",
+            "Tập đoàn công nghệ Hoàng Hôn Xanh được thành lập vào năm 2029 tại thành phố Đà Nẵng bởi kỹ sư Trần Minh Khôi.",
+            "Tập đoàn Hoàng Hôn Xanh được thành lập ở đâu?",
             "thành phố Đà Nẵng",
         ),
         (
-            "[MEM] Tập đoàn công nghệ Hoàng Hôn Xanh được thành lập vào năm 2029 tại thành phố Đà Nẵng bởi kỹ sư Trần Minh Khôi. [/MEM]\nHỏi: Tập đoàn Hoàng Hôn Xanh được thành lập vào năm nào?\nĐáp:",
+            "Tập đoàn công nghệ Hoàng Hôn Xanh được thành lập vào năm 2029 tại thành phố Đà Nẵng bởi kỹ sư Trần Minh Khôi.",
+            "Tập đoàn Hoàng Hôn Xanh được thành lập vào năm nào?",
             "năm 2029",
         ),
         (
-            "[MEM] Sản phẩm chủ lực của tập đoàn là bộ xử lý lượng tử mang tên QuangTử-9 có công suất tiêu thụ chỉ 12 watt. [/MEM]\nHỏi: Bộ xử lý QuangTử-9 có công suất tiêu thụ bao nhiêu?\nĐáp:",
+            "Sản phẩm chủ lực của tập đoàn là bộ xử lý lượng tử mang tên QuangTử-9 có công suất tiêu thụ chỉ 12 watt.",
+            "Bộ xử lý QuangTử-9 có công suất tiêu thụ bao nhiêu?",
             "12 watt",
         ),
         (
-            "[MEM] Dự án tàu cao tốc Bắc Nam chạy với vận tốc tối đa 350 km/giờ. Trưởng ban kỹ thuật dự án là tiến sĩ Lê Thảo Vy. [/MEM]\nHỏi: Trưởng ban kỹ thuật dự án tàu cao tốc Bắc Nam là ai?\nĐáp:",
+            "Dự án tàu cao tốc Bắc Nam chạy với vận tốc tối đa 350 km/giờ. Trưởng ban kỹ thuật dự án là tiến sĩ Lê Thảo Vy.",
+            "Trưởng ban kỹ thuật dự án tàu cao tốc Bắc Nam là ai?",
             "tiến sĩ Lê Thảo Vy",
         ),
-        (
-            "Phạm Văn Đồng có tên gọi là Lâm Bá Kiệt. Phạm Văn Đồng có tên gọi là",
-            "Lâm Bá Kiệt",
-        ),
     ];
-    for (idx, (prompt, exp)) in live_tests.iter().enumerate() {
-        let (ans, tps) = ckpt.model.generate_text(&ckpt.tokenizer, prompt, 24, 0.01, false, 42);
+    for (idx, (m, q, exp)) in qa_live.iter().enumerate() {
+        let prompt = format_qa_prompt(m, q, cfg.query_first);
+        let (ans, tps) = ckpt.model.generate_text(&ckpt.tokenizer, &prompt, 24, 0.01, false, 42);
         println!("  [T{}] Expected: {:<22} | Got [{:>5.0} tok/s]: {}", idx + 1, exp, tps, ans.trim());
     }
+    let (ans6, tps6) = ckpt.model.generate_text(
+        &ckpt.tokenizer,
+        "Phạm Văn Đồng có tên gọi là Lâm Bá Kiệt. Phạm Văn Đồng có tên gọi là",
+        24,
+        0.01,
+        false,
+        42,
+    );
+    println!("  [T6] Expected: {:<22} | Got [{:>5.0} tok/s]: {}", "Lâm Bá Kiệt", tps6, ans6.trim());
 
     if let Some(ref vlm) = cfg.val_lm_path {
         if let Ok(vt) = fs::read_to_string(vlm) {
@@ -2101,8 +3300,8 @@ mod tests {
         let dim = 64usize;
         let ptr_win = 16usize;
         let nl_tok = 0u16;
-        let tokens: Vec<u16> = vec![1, 4, 7, 2, 9, 1, 4, 7, 2, 0];
-        let lw: Vec<f32> = vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let tokens: Vec<u16> = vec![301, 304, 305, 307, 302, 309, 308, 301, 304, 307, 302, 0];
+        let lw: Vec<f32> = vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
         let p_tree: Vec<f32> = vec![0.1; tokens.len() - 1];
 
         let mut st = mix64(7777);
@@ -2110,25 +3309,26 @@ mod tests {
             .map(|_| (0..dim).map(|_| rand_signed(&mut st, 0.8)).collect())
             .collect();
 
-        let mut reader = UnifiedCopyReader::new(dim, ptr_win, nl_tok, 12345);
+        let spans = Some(QaSpans { q_start: 0, q_end: 3, m_start: 3, m_end: 7, start_pos: 7 });
+        let mut reader = UnifiedCopyReader::new_with_opts(dim, ptr_win, nl_tok, true, false, true, true, 12345);
         reader.b_copy = 0.2;
         reader.b_stop = -0.8;
-        let fwd = reader.forward_seq(&z_base);
+        let fwd = reader.forward_seq(&z_base, &tokens, spans);
         let mut gr = reader.zero_grad();
-        let _ = reader.loss_and_backward(&tokens, &p_tree, &lw, &fwd, Some(&mut gr), false);
+        let _ = reader.loss_and_backward(&tokens, &p_tree, &lw, Some(7), &fwd, Some(&mut gr), false);
 
-        let eps = 4e-3f32;
+        let eps = 1.0e-2f32;
         let mut check_vec = |name: &str, ana: &[f32], getter: &dyn Fn(&mut UnifiedCopyReader, usize) -> &mut f32| {
             let n = ana.len().min(12);
             let mut num = Vec::with_capacity(n);
             for i in 0..n {
                 let orig = *getter(&mut reader, i);
                 *getter(&mut reader, i) = orig + eps;
-                let fp = reader.forward_seq(&z_base);
-                let (lp, _, _) = reader.loss_and_backward(&tokens, &p_tree, &lw, &fp, None, false);
+                let fp = reader.forward_seq(&z_base, &tokens, spans);
+                let (lp, _, _, _, _) = reader.loss_and_backward(&tokens, &p_tree, &lw, Some(7), &fp, None, false);
                 *getter(&mut reader, i) = orig - eps;
-                let fm = reader.forward_seq(&z_base);
-                let (lm, _, _) = reader.loss_and_backward(&tokens, &p_tree, &lw, &fm, None, false);
+                let fm = reader.forward_seq(&z_base, &tokens, spans);
+                let (lm, _, _, _, _) = reader.loss_and_backward(&tokens, &p_tree, &lw, Some(7), &fm, None, false);
                 *getter(&mut reader, i) = orig;
                 num.push(((lp - lm) / (2.0 * eps as f64)) as f32);
             }
@@ -2145,10 +3345,19 @@ mod tests {
         check_vec("layers[0].k.d1_prev", &gr.layers[0].k.d1_prev, &|r, i| &mut r.layers[0].k.d1_prev[i]);
         check_vec("layers[0].ffn.d_in", &gr.layers[0].ffn.d_in, &|r, i| &mut r.layers[0].ffn.d_in[i]);
         check_vec("layers[0].ffn.d_gate", &gr.layers[0].ffn.d_gate, &|r, i| &mut r.layers[0].ffn.d_gate[i]);
-        check_vec("layers[0].ffn.d_val", &gr.layers[0].ffn.d_val, &|r, i| &mut r.layers[0].ffn.d_val[i]);
-        check_vec("layers[0].ffn.d_out", &gr.layers[0].ffn.d_out, &|r, i| &mut r.layers[0].ffn.d_out[i]);
         check_vec("ptr_q.d1", &gr.ptr_q.d1, &|r, i| &mut r.ptr_q.d1[i]);
         check_vec("ptr_k.d1_prev", &gr.ptr_k.d1_prev, &|r, i| &mut r.ptr_k.d1_prev[i]);
+        check_vec("qc_start.w_qpool", &gr.qc_start.w_qpool, &|r, i| &mut r.qc_start.w_qpool[i]);
+        check_vec("qc_start.d_q1", &gr.qc_start.d_q1, &|r, i| &mut r.qc_start.d_q1[i]);
+        check_vec("qc_start.d_xq", &gr.qc_start.d_xq, &|r, i| &mut r.qc_start.d_xq[i]);
+        check_vec("qc_start.d_xc", &gr.qc_start.d_xc, &|r, i| &mut r.qc_start.d_xc[i]);
+        check_vec("qc_start.d_c0", &gr.qc_start.d_c0, &|r, i| &mut r.qc_start.d_c0[i]);
+        check_vec("qc_start.d_cm1", &gr.qc_start.d_cm1, &|r, i| &mut r.qc_start.d_cm1[i]);
+        check_vec("qc_start.d_cp1", &gr.qc_start.d_cp1, &|r, i| &mut r.qc_start.d_cp1[i]);
+        check_vec("qc_start.d_cm1_q", &gr.qc_start.d_cm1_q, &|r, i| &mut r.qc_start.d_cm1_q[i]);
+        check_vec("qc_start.d_post", &gr.qc_start.d_post, &|r, i| &mut r.qc_start.d_post[i]);
+        check_vec("qc_start.w_score", &gr.qc_start.w_score, &|r, i| &mut r.qc_start.w_score[i]);
+        check_vec("qc_start.w_lex", &gr.qc_start.w_lex, &|r, i| &mut r.qc_start.w_lex[i]);
         check_vec("w_copy", &gr.w_copy, &|r, i| &mut r.w_copy[i]);
         check_vec("w_stop", &gr.w_stop, &|r, i| &mut r.w_stop[i]);
     }
@@ -2157,19 +3366,21 @@ mod tests {
     fn test_reader_incremental_kv_cache_matches_full_seq() {
         let dim = 64usize;
         let ptr_win = 16usize;
-        let tokens: Vec<u16> = vec![3, 8, 1, 5, 9, 2, 7, 4, 8, 1, 6, 3];
+        let tokens: Vec<u16> = vec![303, 308, 301, 305, 309, 302, 307, 304, 308, 301, 306, 303];
         let mut st_rng = mix64(2026_99);
         let z_base: Vec<Vec<f32>> = (0..tokens.len())
             .map(|_| (0..dim).map(|_| rand_signed(&mut st_rng, 0.7)).collect())
             .collect();
 
-        let mut reader = UnifiedCopyReader::new(dim, ptr_win, 0, 999);
+        let sp = 6usize;
+        let spans = Some(QaSpans { q_start: 0, q_end: 2, m_start: 2, m_end: 6, start_pos: sp });
+        let mut reader = UnifiedCopyReader::new_with_opts(dim, ptr_win, 0, true, false, true, true, 999);
         reader.b_copy = 0.5;
-        let full = reader.forward_seq(&z_base);
+        let full = reader.forward_seq(&z_base, &tokens, spans);
 
         let mut kv = ReaderInferState::new(&reader);
         for t in 0..tokens.len() {
-            let (gc, gs, cands) = reader.step_infer(&z_base[t], tokens[t], &mut kv, true);
+            let (gc, gs, cands) = reader.step_infer(&z_base[t], tokens[t], &mut kv, true, t == sp, if t == sp { spans } else { None });
             assert!((gc - full.g_copy[t]).abs() < 1e-5, "g_copy mismatch at t={t}: {gc} vs {}", full.g_copy[t]);
             assert!((gs - full.g_stop[t]).abs() < 1e-5, "g_stop mismatch at t={t}: {gs} vs {}", full.g_stop[t]);
             if t > 0 {

@@ -2645,6 +2645,10 @@ fn cmd_unified_sft(args: &[String]) {
     let mut lr_start: f32 = 0.006;
     let mut lr_end: f32 = 0.0005;
     let mut threads: usize = 0;
+    let mut query_first: bool = false;
+    let mut split_ptr: bool = false;
+    let mut use_ffn: bool = true;
+    let mut use_qc_ptr: bool = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -2668,6 +2672,10 @@ fn cmd_unified_sft(args: &[String]) {
             "--lr-start" | "--lr" => lr_start = next_arg(args, &mut i, "--lr-start").parse().unwrap_or(0.006),
             "--lr-end" => lr_end = next_arg(args, &mut i, "--lr-end").parse().unwrap_or(0.0005),
             "--threads" => threads = next_arg(args, &mut i, "--threads").parse().unwrap_or(0),
+            "--query-first" => query_first = true,
+            "--split-ptr" => split_ptr = true,
+            "--qc-ptr" => use_qc_ptr = true,
+            "--no-ffn" => use_ffn = false,
             other => {
                 eprintln!("Unknown flag for unified-sft: {other}");
                 process::exit(1);
@@ -2690,6 +2698,10 @@ fn cmd_unified_sft(args: &[String]) {
         lr_start,
         lr_end,
         threads: parse_threads(threads),
+        query_first,
+        split_ptr,
+        use_ffn,
+        use_qc_ptr,
     };
     bitlm::zero_wht_reader::run_unified_sft(&cfg);
 }
