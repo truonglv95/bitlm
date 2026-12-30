@@ -652,6 +652,16 @@ def pull_corpus_hf(out_dir: Path, repo_id: str) -> None:
             repo_type="dataset",
             local_dir=str(out_dir),
         )
+    try:
+        print(f"Downloading hf://datasets/{repo_id}/val.txt -> {out_dir / 'val.txt'} ...", flush=True)
+        hf_hub_download(
+            repo_id=repo_id,
+            filename="val.txt",
+            repo_type="dataset",
+            local_dir=str(out_dir),
+        )
+    except Exception as e:
+        print(f"  [INFO] Optional val.txt not present in dataset repo ({e})", flush=True)
     mf = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
     got_sha = sha256_file(out_dir / "train_clean.txt")
     assert got_sha == mf["train_clean_sha256"], (

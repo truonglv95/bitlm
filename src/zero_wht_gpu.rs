@@ -150,7 +150,8 @@ mod gpu_impl {
     use std::time::Instant;
 
     const SHADER_SRC: &str = include_str!("shaders/bitlm_unified.wgsl");
-    const SUBMIT_CHUNKS: usize = 16;
+    // Keep per-submit GPU duration well below Windows WDDM's 2-second TDR watchdog!
+    const SUBMIT_CHUNKS: usize = 2;
     const UNIFORM_STRIDE: usize = 256; // WebGPU guaranteed min_uniform_buffer_offset_alignment!
 
     #[repr(C)]
@@ -517,6 +518,7 @@ mod gpu_impl {
         device: wgpu::Device,
         queue: wgpu::Queue,
         adapter_info: String,
+        gpu_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
         layout: BufferLayout,
         batch_size: usize,
         res_scale: f32,
@@ -642,12 +644,55 @@ mod gpu_impl {
             ))
             .map_err(|e| format!("Failed to open GPU device {adapter_info}: {e}"))?;
 
+            // Fail-fast on ANY uncaptured Vulkan/DX12/Metal validation, OOM, or Windows TDR DeviceLost error!
+            let gpu_error: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+                std::sync::Arc::new(std::sync::Mutex::new(None));
+            {
+                let err_ref = gpu_error.clone();
+                device.on_uncaptured_error(Box::new(move |err| {
+                    let msg = format!("wgpu uncaptured error: {err}");
+                    eprintln!("[GPU ERROR] {msg}");
+                    if let Ok(mut guard) = err_ref.lock() {
+                        if guard.is_none() {
+                            *guard = Some(msg);
+                        }
+                    }
+                }));
+            }
+            {
+                let err_ref = gpu_error.clone();
+                device.set_device_lost_callback(move |reason, msg| {
+                    let full = format!("GPU device lost ({reason:?}): {msg}");
+                    eprintln!("[GPU ERROR] {full}");
+                    if let Ok(mut guard) = err_ref.lock() {
+                        if guard.is_none() {
+                            *guard = Some(full);
+                        }
+                    }
+                });
+            }
+
             let layout = BufferLayout::compute(model);
-            // Auto-clamp batch size so `states_buf` stays cleanly inside `max_storage_buffer_binding_size`!
+            // Auto-clamp batch size so `states_buf` stays cleanly inside `<= 512 MB` & adapter limits
+            // (avoids giant single-allocation driver failures & keeps each submit well under Windows 2s TDR!).
             let bytes_per_stream = (layout.stream_stride as u64) * 4;
-            let max_binding = (lim.max_storage_buffer_binding_size as u64).min(lim.max_buffer_size);
+            let max_binding = (lim.max_storage_buffer_binding_size as u64)
+                .min(lim.max_buffer_size)
+                .min(512 * 1024 * 1024);
             let max_safe_batch = ((max_binding * 85 / 100) / bytes_per_stream.max(1)).max(1) as usize;
             let batch_size = requested_batch.max(1).min(max_safe_batch);
+            let vram_mb = (
+                (layout.total_weights as u64) * 8
+                + (layout.total_sq as u64) * 4
+                + (batch_size as u64) * bytes_per_stream
+            ) as f64 / (1024.0 * 1024.0);
+            println!(
+                "  [GPU Init] {} | batch={} streams | est VRAM={:.1} MB (states={:.1} MB)",
+                adapter_info,
+                batch_size,
+                vram_mb,
+                ((batch_size as u64) * bytes_per_stream) as f64 / (1024.0 * 1024.0)
+            );
 
             let (w_vec, sq_vec, meta_vec) = pack_model_buffers(model, &layout);
             let create_buf_init = |label: &str, bytes: &[u8], usage: wgpu::BufferUsages| -> wgpu::Buffer {
@@ -818,6 +863,7 @@ mod gpu_impl {
                 device,
                 queue,
                 adapter_info,
+                gpu_error,
                 layout,
                 batch_size,
                 res_scale,
@@ -986,6 +1032,15 @@ mod gpu_impl {
                     }
                 }
                 self.queue.submit(Some(encoder.finish()));
+                // Wait per short submit (`SUBMIT_CHUNKS = 2`) so Windows WDDM's 2-second TDR watchdog NEVER fires!
+                self.device.poll(wgpu::Maintain::Wait);
+                if let Ok(guard) = self.gpu_error.lock() {
+                    if let Some(ref msg) = *guard {
+                        eprintln!("[FATAL GPU] Aborting stage to prevent saving corrupted weights: {msg}");
+                        eprintln!("            Hint: try `--device dx12` (or `--device vulkan`) or lower `--gpu-batch 64`.");
+                        std::process::exit(1);
+                    }
+                }
                 pos = slot_pos;
             }
             self.device.poll(wgpu::Maintain::Wait);
@@ -1022,8 +1077,25 @@ mod gpu_impl {
         }
 
         pub(crate) fn sync_to_cpu(&self, model: &BitLmUnified) {
+            if let Ok(guard) = self.gpu_error.lock() {
+                if let Some(ref msg) = *guard {
+                    eprintln!("[FATAL GPU] Cannot sync corrupted GPU weights to CPU: {msg}");
+                    std::process::exit(1);
+                }
+            }
             let w = self.download_f32(&self.weights_buf, self.layout.total_weights as usize);
             let sq = self.download_f32(&self.sq_buf, self.layout.total_sq as usize);
+            let nz_w = w.iter().filter(|&&x| x != 0.0).count();
+            let nan_w = w.iter().filter(|&&x| !x.is_finite()).count();
+            if nz_w == 0 || nan_w > 0 {
+                eprintln!(
+                    "[FATAL GPU] Readback integrity check failed (non_zero={nz_w}/{}, non_finite={nan_w})! \
+                     GPU driver likely hit TDR or OOM; refusing to overwrite CPU weights. \
+                     Try `--device dx12` or lower `--gpu-batch 32`.",
+                    w.len()
+                );
+                std::process::exit(1);
+            }
             unpack_to_model(model, &w, &sq);
         }
     }
