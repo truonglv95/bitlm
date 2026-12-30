@@ -329,14 +329,15 @@ mod gpu_impl {
             let off_in_emb = 0u32;
             let off_layers_base = (v * d) as u32;
             // Per layer: gate_alpha(D), gate_beta(D), ssm_scale(D), delta_scale(D), delta_beta(H),
-            //            attn_log2_tau(H), attn_sink_bias(H), attn_scale(D), w_q(D), w_k(D), w_v(D), lut(2*(c+m+u))
-            let layer_stride_w = (8 * d + 3 * h + 2 * (c_cells + m_cells + u_cells)) as u32;
+            //            attn_log2_tau(H), attn_sink_bias(H), attn_scale(D), w_q(D), w_k(D), w_v(D),
+            //            glu_gate(D), glu_val(D), glu_out(D), lut(2*(c+m+u))
+            let layer_stride_w = (11 * d + 3 * h + 2 * (c_cells + m_cells + u_cells)) as u32;
             let off_out_w = off_layers_base + (l as u32) * layer_stride_w;
             let off_out_b = off_out_w + ((v - 1) * d) as u32;
             let total_weights = off_out_b + (v - 1) as u32;
 
             let off_sq_layers_base = (v * d) as u32;
-            let layer_stride_sq = (8 * d + 3 * h + c_cells + m_cells + u_cells) as u32;
+            let layer_stride_sq = (11 * d + 3 * h + c_cells + m_cells + u_cells) as u32;
             let off_sq_out_w = off_sq_layers_base + (l as u32) * layer_stride_sq;
             let off_sq_out_b = off_sq_out_w + ((v - 1) * d) as u32;
             let total_sq = off_sq_out_b + (v - 1) as u32;
@@ -421,6 +422,9 @@ mod gpu_impl {
             for a in &layer.w_q { w.push(a.load()); }
             for a in &layer.w_k { w.push(a.load()); }
             for a in &layer.w_v { w.push(a.load()); }
+            for a in &layer.glu_gate { w.push(a.load()); }
+            for a in &layer.glu_val { w.push(a.load()); }
+            for a in &layer.glu_out { w.push(a.load()); }
             for p in &layer.lut.c_val { w.push(p[0].load()); w.push(p[1].load()); }
             for p in &layer.lut.m_val { w.push(p[0].load()); w.push(p[1].load()); }
             for p in &layer.lut.u_val { w.push(p[0].load()); w.push(p[1].load()); }
@@ -436,6 +440,9 @@ mod gpu_impl {
             for a in &layer.w_q_sq { sq.push(a.load()); }
             for a in &layer.w_k_sq { sq.push(a.load()); }
             for a in &layer.w_v_sq { sq.push(a.load()); }
+            for a in &layer.glu_gate_sq { sq.push(a.load()); }
+            for a in &layer.glu_val_sq { sq.push(a.load()); }
+            for a in &layer.glu_out_sq { sq.push(a.load()); }
             for a in &layer.lut.c_sq { sq.push(a.load()); }
             for a in &layer.lut.m_sq { sq.push(a.load()); }
             for a in &layer.lut.u_sq { sq.push(a.load()); }
@@ -500,6 +507,9 @@ mod gpu_impl {
             for a in &layer.w_q { a.store(w[wi]); wi += 1; }
             for a in &layer.w_k { a.store(w[wi]); wi += 1; }
             for a in &layer.w_v { a.store(w[wi]); wi += 1; }
+            for a in &layer.glu_gate { a.store(w[wi]); wi += 1; }
+            for a in &layer.glu_val { a.store(w[wi]); wi += 1; }
+            for a in &layer.glu_out { a.store(w[wi]); wi += 1; }
             for p in &layer.lut.c_val { p[0].store(w[wi]); p[1].store(w[wi + 1]); wi += 2; }
             for p in &layer.lut.m_val { p[0].store(w[wi]); p[1].store(w[wi + 1]); wi += 2; }
             for p in &layer.lut.u_val { p[0].store(w[wi]); p[1].store(w[wi + 1]); wi += 2; }
@@ -515,6 +525,9 @@ mod gpu_impl {
             for a in &layer.w_q_sq { a.store(sq[si]); si += 1; }
             for a in &layer.w_k_sq { a.store(sq[si]); si += 1; }
             for a in &layer.w_v_sq { a.store(sq[si]); si += 1; }
+            for a in &layer.glu_gate_sq { a.store(sq[si]); si += 1; }
+            for a in &layer.glu_val_sq { a.store(sq[si]); si += 1; }
+            for a in &layer.glu_out_sq { a.store(sq[si]); si += 1; }
             for a in &layer.lut.c_sq { a.store(sq[si]); si += 1; }
             for a in &layer.lut.m_sq { a.store(sq[si]); si += 1; }
             for a in &layer.lut.u_sq { a.store(sq[si]); si += 1; }
@@ -534,6 +547,7 @@ mod gpu_impl {
         layout: BufferLayout,
         batch_size: usize,
         res_scale: f32,
+        use_glu_wht: bool,
         train_pipeline: wgpu::ComputePipeline,
         rms_pipeline: wgpu::ComputePipeline,
         bgl: wgpu::BindGroupLayout,
@@ -888,6 +902,7 @@ mod gpu_impl {
                 layout,
                 batch_size,
                 res_scale,
+                use_glu_wht: model.use_glu_wht,
                 train_pipeline,
                 rms_pipeline,
                 bgl,
@@ -1028,7 +1043,7 @@ mod gpu_impl {
                         l1_window: self.layout.l1_window as u32,
                         off_layer_win_base: self.layout.off_layer_win_base,
                         off_stream_win_scratch: self.layout.off_stream_win_scratch,
-                        _pad0: 0,
+                        _pad0: if self.use_glu_wht { 1 } else { 0 },
                     };
                     let bytes = gp.to_bytes();
                     uniform_stage[n_slots * UNIFORM_STRIDE..n_slots * UNIFORM_STRIDE + 160]

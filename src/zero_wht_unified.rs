@@ -758,8 +758,16 @@ pub(crate) const DELTA_HEAD_DIM: usize = 32;
 pub(crate) const DELTA_TOP_K: usize = 4;
 pub(crate) const BPTT_CHUNK: usize = 16;
 
+#[inline(always)]
+fn silu_val_deriv_f32(z: f32) -> (f32, f32) {
+    let zc = z.clamp(-14.0, 14.0);
+    let s = 1.0 / (1.0 + (-zc).exp());
+    (z * s, s * (1.0 + zc * (1.0 - s)))
+}
+
 pub(crate) struct UnifiedLayer {
     pub(crate) dim: usize,
+    pub(crate) layer_idx: usize,
     pub(crate) n_heads: usize,
     pub(crate) l1_window: usize,
     pub(crate) res_scale: f32,
@@ -801,7 +809,13 @@ pub(crate) struct UnifiedLayer {
     pub(crate) w_v: Vec<AtomicF32>,
     pub(crate) w_v_sq: Vec<AtomicF32>,
 
-    // --- Sub-block 2: Channel-Mix (`WHT` + `Smooth3ResLut` + `WHT`) ---
+    // --- Sub-block 2: Channel-Mix (`WHT` + `Smooth3ResLut` + optional v7 `0-MatMul Butterfly-SwiGLU` + `WHT`) ---
+    pub(crate) glu_gate: Vec<AtomicF32>,
+    pub(crate) glu_gate_sq: Vec<AtomicF32>,
+    pub(crate) glu_val: Vec<AtomicF32>,
+    pub(crate) glu_val_sq: Vec<AtomicF32>,
+    pub(crate) glu_out: Vec<AtomicF32>,
+    pub(crate) glu_out_sq: Vec<AtomicF32>,
     pub(crate) s_c_in: Vec<f32>,
     pub(crate) s_c_out: Vec<f32>,
     pub(crate) lut: Smooth3ResLut,
@@ -856,6 +870,7 @@ impl UnifiedLayer {
         let res_scale = ((2 * n_layers) as f32).sqrt().recip();
         Self {
             dim,
+            layer_idx,
             n_heads,
             l1_window,
             res_scale,
@@ -888,19 +903,38 @@ impl UnifiedLayer {
             w_k_sq: (0..dim).map(|_| AtomicF32::new(1e-2)).collect(),
             w_v,
             w_v_sq: (0..dim).map(|_| AtomicF32::new(1e-2)).collect(),
+            glu_gate: (0..dim).map(|_| AtomicF32::new(1.0)).collect(),
+            glu_gate_sq: (0..dim).map(|_| AtomicF32::new(1e-2)).collect(),
+            glu_val: (0..dim).map(|_| AtomicF32::new(1.0)).collect(),
+            glu_val_sq: (0..dim).map(|_| AtomicF32::new(1e-2)).collect(),
+            glu_out: (0..dim).map(|_| AtomicF32::new(0.0)).collect(),
+            glu_out_sq: (0..dim).map(|_| AtomicF32::new(1e-2)).collect(),
             s_c_in,
             s_c_out,
             lut: Smooth3ResLut::new(dim, seed ^ 0xA11C_E000 ^ (layer_idx as u64 * 1009)),
         }
     }
 
-    fn total_params(&self) -> usize {
-        let base = self.lut.total_params() + self.dim * 7 + self.n_heads;
-        if self.l1_window > 0 {
-            base + self.dim + self.n_heads * 2
-        } else {
-            base
+    fn init_glu_wht(&self, seed: u64) {
+        let mut st = mix64(seed ^ 0x6100_0777 ^ ((self.layer_idx as u64 + 1) * 0x9E37_79B9));
+        for i in 0..self.dim {
+            st = mix64(st);
+            self.glu_gate[i].store(if (st & 1) == 0 { 1.0 } else { -1.0 });
+            st = mix64(st);
+            self.glu_val[i].store(if (st & 1) == 0 { 1.0 } else { -1.0 });
+            st = mix64(st);
+            self.glu_out[i].store(if (st & 1) == 0 { 0.25 } else { -0.25 });
+            self.glu_gate_sq[i].store(1e-2);
+            self.glu_val_sq[i].store(1e-2);
+            self.glu_out_sq[i].store(1e-2);
         }
+    }
+
+    fn total_params(&self, use_glu_wht: bool) -> usize {
+        let base = self.lut.total_params() + self.dim * 7 + self.n_heads;
+        let a = if self.l1_window > 0 { self.dim + self.n_heads * 2 } else { 0 };
+        let g = if use_glu_wht { self.dim * 3 } else { 0 };
+        base + a + g
     }
 
     /// Selects Top-4 sparse indices + L2-normalized positive weights, returning `(idx, val, inv_norm, active_mask)`.
@@ -946,6 +980,7 @@ impl UnifiedLayer {
         x: &mut [f32],
         st: &mut LayerExecState,
         save_t: Option<usize>,
+        use_glu_wht: bool,
         tmp1: &mut [f32],
         tmp2: &mut [f32],
         tmp3: &mut [f32],
@@ -1181,6 +1216,17 @@ impl UnifiedLayer {
             st.c_inv_rms_c[t] = inv_rms_c;
         }
         self.lut.forward(tmp2, tmp3);
+        if use_glu_wht {
+            // v7 0-MatMul Butterfly-SwiGLU with per-layer XOR octave stride `1 << (l % log2(D))`!
+            let stride_mask = 1usize << (self.layer_idx % (d.trailing_zeros() as usize));
+            for i in 0..d {
+                let zi = tmp2[i];
+                let zj = tmp2[i ^ stride_mask];
+                let (sg, _) = silu_val_deriv_f32(self.glu_gate[i].load() * zi);
+                let vv = self.glu_val[i].load() * zj;
+                tmp3[i] += self.glu_out[i].load() * sg * vv;
+            }
+        }
         fwht_f32(tmp3);
         for i in 0..d {
             x[i] += rs * self.s_c_out[i] * tmp3[i];
@@ -1199,6 +1245,7 @@ impl UnifiedLayer {
         chunk_grad: &mut [Vec<f32>],
         grad_active: &mut [bool],
         st: &mut LayerExecState,
+        use_glu_wht: bool,
         lr: f32,
         wd: f32,
         tmp1: &mut [f32],
@@ -1238,6 +1285,31 @@ impl UnifiedLayer {
             }
             fwht_f32(tmp1);
             self.lut.backward_and_update(&st.c_z_c[t], tmp1, tmp2, lr_lut, wd);
+            if use_glu_wht {
+                let stride_mask = 1usize << (self.layer_idx % (d.trailing_zeros() as usize));
+                let zc = &st.c_z_c[t];
+                for i in 0..d {
+                    let j = i ^ stride_mask;
+                    let zi = zc[i];
+                    let zj = zc[j];
+                    let gi = tmp1[i];
+                    let dg = self.glu_gate[i].load();
+                    let dv = self.glu_val[i].load();
+                    let dout = self.glu_out[i].load();
+                    let (sg, dsg) = silu_val_deriv_f32(dg * zi);
+                    let vv = dv * zj;
+                    // Contribution from own slot `i`
+                    tmp2[i] += gi * dout * vv * dsg * dg;
+                    // Exact partner-involution contribution from slot `j = i ^ stride_mask`
+                    let (sg_j, _) = silu_val_deriv_f32(self.glu_gate[j].load() * zj);
+                    tmp2[i] += tmp1[j] * self.glu_out[j].load() * sg_j * self.glu_val[j].load();
+                    if lr > 0.0 {
+                        rms_update_fast(&self.glu_out[i], &self.glu_out_sq[i], gi * sg * vv, lr_scale, decay, 2.5);
+                        rms_update_fast(&self.glu_gate[i], &self.glu_gate_sq[i], gi * dout * vv * dsg * zi, lr_scale, decay, 2.5);
+                        rms_update_fast(&self.glu_val[i], &self.glu_val_sq[i], gi * dout * sg * zj, lr_scale, decay, 2.5);
+                    }
+                }
+            }
             fwht_f32(tmp2);
             for i in 0..d {
                 tmp2[i] *= self.s_c_in[i];
@@ -1790,6 +1862,7 @@ pub(crate) struct BitLmUnified {
     pub(crate) dim: usize,
     pub(crate) n_layers: usize,
     pub(crate) l1_window: usize,
+    pub(crate) use_glu_wht: bool,
     pub(crate) seed: u64,
     pub(crate) s_m1: Vec<f32>,
     pub(crate) s_m2: Vec<f32>,
@@ -1892,6 +1965,7 @@ impl BitLmUnified {
             dim,
             n_layers,
             l1_window,
+            use_glu_wht: false,
             seed,
             s_m1,
             s_m2,
@@ -1907,9 +1981,16 @@ impl BitLmUnified {
         }
     }
 
+    pub(crate) fn enable_glu_wht(&mut self) {
+        self.use_glu_wht = true;
+        for l in &self.layers {
+            l.init_glu_wht(self.seed);
+        }
+    }
+
     pub(crate) fn total_params(&self) -> usize {
         self.in_emb.len()
-            + self.layers.iter().map(|l| l.total_params()).sum::<usize>()
+            + self.layers.iter().map(|l| l.total_params(self.use_glu_wht)).sum::<usize>()
             + self.out_w.len()
             + self.out_b.len()
             + self.reader.as_ref().map(|r| r.param_count()).unwrap_or(0)
@@ -2050,6 +2131,7 @@ impl BitLmUnified {
                 x_out,
                 &mut sc.layer_states[l],
                 save_t,
+                self.use_glu_wht,
                 &mut sc.tmp1,
                 &mut sc.tmp2,
                 &mut sc.tmp3,
@@ -2124,6 +2206,7 @@ impl BitLmUnified {
                         &mut sc.chunk_grad,
                         &mut sc.chunk_active,
                         &mut sc.layer_states[l],
+                        self.use_glu_wht,
                         lr,
                         wd,
                         &mut sc.tmp1,
@@ -2376,7 +2459,9 @@ impl BitLmUnified {
             None
         };
         let use_reader = self.reader.is_some() && is_qa_prompt;
-        let mut reader_kv = if use_reader {
+        let use_bidir_v3 = self.reader.as_ref().map(|r| r.use_qc_ptr && r.qc_start.qc_v3).unwrap_or(false) && qa_spans.is_some();
+        let mut z_prompt = if use_bidir_v3 { Vec::with_capacity(ids.len()) } else { Vec::new() };
+        let mut reader_kv = if use_reader && !use_bidir_v3 {
             self.reader.as_ref().map(crate::zero_wht_reader::ReaderInferState::new)
         } else {
             None
@@ -2388,7 +2473,9 @@ impl BitLmUnified {
             let t_m1 = if i >= 1 { ids[i - 1] } else { cur };
             let t_m2 = if i >= 2 { ids[i - 2] } else { t_m1 };
             let _ = self.step_forward(cur, t_m1, t_m2, None, &mut sc, &mut z);
-            if let (Some(reader), Some(rkv)) = (&self.reader, &mut reader_kv) {
+            if use_bidir_v3 {
+                z_prompt.push(z.clone());
+            } else if let (Some(reader), Some(rkv)) = (&self.reader, &mut reader_kv) {
                 let need_p = i + 1 == ids.len();
                 let ro = reader.step_infer(&z, cur, rkv, need_p, need_p && qa_start_step, if need_p { qa_spans } else { None });
                 if need_p {
@@ -2402,6 +2489,17 @@ impl BitLmUnified {
         }
 
         let t_gen = Instant::now();
+        // Bài Test 18 (`qc_v3`): Exact Bidirectional Prompt-Span Reader + Joint `(Start, End)` Span Extraction!
+        if use_bidir_v3 {
+            if let (Some(reader), Some(sp_in)) = (&self.reader, qa_spans) {
+                if let Some(span_ids) = reader.decode_joint_span_bidir(&z_prompt, &ids, sp_in) {
+                    let dt = t_gen.elapsed().as_secs_f64().max(1e-6);
+                    let bytes = tok.decode(&span_ids);
+                    let txt = String::from_utf8_lossy(&bytes).replace('\n', " ");
+                    return (txt, span_ids.len() as f64 / dt);
+                }
+            }
+        }
         // Bài Test 16 (`qc_v2`): Joint 0-MatMul `(Start, End)` Extractive Span Decoding directly over `[MEM]`!
         if let (Some(reader), Some(rkv), Some(sp_in)) = (&self.reader, &reader_kv, qa_spans) {
             if reader.use_qc_ptr && reader.qc_start.qc_v2 {
@@ -2704,7 +2802,7 @@ pub fn run_zero_wht_unified_test(wiki_train: &str, wiki_val: &str, max_threads: 
 // ============================================================================
 
 const UNIFIED_MAGIC: &[u8; 8] = b"BLMUNIF1";
-const UNIFIED_VERSION: u32 = 6;
+const UNIFIED_VERSION: u32 = 7;
 
 fn write_atomic_slice<W: Write>(w: &mut W, slice: &[AtomicF32]) -> io::Result<()> {
     let mut buf = Vec::with_capacity(65_536);
@@ -2784,10 +2882,10 @@ impl UnifiedCheckpoint {
             let file = File::create(&tmp_path)?;
             let mut w = BufWriter::with_capacity(1 << 20, file);
 
-            // Header (write v5 for pure backbones / v5 readers so Windows RTX 4060 v5 binary stays compatible;
-            // write v6 when Query-First / Split-Pointer / custom FFN reader flags are set!)
+            // Header (write v5 for pure backbones so Windows/Ubuntu v5 binaries stay compatible;
+            // write v6 when Query-First/QcStartPointer flags are set; write v7 when Butterfly-SwiGLU is enabled!)
             let write_v6 = self.model.reader.as_ref().map(|r| r.needs_v6()).unwrap_or(false);
-            let ver: u32 = if write_v6 { UNIFIED_VERSION } else { 5 };
+            let ver: u32 = if self.model.use_glu_wht { 7 } else if write_v6 { 6 } else { 5 };
             w.write_all(UNIFIED_MAGIC)?;
             w.write_all(&ver.to_le_bytes())?;
             w.write_all(&(self.model.dim as u32).to_le_bytes())?;
@@ -2825,6 +2923,11 @@ impl UnifiedCheckpoint {
                 write_atomic_slice(&mut w, &layer.w_q)?;
                 write_atomic_slice(&mut w, &layer.w_k)?;
                 write_atomic_slice(&mut w, &layer.w_v)?;
+                if ver >= 7 {
+                    write_atomic_slice(&mut w, &layer.glu_gate)?;
+                    write_atomic_slice(&mut w, &layer.glu_val)?;
+                    write_atomic_slice(&mut w, &layer.glu_out)?;
+                }
                 if include_optim {
                     write_atomic_slice(&mut w, &layer.gate_alpha_sq)?;
                     write_atomic_slice(&mut w, &layer.gate_beta_sq)?;
@@ -2839,6 +2942,11 @@ impl UnifiedCheckpoint {
                     write_atomic_slice(&mut w, &layer.w_q_sq)?;
                     write_atomic_slice(&mut w, &layer.w_k_sq)?;
                     write_atomic_slice(&mut w, &layer.w_v_sq)?;
+                    if ver >= 7 {
+                        write_atomic_slice(&mut w, &layer.glu_gate_sq)?;
+                        write_atomic_slice(&mut w, &layer.glu_val_sq)?;
+                        write_atomic_slice(&mut w, &layer.glu_out_sq)?;
+                    }
                 }
                 write_atomic_pairs(&mut w, &layer.lut.c_val)?;
                 write_atomic_pairs(&mut w, &layer.lut.m_val)?;
@@ -2858,10 +2966,10 @@ impl UnifiedCheckpoint {
                 write_atomic_slice(&mut w, &self.model.out_b_sq)?;
             }
 
-            // Optional v3–v6 0-MatMul `UnifiedCopyReader`
+            // Optional v3–v7 0-MatMul `UnifiedCopyReader`
             if let Some(ref reader) = self.model.reader {
                 w.write_all(&[1u8])?;
-                reader.write_to(&mut w, write_v6)?;
+                reader.write_to(&mut w, ver >= 6)?;
             } else {
                 w.write_all(&[0u8])?;
             }
@@ -2953,6 +3061,11 @@ impl UnifiedCheckpoint {
                 read_atomic_slice(&mut r, &layer.w_k)?;
                 read_atomic_slice(&mut r, &layer.w_v)?;
             }
+            if version >= 7 {
+                read_atomic_slice(&mut r, &layer.glu_gate)?;
+                read_atomic_slice(&mut r, &layer.glu_val)?;
+                read_atomic_slice(&mut r, &layer.glu_out)?;
+            }
             if include_optim {
                 read_atomic_slice(&mut r, &layer.gate_alpha_sq)?;
                 read_atomic_slice(&mut r, &layer.gate_beta_sq)?;
@@ -2968,6 +3081,11 @@ impl UnifiedCheckpoint {
                     read_atomic_slice(&mut r, &layer.w_q_sq)?;
                     read_atomic_slice(&mut r, &layer.w_k_sq)?;
                     read_atomic_slice(&mut r, &layer.w_v_sq)?;
+                }
+                if version >= 7 {
+                    read_atomic_slice(&mut r, &layer.glu_gate_sq)?;
+                    read_atomic_slice(&mut r, &layer.glu_val_sq)?;
+                    read_atomic_slice(&mut r, &layer.glu_out_sq)?;
                 }
             }
             read_atomic_pairs(&mut r, &layer.lut.c_val)?;
@@ -2985,6 +3103,9 @@ impl UnifiedCheckpoint {
         if include_optim {
             read_atomic_slice(&mut r, &model.out_w_sq)?;
             read_atomic_slice(&mut r, &model.out_b_sq)?;
+        }
+        if version >= 7 {
+            model.use_glu_wht = true;
         }
         if version >= 3 {
             let mut has_r = [0u8; 1];
@@ -3037,6 +3158,7 @@ pub struct UnifiedTrainConfig {
     pub device: ComputeDevice,
     pub gpu_batch: usize,
     pub l1_window: usize,
+    pub use_glu_wht: bool,
 }
 
 fn detect_python_bin() -> String {
@@ -3301,13 +3423,17 @@ pub fn run_unified_train(cfg: &UnifiedTrainConfig) {
             counts[tid as usize] += 1;
         }
         let tree = BinaryOutputTree::build_semantic_from_tokens(&sample_toks, &counts);
-        let model = BitLmUnified::new_with_l1(cfg.dim, cfg.n_layers, cfg.l1_window, tree, cfg.seed);
+        let mut model = BitLmUnified::new_with_l1(cfg.dim, cfg.n_layers, cfg.l1_window, tree, cfg.seed);
+        if cfg.use_glu_wht {
+            model.enable_glu_wht();
+        }
         println!(
-            "Initialized fresh BitLM-Unified in {:.2}s | D={} L={} W_L1={} V={} ({:.2}M params) | SemTree avg_depth={:.2}",
+            "Initialized fresh BitLM-Unified in {:.2}s | D={} L={} W_L1={} glu_wht={} V={} ({:.2}M params) | SemTree avg_depth={:.2}",
             t_init.elapsed().as_secs_f64(),
             model.dim,
             model.n_layers,
             model.l1_window,
+            model.use_glu_wht,
             tok.vocab_size,
             model.total_params() as f64 / 1e6,
             model.tree.avg_depth
@@ -3729,7 +3855,7 @@ pub fn run_unified_chat(cfg: &UnifiedChatConfig) {
             if r.query_first { ",qf" } else { "" },
             if r.split_ptr { ",split" } else { "" },
             if r.use_qc_ptr { ",qc" } else { "" },
-            if r.qc_start.qc_v2 { "2" } else { "" }
+            if r.qc_start.qc_v3 { "3" } else if r.qc_start.qc_v2 { "2" } else { "" }
         )).unwrap_or_else(|| "none".to_string()),
         ckpt.tokenizer.vocab_size,
         ckpt.model.total_params() as f64 / 1e6,
@@ -3953,6 +4079,7 @@ mod tests {
         xs[5] = xs[0].clone();
         let target_w: Vec<f32> = (0..d).map(|_| rand_signed(&mut st_rng, 1.0)).collect();
 
+        layer.init_glu_wht(42);
         let eval_loss = |layer_ref: &UnifiedLayer, seq_x: &[Vec<f32>]| -> f32 {
             let mut ls = LayerExecState::new(d, 0);
             let mut t1 = vec![0.0; d];
@@ -3961,7 +4088,7 @@ mod tests {
             let mut last_y = vec![0.0; d];
             for t in 0..t_len {
                 let mut x = seq_x[t].clone();
-                layer_ref.forward_step(&mut x, &mut ls, None, &mut t1, &mut t2, &mut t3);
+                layer_ref.forward_step(&mut x, &mut ls, None, true, &mut t1, &mut t2, &mut t3);
                 if t == t_len - 1 {
                     last_y = x;
                 }
@@ -3976,7 +4103,7 @@ mod tests {
         let mut t3 = vec![0.0; d];
         for t in 0..t_len {
             let mut x = xs[t].clone();
-            layer.forward_step(&mut x, &mut ls, Some(t), &mut t1, &mut t2, &mut t3);
+            layer.forward_step(&mut x, &mut ls, Some(t), true, &mut t1, &mut t2, &mut t3);
         }
         let mut chunk_grad = vec![vec![0.0f32; d]; BPTT_CHUNK];
         let mut grad_active = vec![false; BPTT_CHUNK];
@@ -3988,6 +4115,7 @@ mod tests {
             &mut chunk_grad,
             &mut grad_active,
             &mut ls,
+            true,
             0.0,
             0.0,
             &mut t1,

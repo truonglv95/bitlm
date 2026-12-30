@@ -2525,6 +2525,7 @@ fn cmd_unified_train(args: &[String]) {
     let mut device = bitlm::zero_wht_gpu::ComputeDevice::Auto;
     let mut gpu_batch: usize = 128;
     let mut l1_window: usize = 64;
+    let mut use_glu_wht: bool = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -2591,6 +2592,7 @@ fn cmd_unified_train(args: &[String]) {
             }
             "--gpu-batch" => gpu_batch = next_arg(args, &mut i, "--gpu-batch").parse().unwrap_or(128),
             "--l1-window" => l1_window = next_arg(args, &mut i, "--l1-window").parse().unwrap_or(64),
+            "--glu-wht" => use_glu_wht = true,
             other => {
                 eprintln!("Unknown flag for unified-train: {other}");
                 process::exit(1);
@@ -2627,6 +2629,7 @@ fn cmd_unified_train(args: &[String]) {
         device,
         gpu_batch,
         l1_window,
+        use_glu_wht,
     };
     bitlm::zero_wht_unified::run_unified_train(&cfg);
 }
@@ -2650,6 +2653,7 @@ fn cmd_unified_sft(args: &[String]) {
     let mut use_ffn: bool = true;
     let mut use_qc_ptr: bool = false;
     let mut qc_v2: bool = false;
+    let mut qc_v3: bool = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -2677,6 +2681,7 @@ fn cmd_unified_sft(args: &[String]) {
             "--split-ptr" => split_ptr = true,
             "--qc-ptr" => use_qc_ptr = true,
             "--qc-v2" => { use_qc_ptr = true; qc_v2 = true; }
+            "--qc-v3" => { use_qc_ptr = true; qc_v2 = true; qc_v3 = true; }
             "--no-ffn" => use_ffn = false,
             other => {
                 eprintln!("Unknown flag for unified-sft: {other}");
@@ -2705,6 +2710,7 @@ fn cmd_unified_sft(args: &[String]) {
         use_ffn,
         use_qc_ptr,
         qc_v2,
+        qc_v3,
     };
     bitlm::zero_wht_reader::run_unified_sft(&cfg);
 }

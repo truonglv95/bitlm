@@ -128,6 +128,12 @@ fn sigmoid_f(x: f32) -> f32 {
     return 1.0 / (1.0 + exp(-xc));
 }
 
+fn silu_val_deriv(z: f32) -> vec2<f32> {
+    let zc = clamp(z, -14.0, 14.0);
+    let s = 1.0 / (1.0 + exp(-zc));
+    return vec2<f32>(z * s, s * (1.0 + zc * (1.0 - s)));
+}
+
 fn squash_val(t: f32) -> vec2<f32> {
     let inv = 1.0 / (1.0 + abs(t));
     return vec2<f32>(0.5 * (1.0 + t * inv), 0.5 * inv * inv);
@@ -925,7 +931,10 @@ fn train_chunk(
                 states[tc_off + 7u * d + 1u] = inv_rms_c;
             }
             fwht_sh_t2(tid, d); // sh_t2 = z_c
-            let c_base = lw + 8u * d + 3u * n_heads;
+            let l_ggate_base = lw + 8u * d + 3u * n_heads;
+            let l_gval_base = l_ggate_base + d;
+            let l_gout_base = l_gval_base + d;
+            let c_base = lw + 11u * d + 3u * n_heads;
             let m_base = c_base + n_groups * 16u * 2u;
             let u_base = m_base + n_groups * 256u * 2u;
             for (var g = tid; g < n_groups; g += WG_SIZE) {
@@ -940,6 +949,17 @@ fn train_chunk(
                 let vu = eval_lut_grid(u_base + g * 8192u, R_ULTRA, su, sv);
                 sh_t1[2u * g] = vc.x + vm.x + vu.x;
                 sh_t1[2u * g + 1u] = vc.y + vm.y + vu.y;
+            }
+            if (P._pad0 != 0u) {
+                workgroupBarrier();
+                let stride_mask = 1u << (l % countTrailingZeros(d));
+                for (var i = tid; i < d; i += WG_SIZE) {
+                    let zi = sh_t2[i];
+                    let zj = sh_t2[i ^ stride_mask];
+                    let sg = silu_val_deriv(weights[l_ggate_base + i] * zi).x;
+                    let vv = weights[l_gval_base + i] * zj;
+                    sh_t1[i] += weights[l_gout_base + i] * sg * vv;
+                }
             }
             fwht_sh_t1(tid, d);
             for (var i = tid; i < d; i += WG_SIZE) {
@@ -1052,7 +1072,10 @@ fn train_chunk(
         let l_wq_base = lw + 5u * d + 3u * n_heads;
         let l_wk_base = l_wq_base + d;
         let l_wv_base = l_wk_base + d;
-        let c_base = lw + 8u * d + 3u * n_heads;
+        let l_ggate_base = lw + 8u * d + 3u * n_heads;
+        let l_gval_base = l_ggate_base + d;
+        let l_gout_base = l_gval_base + d;
+        let c_base = lw + 11u * d + 3u * n_heads;
         let m_base = c_base + n_groups * 16u * 2u;
         let u_base = m_base + n_groups * 256u * 2u;
 
@@ -1090,6 +1113,27 @@ fn train_chunk(
                 let du = bwd_lut_grid(u_base + g * 8192u, R_ULTRA, sq0.x, sq1.x, sq0.y, sq1.y, go, 0.08);
                 sh_t2[2u * g] = dc.x + dm.x + du.x;
                 sh_t2[2u * g + 1u] = dc.y + dm.y + du.y;
+            }
+            if (P._pad0 != 0u) {
+                workgroupBarrier();
+                let stride_mask = 1u << (l % countTrailingZeros(d));
+                for (var i = tid; i < d; i += WG_SIZE) {
+                    let j = i ^ stride_mask;
+                    let zi = states[tc_off + 6u * d + i];
+                    let zj = states[tc_off + 6u * d + j];
+                    let gi = sh_t1[i];
+                    let dg = weights[l_ggate_base + i];
+                    let dv = weights[l_gval_base + i];
+                    let dout = weights[l_gout_base + i];
+                    let sv = silu_val_deriv(dg * zi);
+                    let vv = dv * zj;
+                    sh_t2[i] += gi * dout * vv * sv.y * dg;
+                    let sgj = silu_val_deriv(weights[l_ggate_base + j] * zj).x;
+                    sh_t2[i] += sh_t1[j] * weights[l_gout_base + j] * sgj * weights[l_gval_base + j];
+                    atomic_add_f32(l_gout_base + i, gi * sv.x * vv);
+                    atomic_add_f32(l_ggate_base + i, gi * dout * vv * sv.y * zi);
+                    atomic_add_f32(l_gval_base + i, gi * dout * sv.x * zj);
+                }
             }
             fwht_sh_t2(tid, d);
             for (var i = tid; i < d; i += WG_SIZE) {
@@ -1740,9 +1784,11 @@ fn rmsprop_apply(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wor
         apply_rms_scalar(lw + r, idx, lr * 0.35, decay, 2.5); // attn_scale
     } else if (r < 8u * d + 3u * n_heads) {
         apply_rms_scalar(lw + r, idx, lr * 0.25, decay, 2.5); // v5 learnable w_q, w_k, w_v
+    } else if (r < 11u * d + 3u * n_heads) {
+        apply_rms_scalar(lw + r, idx, lr * 0.35, decay, 2.5); // v7 0-MatMul Butterfly-SwiGLU
     } else {
-        let lut_r = r - (8u * d + 3u * n_heads);
-        let w_lut = lw + 8u * d + 3u * n_heads + lut_r * 2u;
+        let lut_r = r - (11u * d + 3u * n_heads);
+        let w_lut = lw + 11u * d + 3u * n_heads + lut_r * 2u;
         let lr_lut = lr * 1.4;
         if (lut_r < c_len) {
             apply_rms_pair(w_lut, idx, lr_lut, 1.0 - P.wd, 3.0);
