@@ -167,9 +167,9 @@ fn rms_norm_backward(y_norm: &[f32], inv_rms: f32, g: &mut [f32]) {
 
 #[derive(Clone, Copy)]
 pub(crate) struct TreeNode {
-    left: u32,
-    right: u32,
-    init_bias: f32,
+    pub(crate) left: u32,
+    pub(crate) right: u32,
+    pub(crate) init_bias: f32,
 }
 
 pub(crate) struct BinaryOutputTree {

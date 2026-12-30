@@ -63,6 +63,7 @@ USAGE:
   bitlm zero-wht-scale-test [--wiki-train data/vi_wiki/train.txt] [--wiki-val data/vi_wiki/val.txt] [--threads 0]
   bitlm zero-wht-delta-test [--wiki-train data/vi_wiki/train.txt] [--wiki-val data/vi_wiki/val.txt] [--threads 0]
   bitlm zero-wht-unified-test [--wiki-train data/vi_wiki/train.txt] [--wiki-val data/vi_wiki/val.txt] [--threads 0]
+  bitlm zero-wht-l1-test      [--wiki-train data/vi_wiki/train.txt] [--wiki-val data/vi_wiki/val.txt] [--threads 0]
   bitlm devices        (list available CPU cores & Metal/Vulkan/DX12 GPU adapters)
   bitlm unified-train  --data <FILES_OR_DIR> [--val data/vi_wiki/val.txt] [--mem-sft data/clean_vi_corpus/mem_qa_clean.txt]
                        [--mem-mix 0.12] [--dim 512] [--layers 2] [--vocab 4096] [--tokens 50000000]
@@ -2458,6 +2459,30 @@ fn cmd_zero_wht_unified_test(args: &[String]) {
     );
 }
 
+fn cmd_zero_wht_l1_test(args: &[String]) {
+    let mut wiki_train = "data/vi_wiki/train.txt".to_string();
+    let mut wiki_val = "data/vi_wiki/val.txt".to_string();
+    let mut threads = 0usize;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--wiki-train" => wiki_train = next_arg(args, &mut i, "--wiki-train"),
+            "--wiki-val" => wiki_val = next_arg(args, &mut i, "--wiki-val"),
+            "--threads" => threads = next_arg(args, &mut i, "--threads").parse().unwrap_or(0),
+            other => {
+                eprintln!("Unknown flag for zero-wht-l1-test: {other}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+    bitlm::zero_wht_l1_attn::run_zero_wht_l1_test(
+        &wiki_train,
+        &wiki_val,
+        parse_threads(threads),
+    );
+}
+
 fn cmd_unified_train(args: &[String]) {
     let mut data_paths: Vec<String> = Vec::new();
     let mut val_path: Option<String> = Some("data/vi_wiki/val.txt".to_string());
@@ -2660,6 +2685,7 @@ fn main() {
         "zero-wht-scale-test" => cmd_zero_wht_scale_test(&args[2..]),
         "zero-wht-delta-test" => cmd_zero_wht_delta_test(&args[2..]),
         "zero-wht-unified-test" => cmd_zero_wht_unified_test(&args[2..]),
+        "zero-wht-l1-test" => cmd_zero_wht_l1_test(&args[2..]),
         "devices" => bitlm::zero_wht_gpu::print_compute_devices(),
         "unified-train" => cmd_unified_train(&args[2..]),
         "unified-chat" => cmd_unified_chat(&args[2..]),

@@ -256,6 +256,7 @@ Tất cả các phép đo BPB bên dưới đều thỏa mãn chuẩn xác suấ
 | **Test 12 (`12-A2`)** | **`BitLM-Unified` Interleaved + Semantic Tree (`D=512 L=2`)** | **`8.67M`** | **`1.631`** | **`1.509`** | **`16.2%`** | **`32.0%`** | **`19,021 tok/s`** |
 | **Test 12 (`12-B`)** | **`BitLM-Unified` Full (`D=512 L=4`, `6.8M` steps)** | **`13.15M`** | **`1.637`** | **`1.514`** | **`16.0%`** | **`31.8%`** | **`9,400 tok/s`** |
 | **Smoke v2 (1.5M tok)** | **Full `Q+K+V+β` BPTT + Lọc `212K` bot-stub (`D=512 L=2`)** | **`8.67M`** | **`1.813`** *(vs `1.939` thô)* | **`1.646`** *(vs `1.737` thô)* | **`11.9%`** | **`25.1%`** | **`17,668 – 20,318 tok/s`** |
+| **Test 13 (`13-3/13-4`)** | **`Upgraded 4-Tech L1 (W=64)` & `Hybrid DeltaNet+L1` (2.4M tok sạch)** | **`8.68M`** | **`1.7030`** *(vs Dot `1.7091`)* | **`1.5585`** *(vs Dot `1.5619`)* | **16-KV: `89.8%`** *(vs Delta `42.1%`, Dot `88.3%`)* | — | **`12,540 – 15,251 tok/s`** |
 
 > **Lưu ý về dữ liệu:** Lọc tự động `212,755` dòng bot-stub Wikipedia tiếng Việt (*"là một loài thực vật..."*, *"là một xã thuộc huyện..."*) giúp giảm ngay **`-0.1259 BPB`** (`-40.8%` PPL) ngay tại mốc 1.5M token và loại bỏ hoàn toàn hiện tượng sinh spam tên loài cây/xã!
 
