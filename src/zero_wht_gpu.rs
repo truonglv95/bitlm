@@ -546,6 +546,7 @@ mod gpu_impl {
         gpu_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
         layout: BufferLayout,
         batch_size: usize,
+        streams_per_bank: usize,
         res_scale: f32,
         use_glu_wht: bool,
         train_pipeline: wgpu::ComputePipeline,
@@ -556,7 +557,7 @@ mod gpu_impl {
         grads_buf: wgpu::Buffer,
         sq_buf: wgpu::Buffer,
         meta_buf: wgpu::Buffer,
-        states_buf: wgpu::Buffer,
+        states_bufs: [wgpu::Buffer; 3],
         tokens_buf: wgpu::Buffer,
         tokens_cap: usize,
         bind_group: wgpu::BindGroup,
@@ -613,7 +614,7 @@ mod gpu_impl {
             sq_buf: &wgpu::Buffer,
             meta_buf: &wgpu::Buffer,
             tokens_buf: &wgpu::Buffer,
-            states_buf: &wgpu::Buffer,
+            states_bufs: &[wgpu::Buffer; 3],
         ) -> wgpu::BindGroup {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("bitlm_unified_bg"),
@@ -632,7 +633,9 @@ mod gpu_impl {
                     wgpu::BindGroupEntry { binding: 3, resource: sq_buf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 4, resource: meta_buf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 5, resource: tokens_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 6, resource: states_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: states_bufs[0].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 7, resource: states_bufs[1].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 8, resource: states_bufs[2].as_entire_binding() },
                 ],
             })
         }
@@ -699,32 +702,38 @@ mod gpu_impl {
             }
 
             let layout = BufferLayout::compute(model);
-            // Auto-clamp batch size to OS-safe `states_buf` & adapter limits:
-            //   - Windows WDDM (2s TDR / 8GB laptops): <= 768 MB
-            //   - macOS Metal: <= 1536 MB
-            //   - Linux Vulkan (16GB-80GB server GPUs, no TDR!): <= 3584 MB (unlocks full `--gpu-batch 128` on 80+ SMs!)
+            // Shard `states` across 3 storage buffers (`states0..states2`, 8 total storage buffers = WebGPU core spec!)
+            // so NVIDIA Vulkan's 2 GiB per-binding limit never bottlenecks RTX 4090 / 5080 / 5090 (128+ SMs)!
+            //   - Windows WDDM (2s TDR / 8GB laptops): <= 768 MB total states
+            //   - macOS Metal: <= 2048 MB total states
+            //   - Linux Vulkan (16GB-80GB server GPUs, no TDR!): <= 5632 MB total states (unlocks batch=128..216 at 70M!)
             let bytes_per_stream = (layout.stream_stride as u64) * 4;
             let os_states_cap: u64 = if cfg!(target_os = "windows") {
                 768 * 1024 * 1024
             } else if cfg!(target_os = "linux") {
-                3584 * 1024 * 1024
+                5632 * 1024 * 1024
             } else {
-                1536 * 1024 * 1024
+                2048 * 1024 * 1024
             };
-            let max_binding = (lim.max_storage_buffer_binding_size as u64)
+            let per_bank_limit = (lim.max_storage_buffer_binding_size as u64)
                 .min(lim.max_buffer_size)
-                .min(os_states_cap);
-            let max_safe_batch = ((max_binding * 85 / 100) / bytes_per_stream.max(1)).max(1) as usize;
+                * 88
+                / 100;
+            let max_per_bank = (per_bank_limit / bytes_per_stream.max(1)).max(1) as usize;
+            let max_total_os = (os_states_cap / bytes_per_stream.max(1)).max(1) as usize;
+            let max_safe_batch = (max_per_bank * 3).min(max_total_os).max(1);
             let batch_size = requested_batch.max(1).min(max_safe_batch);
+            let streams_per_bank = ((batch_size + 2) / 3).max(1);
             let vram_mb = (
                 (layout.total_weights as u64) * 8
                 + (layout.total_sq as u64) * 4
                 + (batch_size as u64) * bytes_per_stream
             ) as f64 / (1024.0 * 1024.0);
             println!(
-                "  [GPU Init] {} | batch={} streams | est VRAM={:.1} MB (states={:.1} MB)",
+                "  [GPU Init] {} | batch={} streams (3x{} banks) | est VRAM={:.1} MB (states={:.1} MB)",
                 adapter_info,
                 batch_size,
+                streams_per_bank,
                 vram_mb,
                 ((batch_size as u64) * bytes_per_stream) as f64 / (1024.0 * 1024.0)
             );
@@ -764,12 +773,23 @@ mod gpu_impl {
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             );
             let meta_buf = create_buf_init("meta_u32", &u32_slice_to_bytes(&meta_vec), wgpu::BufferUsages::STORAGE);
-            let states_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("states"),
-                size: (batch_size as u64) * bytes_per_stream,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
+            let mk_state_bank = |bank_idx: usize, label: &str| -> wgpu::Buffer {
+                let bank_streams = batch_size
+                    .saturating_sub(bank_idx * streams_per_bank)
+                    .min(streams_per_bank);
+                let sz = ((bank_streams as u64) * bytes_per_stream).max(16);
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size: sz,
+                    usage: wgpu::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                })
+            };
+            let states_bufs = [
+                mk_state_bank(0, "states0"),
+                mk_state_bank(1, "states1"),
+                mk_state_bank(2, "states2"),
+            ];
             let tokens_cap = 1_048_576usize;
             let tokens_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("tokens"),
@@ -856,6 +876,26 @@ mod gpu_impl {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 7,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 8,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
                 ],
             });
 
@@ -890,7 +930,7 @@ mod gpu_impl {
                 &sq_buf,
                 &meta_buf,
                 &tokens_buf,
-                &states_buf,
+                &states_bufs,
             );
             let res_scale = ((2 * model.n_layers) as f32).sqrt().recip();
 
@@ -901,6 +941,7 @@ mod gpu_impl {
                 gpu_error,
                 layout,
                 batch_size,
+                streams_per_bank,
                 res_scale,
                 use_glu_wht: model.use_glu_wht,
                 train_pipeline,
@@ -911,7 +952,7 @@ mod gpu_impl {
                 grads_buf,
                 sq_buf,
                 meta_buf,
-                states_buf,
+                states_bufs,
                 tokens_buf,
                 tokens_cap,
                 bind_group,
@@ -947,7 +988,7 @@ mod gpu_impl {
                 &self.sq_buf,
                 &self.meta_buf,
                 &self.tokens_buf,
-                &self.states_buf,
+                &self.states_bufs,
             );
         }
 
@@ -1043,7 +1084,8 @@ mod gpu_impl {
                         l1_window: self.layout.l1_window as u32,
                         off_layer_win_base: self.layout.off_layer_win_base,
                         off_stream_win_scratch: self.layout.off_stream_win_scratch,
-                        _pad0: if self.use_glu_wht { 1 } else { 0 },
+                        _pad0: ((self.streams_per_bank as u32) << 1)
+                            | if self.use_glu_wht { 1 } else { 0 },
                     };
                     let bytes = gp.to_bytes();
                     uniform_stage[n_slots * UNIFORM_STRIDE..n_slots * UNIFORM_STRIDE + 160]

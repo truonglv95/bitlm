@@ -75,7 +75,35 @@ struct Params {
 @group(0) @binding(3) var<storage, read_write> sq: array<f32>;
 @group(0) @binding(4) var<storage, read> meta_u32: array<u32>;
 @group(0) @binding(5) var<storage, read> tokens: array<u32>;
-@group(0) @binding(6) var<storage, read_write> states: array<f32>;
+@group(0) @binding(6) var<storage, read_write> states0: array<f32>;
+@group(0) @binding(7) var<storage, read_write> states1: array<f32>;
+@group(0) @binding(8) var<storage, read_write> states2: array<f32>;
+
+var<private> p_bank: u32;
+
+fn st_rd(idx: u32) -> f32 {
+    if (p_bank == 0u) { return states0[idx]; }
+    if (p_bank == 1u) { return states1[idx]; }
+    return states2[idx];
+}
+
+fn st_wr(idx: u32, val: f32) {
+    if (p_bank == 0u) { states0[idx] = val; }
+    else if (p_bank == 1u) { states1[idx] = val; }
+    else { states2[idx] = val; }
+}
+
+fn st_add(idx: u32, delta: f32) {
+    if (p_bank == 0u) { states0[idx] += delta; }
+    else if (p_bank == 1u) { states1[idx] += delta; }
+    else { states2[idx] += delta; }
+}
+
+fn st_mul(idx: u32, factor: f32) {
+    if (p_bank == 0u) { states0[idx] *= factor; }
+    else if (p_bank == 1u) { states1[idx] *= factor; }
+    else { states2[idx] *= factor; }
+}
 
 // Workgroup Shared Memory strictly <= 13.5 KB (fits WebGPU universal 16 KB minimum on ALL GPUs!)
 var<workgroup> sh_x: array<f32, 1024>;
@@ -349,11 +377,11 @@ fn rms_norm_x_inplace(tid: u32, d: u32) -> f32 {
 fn rms_norm_bwd_t2(tid: u32, d: u32, ynorm_off: u32, inv_rms: f32) {
     var dot = 0.0;
     for (var i = tid; i < d; i += WG_SIZE) {
-        dot += sh_t2[i] * states[ynorm_off + i];
+        dot += sh_t2[i] * st_rd(ynorm_off + i);
     }
     let coeff = wg_reduce_sum(tid, dot) / f32(d);
     for (var i = tid; i < d; i += WG_SIZE) {
-        sh_t2[i] = (sh_t2[i] - states[ynorm_off + i] * coeff) * inv_rms;
+        sh_t2[i] = (sh_t2[i] - st_rd(ynorm_off + i) * coeff) * inv_rms;
     }
     workgroupBarrier();
 }
@@ -493,7 +521,10 @@ fn train_chunk(
     let n_groups = d >> 1u;
     let rs = P.res_scale;
     let c_len = P.c_len;
-    let s_base = b * P.stream_stride;
+    let spb = max(P._pad0 >> 1u, 1u);
+    p_bank = b / spb;
+    let local_b = b - p_bank * spb;
+    let s_base = local_b * P.stream_stride;
     let tok_base = b * P.seq_len;
     let pt_stride = layer_per_t_stride(d, n_heads);
     let mat_len = n_heads * 1024u;
@@ -504,15 +535,15 @@ fn train_chunk(
             let lb = s_base + l * P.layer_state_stride;
             let clear_len = 3u * d + mat_len;
             for (var i = tid; i < clear_len; i += WG_SIZE) {
-                states[lb + i] = 0.0;
+                st_wr(lb + i, 0.0);
             }
             if (P.l1_window > 0u) {
                 let wb = lb + P.off_layer_win_base;
                 if (tid == 0u) {
-                    states[wb] = bitcast<f32>(0u);
+                    st_wr(wb, bitcast<f32>(0u));
                 }
                 for (var s = tid; s < P.l1_window; s += WG_SIZE) {
-                    states[wb + 1u + s] = bitcast<f32>(0xFFFFFFFFu);
+                    st_wr(wb + 1u + s, bitcast<f32>(0xFFFFFFFFu));
                 }
             }
         }
@@ -581,11 +612,11 @@ fn train_chunk(
             // ---- Sub-block 1: Pre-RMSNorm Time-Mix ----
             let inv_rms_t = rms_norm_x_to_t1(tid, d); // sh_t1 = n_cur
             for (var i = tid; i < d; i += WG_SIZE) {
-                states[tc_off + i] = sh_t1[i]; // c_ynorm_t = n_cur
-                sh_t2[i] = states[h_off + i] * meta_f32(s_rec_off + i);
+                st_wr(tc_off + i, sh_t1[i]); // c_ynorm_t = n_cur
+                sh_t2[i] = st_rd(h_off + i) * meta_f32(s_rec_off + i);
             }
             if (tid == 0u) {
-                states[tc_off + 7u * d] = inv_rms_t;
+                st_wr(tc_off + 7u * d, inv_rms_t);
             }
             // 1A. Selective Mamba WHT-SSM (`sh_t2 = r_t`)
             fwht_sh_t2(tid, d);
@@ -596,10 +627,10 @@ fn train_chunk(
                 let gb = weights[lw + d + i];
                 let gi = sigmoid_f(ga * ni + gb);
                 let hi = (1.0 - gi) * ri + gi * ni;
-                states[h_off + i] = hi;
-                states[tc_off + d + i] = ri;      // c_r
-                states[tc_off + 2u * d + i] = gi; // c_g
-                states[tc_off + 3u * d + i] = hi; // c_h
+                st_wr(h_off + i, hi);
+                st_wr(tc_off + d + i, ri);      // c_r
+                st_wr(tc_off + 2u * d + i, gi); // c_g
+                st_wr(tc_off + 3u * d + i, hi); // c_h
             }
             workgroupBarrier();
 
@@ -609,9 +640,9 @@ fn train_chunk(
             let l_wv_base = l_wk_base + d;
             // Step 1: Compute q_t in sh_t1 and k_t in sh_t2 (split-half WHT!)
             for (var i = tid; i < d; i += WG_SIZE) {
-                let n0 = states[tc_off + i];
-                let n1 = states[nm1_off + i];
-                let n2 = states[nm2_off + i];
+                let n0 = st_rd(tc_off + i);
+                let n1 = st_rd(nm1_off + i);
+                let n2 = st_rd(nm2_off + i);
                 let wq = weights[l_wq_base + i];
                 let wk = weights[l_wk_base + i];
                 if (i < split) {
@@ -697,15 +728,15 @@ fn train_chunk(
                 // Persist compact key/query metadata to chunk cache
                 let m_base = tc_off + 7u * d + 2u;
                 for (var j = 0u; j < TOP_K; j += 1u) {
-                    states[m_base + h * 4u + j] = bitcast<f32>(qi[j]);
-                    states[m_base + 4u * n_heads + h * 4u + j] = qv[j];
-                    states[m_base + 10u * n_heads + h * 4u + j] = bitcast<f32>(ki[j]);
-                    states[m_base + 14u * n_heads + h * 4u + j] = kv[j];
+                    st_wr(m_base + h * 4u + j, bitcast<f32>(qi[j]));
+                    st_wr(m_base + 4u * n_heads + h * 4u + j, qv[j]);
+                    st_wr(m_base + 10u * n_heads + h * 4u + j, bitcast<f32>(ki[j]));
+                    st_wr(m_base + 14u * n_heads + h * 4u + j, kv[j]);
                 }
-                states[m_base + 8u * n_heads + h] = q_inv;
-                states[m_base + 9u * n_heads + h] = bitcast<f32>(q_mask);
-                states[m_base + 18u * n_heads + h] = k_inv;
-                states[m_base + 19u * n_heads + h] = bitcast<f32>(k_mask);
+                st_wr(m_base + 8u * n_heads + h, q_inv);
+                st_wr(m_base + 9u * n_heads + h, bitcast<f32>(q_mask));
+                st_wr(m_base + 18u * n_heads + h, k_inv);
+                st_wr(m_base + 19u * n_heads + h, bitcast<f32>(k_mask));
             }
             workgroupBarrier();
 
@@ -713,15 +744,15 @@ fn train_chunk(
             if (P.l1_window > 0u) {
                 let win_w = P.l1_window;
                 let wb = lb + P.off_layer_win_base;
-                let abs_pos = bitcast<u32>(states[wb]);
+                let abs_pos = bitcast<u32>(st_rd(wb));
                 let slot = abs_pos % win_w;
                 let wk_base = wb + 1u + win_w;
                 let wkinv_base = wk_base + 2u * win_w * d;
                 let wc_base = wkinv_base + win_w * n_heads + t * win_per_t_stride(d, n_heads, win_w);
                 if (tid == 0u) {
-                    states[wb + 1u + slot] = bitcast<f32>(abs_pos);
-                    states[wc_base] = bitcast<f32>(abs_pos);
-                    states[wc_base + 1u] = bitcast<f32>(min(abs_pos + 1u, win_w));
+                    st_wr(wb + 1u + slot, bitcast<f32>(abs_pos));
+                    st_wr(wc_base, bitcast<f32>(abs_pos));
+                    st_wr(wc_base + 1u, bitcast<f32>(min(abs_pos + 1u, win_w)));
                 }
                 if (tid < n_heads) {
                     let h = tid;
@@ -734,11 +765,11 @@ fn train_chunk(
                     }
                     let q_inv = 1.0 / ql1;
                     let k_inv = 1.0 / kl1;
-                    states[wkinv_base + slot * n_heads + h] = k_inv;
-                    states[wc_base + 2u + 2u * d + h] = q_inv;
+                    st_wr(wkinv_base + slot * n_heads + h, k_inv);
+                    st_wr(wc_base + 2u + 2u * d + h, q_inv);
                     for (var r = 0u; r < HD; r += 1u) {
-                        states[wc_base + 2u + d + v_off + r] = sh_t1[v_off + r] * q_inv;
-                        states[wk_base + slot * d + v_off + r] = sh_t2[v_off + r] * k_inv;
+                        st_wr(wc_base + 2u + d + v_off + r, sh_t1[v_off + r] * q_inv);
+                        st_wr(wk_base + slot * d + v_off + r, sh_t2[v_off + r] * k_inv);
                     }
                 }
                 workgroupBarrier();
@@ -746,7 +777,7 @@ fn train_chunk(
 
             // Step 2: Compute v_t in sh_t1 (split-half WHT with v5 learnable `w_v`!)
             for (var i = tid; i < d; i += WG_SIZE) {
-                sh_t1[i] = states[tc_off + i] * weights[l_wv_base + i];
+                sh_t1[i] = st_rd(tc_off + i) * weights[l_wv_base + i];
             }
             fwht_split_sh_t1(tid, d);
 
@@ -754,11 +785,11 @@ fn train_chunk(
             if (P.l1_window > 0u) {
                 let win_w = P.l1_window;
                 let wb = lb + P.off_layer_win_base;
-                let abs_pos = bitcast<u32>(states[wb]);
+                let abs_pos = bitcast<u32>(st_rd(wb));
                 let slot = abs_pos % win_w;
                 let wv_base = wb + 1u + win_w + win_w * d;
                 for (var i = tid; i < d; i += WG_SIZE) {
-                    states[wv_base + slot * d + i] = sh_t1[i];
+                    st_wr(wv_base + slot * d + i, sh_t1[i]);
                 }
                 workgroupBarrier();
             }
@@ -781,27 +812,27 @@ fn train_chunk(
                 var v_hat = 0.0;
                 for (var j = 0u; j < TOP_K; j += 1u) {
                     let c_idx = sh_k_idx[h * 4u + j];
-                    let col_val = states[s_off + c_idx * HD + r];
-                    states[kcols_base + (h * 4u + j) * HD + r] = col_val;
+                    let col_val = st_rd(s_off + c_idx * HD + r);
+                    st_wr(kcols_base + (h * 4u + j) * HD + r, col_val);
                     v_hat += col_val * sh_k_val[h * 4u + j];
                 }
                 let diff_r = sh_t1[i] - v_hat;
-                states[diff_base + i] = diff_r;
+                st_wr(diff_base + i, diff_r);
 
                 // Write 4 touched columns (distinct k_idx guaranteed by Top-4!)
                 for (var j = 0u; j < TOP_K; j += 1u) {
                     let c_idx = sh_k_idx[h * 4u + j];
                     let cell = s_off + c_idx * HD + r;
-                    let raw = gamma * states[cell] + beta * diff_r * sh_k_val[h * 4u + j];
-                    states[cell] = clamp(raw, -3.0, 3.0);
+                    let raw = gamma * st_rd(cell) + beta * diff_r * sh_k_val[h * 4u + j];
+                    st_wr(cell, clamp(raw, -3.0, 3.0));
                 }
 
                 // Read 4 queried columns into `sh_t2[i]` & save exact S_t columns!
                 var o_r = 0.0;
                 for (var j = 0u; j < TOP_K; j += 1u) {
                     let c_idx = sh_q_idx[h * 4u + j];
-                    let col_val = states[s_off + c_idx * HD + r];
-                    states[qcols_base + (h * 4u + j) * HD + r] = col_val;
+                    let col_val = st_rd(s_off + c_idx * HD + r);
+                    st_wr(qcols_base + (h * 4u + j) * HD + r, col_val);
                     o_r += col_val * sh_q_val[h * 4u + j];
                 }
                 sh_t2[i] = o_r;
@@ -816,12 +847,12 @@ fn train_chunk(
                 let s_off = mats_off + h * 1024u + c_idx * HD;
                 var sm = 0u;
                 for (var r = 0u; r < HD; r += 1u) {
-                    let v_cell = states[s_off + r];
+                    let v_cell = st_rd(s_off + r);
                     if (v_cell > -2.99999 && v_cell < 2.99999) {
                         sm |= (1u << r);
                     }
                 }
-                states[sat_base + hj] = bitcast<f32>(sm);
+                st_wr(sat_base + hj, bitcast<f32>(sm));
             }
             // Inverse split-half WHT on `o_slice` in `sh_t2`
             fwht_split_sh_t2(tid, d);
@@ -829,13 +860,13 @@ fn train_chunk(
             // Residual add (SSM + DeltaNet) + shift `(n_m2 <- n_m1 <- n_cur)`
             for (var i = tid; i < d; i += WG_SIZE) {
                 let oi = sh_t2[i] * meta_f32(s_o_off + i);
-                states[tc_off + 4u * d + i] = oi; // c_o
-                let hi = states[h_off + i];
+                st_wr(tc_off + 4u * d + i, oi); // c_o
+                let hi = st_rd(h_off + i);
                 let sc_ssm = weights[lw + 2u * d + i];
                 let sc_del = weights[lw + 3u * d + i];
                 sh_x[i] += rs * (sc_ssm * hi + sc_del * oi);
-                states[nm2_off + i] = states[nm1_off + i];
-                states[nm1_off + i] = states[tc_off + i];
+                st_wr(nm2_off + i, st_rd(nm1_off + i));
+                st_wr(nm1_off + i, st_rd(tc_off + i));
             }
             workgroupBarrier();
 
@@ -843,7 +874,7 @@ fn train_chunk(
             if (P.l1_window > 0u) {
                 let win_w = P.l1_window;
                 let wb = lb + P.off_layer_win_base;
-                let abs_pos = bitcast<u32>(states[wb]);
+                let abs_pos = bitcast<u32>(st_rd(wb));
                 let cur_len = min(abs_pos + 1u, win_w);
                 let wk_base = wb + 1u + win_w;
                 let wv_base = wk_base + win_w * d;
@@ -870,11 +901,11 @@ fn train_chunk(
                     let k_off = wk_base + s_idx * d + v_off;
                     var pwl = 0.0;
                     for (var r = 0u; r < HD; r += 1u) {
-                        pwl += pwl_l1_val(abs(states[q_off + r] - states[k_off + r])).x;
+                        pwl += pwl_l1_val(abs(st_rd(q_off + r) - st_rd(k_off + r))).x;
                     }
                     let met = -pwl;
-                    states[met_off + age] = met;
-                    states[alpha_off + age] = tau * met;
+                    st_wr(met_off + age, met);
+                    st_wr(alpha_off + age, tau * met);
                 }
                 workgroupBarrier();
 
@@ -882,19 +913,19 @@ fn train_chunk(
                 if (lane == 0u) {
                     var max_s = sink_bias;
                     for (var age = 0u; age < cur_len; age += 1u) {
-                        let sc = states[alpha_off + age];
+                        let sc = st_rd(alpha_off + age);
                         if (sc > max_s) { max_s = sc; }
                     }
                     var denom = exp(sink_bias - max_s);
                     for (var age = 0u; age < cur_len; age += 1u) {
-                        let e = exp(states[alpha_off + age] - max_s);
-                        states[alpha_off + age] = e;
+                        let e = exp(st_rd(alpha_off + age) - max_s);
+                        st_wr(alpha_off + age, e);
                         denom += e;
                     }
                     let inv_den = 1.0 / denom;
-                    states[wc_base + 2u + 2u * d + n_heads + h] = exp(sink_bias - max_s) * inv_den;
+                    st_wr(wc_base + 2u + 2u * d + n_heads + h, exp(sink_bias - max_s) * inv_den);
                     for (var age = 0u; age < cur_len; age += 1u) {
-                        states[alpha_off + age] *= inv_den;
+                        st_mul(alpha_off + age, inv_den);
                     }
                 }
                 workgroupBarrier();
@@ -904,18 +935,18 @@ fn train_chunk(
                     var acc = 0.0;
                     for (var age = 0u; age < cur_len; age += 1u) {
                         let s_idx = (abs_pos - age) % win_w;
-                        acc += states[alpha_off + age] * states[wv_base + s_idx * d + v_off + r];
+                        acc += st_rd(alpha_off + age) * st_rd(wv_base + s_idx * d + v_off + r);
                     }
                     sh_t2[v_off + r] = acc;
                 }
                 workgroupBarrier();
                 if (tid == 0u) {
-                    states[wb] = bitcast<f32>(abs_pos + 1u);
+                    st_wr(wb, bitcast<f32>(abs_pos + 1u));
                 }
                 fwht_split_sh_t2(tid, d);
                 for (var i = tid; i < d; i += WG_SIZE) {
                     let ow = sh_t2[i] * meta_f32(s_o_off + i);
-                    states[wc_base + 2u + i] = ow;
+                    st_wr(wc_base + 2u + i, ow);
                     sh_x[i] += rs * weights[l_ascale_base + i] * ow;
                 }
                 workgroupBarrier();
@@ -924,11 +955,11 @@ fn train_chunk(
             // ---- Sub-block 2: Pre-RMSNorm Channel-Mix (`WHT` + `Smooth3ResLut` + `WHT`) ----
             let inv_rms_c = rms_norm_x_to_t1(tid, d); // sh_t1 = ynorm_c
             for (var i = tid; i < d; i += WG_SIZE) {
-                states[tc_off + 5u * d + i] = sh_t1[i]; // c_ynorm_c
+                st_wr(tc_off + 5u * d + i, sh_t1[i]); // c_ynorm_c
                 sh_t2[i] = sh_t1[i] * meta_f32(s_cin_off + i);
             }
             if (tid == 0u) {
-                states[tc_off + 7u * d + 1u] = inv_rms_c;
+                st_wr(tc_off + 7u * d + 1u, inv_rms_c);
             }
             fwht_sh_t2(tid, d); // sh_t2 = z_c
             let l_ggate_base = lw + 8u * d + 3u * n_heads;
@@ -940,8 +971,8 @@ fn train_chunk(
             for (var g = tid; g < n_groups; g += WG_SIZE) {
                 let z0 = sh_t2[2u * g];
                 let z1 = sh_t2[2u * g + 1u];
-                states[tc_off + 6u * d + 2u * g] = z0;
-                states[tc_off + 6u * d + 2u * g + 1u] = z1;
+                st_wr(tc_off + 6u * d + 2u * g, z0);
+                st_wr(tc_off + 6u * d + 2u * g + 1u, z1);
                 let su = squash_val(z0).x;
                 let sv = squash_val(z1).x;
                 let vc = eval_lut_grid(c_base + g * 32u, R_COARSE, su, sv);
@@ -950,7 +981,7 @@ fn train_chunk(
                 sh_t1[2u * g] = vc.x + vm.x + vu.x;
                 sh_t1[2u * g + 1u] = vc.y + vm.y + vu.y;
             }
-            if (P._pad0 != 0u) {
+            if ((P._pad0 & 1u) != 0u) {
                 workgroupBarrier();
                 let stride_mask = 1u << (l % countTrailingZeros(d));
                 for (var i = tid; i < d; i += WG_SIZE) {
@@ -1034,13 +1065,13 @@ fn train_chunk(
             let coeff_f = wg_reduce_sum(tid, dot_f) / f32(d);
             let cg_off = chunk_grad_base + t * d;
             for (var i = tid; i < d; i += WG_SIZE) {
-                states[cg_off + i] = (sh_t2[i] - sh_x[i] * coeff_f) * final_inv_rms;
+                st_wr(cg_off + i, (sh_t2[i] - sh_x[i] * coeff_f) * final_inv_rms);
             }
             workgroupBarrier();
         } else {
             let cg_off = chunk_grad_base + t * d;
             for (var i = tid; i < d; i += WG_SIZE) {
-                states[cg_off + i] = 0.0;
+                st_wr(cg_off + i, 0.0);
             }
             workgroupBarrier();
         }
@@ -1099,12 +1130,12 @@ fn train_chunk(
             let cg_off = chunk_grad_base + t * d;
             let tc_off = lb + 3u * d + 2u * mat_len + t * pt_stride;
             for (var i = tid; i < d; i += WG_SIZE) {
-                sh_t1[i] = states[cg_off + i] * rs * meta_f32(s_cout_off + i);
+                sh_t1[i] = st_rd(cg_off + i) * rs * meta_f32(s_cout_off + i);
             }
             fwht_sh_t1(tid, d);
             for (var g = tid; g < n_groups; g += WG_SIZE) {
-                let z0 = states[tc_off + 6u * d + 2u * g];
-                let z1 = states[tc_off + 6u * d + 2u * g + 1u];
+                let z0 = st_rd(tc_off + 6u * d + 2u * g);
+                let z1 = st_rd(tc_off + 6u * d + 2u * g + 1u);
                 let sq0 = squash_val(z0);
                 let sq1 = squash_val(z1);
                 let go = vec2<f32>(sh_t1[2u * g], sh_t1[2u * g + 1u]);
@@ -1114,13 +1145,13 @@ fn train_chunk(
                 sh_t2[2u * g] = dc.x + dm.x + du.x;
                 sh_t2[2u * g + 1u] = dc.y + dm.y + du.y;
             }
-            if (P._pad0 != 0u) {
+            if ((P._pad0 & 1u) != 0u) {
                 workgroupBarrier();
                 let stride_mask = 1u << (l % countTrailingZeros(d));
                 for (var i = tid; i < d; i += WG_SIZE) {
                     let j = i ^ stride_mask;
-                    let zi = states[tc_off + 6u * d + i];
-                    let zj = states[tc_off + 6u * d + j];
+                    let zi = st_rd(tc_off + 6u * d + i);
+                    let zj = st_rd(tc_off + 6u * d + j);
                     let gi = sh_t1[i];
                     let dg = weights[l_ggate_base + i];
                     let dv = weights[l_gval_base + i];
@@ -1140,10 +1171,10 @@ fn train_chunk(
                 sh_t2[i] *= meta_f32(s_cin_off + i);
             }
             workgroupBarrier();
-            let inv_rms_c = states[tc_off + 7u * d + 1u];
+            let inv_rms_c = st_rd(tc_off + 7u * d + 1u);
             rms_norm_bwd_t2(tid, d, tc_off + 5u * d, inv_rms_c);
             for (var i = tid; i < d; i += WG_SIZE) {
-                states[cg_off + i] += sh_t2[i];
+                st_add(cg_off + i, sh_t2[i]);
             }
             workgroupBarrier();
         }
@@ -1160,7 +1191,7 @@ fn train_chunk(
             let wkinv_base = wv_base + win_w * d;
             let wc0_base = wkinv_base + win_w * n_heads;
             let w_stride = win_per_t_stride(d, n_heads, win_w);
-            let chunk_start_abs = bitcast<u32>(states[wc0_base]);
+            let chunk_start_abs = bitcast<u32>(st_rd(wc0_base));
             let l_tau_base = lw + 4u * d + n_heads;
             let l_bias_base = l_tau_base + n_heads;
             let l_ascale_base = l_bias_base + n_heads;
@@ -1168,9 +1199,9 @@ fn train_chunk(
 
             let clear_w = (last_t + 1u) * d;
             for (var i = tid; i < clear_w; i += WG_SIZE) {
-                states[dn_win_base + i] = 0.0;
-                states[dk_win_base + i] = 0.0;
-                states[dv_win_base + i] = 0.0;
+                st_wr(dn_win_base + i, 0.0);
+                st_wr(dk_win_base + i, 0.0);
+                st_wr(dv_win_base + i, 0.0);
             }
             if (tid < n_heads) {
                 sh_dtau[tid] = 0.0;
@@ -1186,15 +1217,15 @@ fn train_chunk(
                 let cg_off = chunk_grad_base + t * d;
                 let wc_base = wc0_base + t * w_stride;
                 for (var i = tid; i < d; i += WG_SIZE) {
-                    let gi_rs = states[cg_off + i] * rs;
-                    let ow = states[wc_base + 2u + i];
+                    let gi_rs = st_rd(cg_off + i) * rs;
+                    let ow = st_rd(wc_base + 2u + i);
                     atomic_add_f32(l_ascale_base + i, gi_rs * ow);
                     sh_t1[i] = gi_rs * weights[l_ascale_base + i] * meta_f32(s_o_off + i);
                     sh_t2[i] = 0.0;
                 }
                 fwht_split_sh_t1(tid, d); // sh_t1 = do_win_h
-                let abs_t = bitcast<u32>(states[wc_base]);
-                let cur_len = bitcast<u32>(states[wc_base + 1u]);
+                let abs_t = bitcast<u32>(st_rd(wc_base));
+                let cur_len = bitcast<u32>(st_rd(wc_base + 1u));
 
                 // 100% workgroup utilization in Backward (`tp_head = WG_SIZE / n_heads` threads/head!)
                 let tp_head = WG_SIZE / n_heads;
@@ -1202,8 +1233,8 @@ fn train_chunk(
                 let lane = tid % tp_head;
                 let v_off = h * HD;
                 let q_off = wc_base + 2u + d + v_off;
-                let q_inv = states[wc_base + 2u + 2u * d + h];
-                let alpha_sink = states[wc_base + 2u + 2u * d + n_heads + h];
+                let q_inv = st_rd(wc_base + 2u + 2u * d + h);
+                let alpha_sink = st_rd(wc_base + 2u + 2u * d + n_heads + h);
                 let alpha_off = wc_base + 2u + 2u * d + 2u * n_heads + h * win_w;
                 let met_off = alpha_off + n_heads * win_w;
                 let tau = exp2(weights[l_tau_base + h]);
@@ -1218,10 +1249,10 @@ fn train_chunk(
                     for (var age = 0u; age < cur_len; age += 1u) {
                         let key_abs = abs_t - age;
                         let s_idx = key_abs % win_w;
-                        if (bitcast<u32>(states[wb + 1u + s_idx]) == key_abs) {
+                        if (bitcast<u32>(st_rd(wb + 1u + s_idx)) == key_abs) {
                             if (key_abs >= chunk_start_abs && (key_abs - chunk_start_abs) < c_len) {
                                 let kt = key_abs - chunk_start_abs;
-                                states[dv_win_base + kt * d + v_off + r] += states[alpha_off + age] * dor;
+                                st_add(dv_win_base + kt * d + v_off + r, st_rd(alpha_off + age) * dor);
                             }
                         }
                     }
@@ -1232,13 +1263,13 @@ fn train_chunk(
                     let key_abs = abs_t - age;
                     let s_idx = key_abs % win_w;
                     var dot = 0.0;
-                    if (bitcast<u32>(states[wb + 1u + s_idx]) == key_abs) {
+                    if (bitcast<u32>(st_rd(wb + 1u + s_idx)) == key_abs) {
                         let v_s_off = wv_base + s_idx * d + v_off;
                         for (var r = 0u; r < HD; r += 1u) {
-                            dot += sh_t1[v_off + r] * states[v_s_off + r];
+                            dot += sh_t1[v_off + r] * st_rd(v_s_off + r);
                         }
                     }
-                    let a = states[alpha_off + age];
+                    let a = st_rd(alpha_off + age);
                     local_avg += a * dot;
                     // Temporarily pack `dot` into `sh_x`? `states[alpha_off + age]` needs `a` to compute `a*(dot - avg)`!
                     // Instead: pack `d_alpha` into `sh_red`? Wait: `d_tau` only needs `met`, so compute `a * dot` now and store `dot` into `states[met_off + age]` AFTER reading `met`? No, we need `avg` before `d_sc`!
@@ -1267,17 +1298,17 @@ fn train_chunk(
                     let key_abs = abs_t - age;
                     let s_idx = key_abs % win_w;
                     var d_pwl = 0.0;
-                    if (bitcast<u32>(states[wb + 1u + s_idx]) == key_abs) {
+                    if (bitcast<u32>(st_rd(wb + 1u + s_idx)) == key_abs) {
                         let v_s_off = wv_base + s_idx * d + v_off;
                         var dot = 0.0;
                         for (var r = 0u; r < HD; r += 1u) {
-                            dot += sh_t1[v_off + r] * states[v_s_off + r];
+                            dot += sh_t1[v_off + r] * st_rd(v_s_off + r);
                         }
-                        let d_sc = states[alpha_off + age] * (dot - avg);
-                        local_dtau += d_sc * tau * ln2 * states[met_off + age];
+                        let d_sc = st_rd(alpha_off + age) * (dot - avg);
+                        local_dtau += d_sc * tau * ln2 * st_rd(met_off + age);
                         d_pwl = -d_sc * tau;
                     }
-                    states[alpha_off + age] = d_pwl;
+                    st_wr(alpha_off + age, d_pwl);
                 }
                 sh_red[tid] = local_dtau;
                 workgroupBarrier();
@@ -1293,14 +1324,14 @@ fn train_chunk(
                 // Step 1D: Parallel `dq_u[r]` across `r = lane..32` -> `sh_t1[v_off + r]` (we are done with `do_win_h`!)
                 //          AND parallel `dk_u` across `age = lane..cur_len` into `dk_win_base`!
                 for (var r = lane; r < HD; r += tp_head) {
-                    let qv = states[q_off + r];
+                    let qv = st_rd(q_off + r);
                     var dq_r = 0.0;
                     for (var age = 0u; age < cur_len; age += 1u) {
-                        let d_pwl = states[alpha_off + age];
+                        let d_pwl = st_rd(alpha_off + age);
                         if (abs(d_pwl) < 1e-10) { continue; }
                         let key_abs = abs_t - age;
                         let s_idx = key_abs % win_w;
-                        let diff = qv - states[wk_base + s_idx * d + v_off + r];
+                        let diff = qv - st_rd(wk_base + s_idx * d + v_off + r);
                         let fp = pwl_l1_val(abs(diff)).y;
                         let sgn = select(select(0.0, -1.0, diff < -1e-7), 1.0, diff > 1e-7);
                         dq_r += d_pwl * fp * sgn;
@@ -1309,19 +1340,19 @@ fn train_chunk(
                 }
                 // Parallel `dk_u` + Unit-L1 backward across `age = lane..cur_len` (distinct `kt` per `age`, ZERO race conditions!)
                 for (var age = lane; age < cur_len; age += tp_head) {
-                    let d_pwl = states[alpha_off + age];
+                    let d_pwl = st_rd(alpha_off + age);
                     if (abs(d_pwl) < 1e-10) { continue; }
                     let key_abs = abs_t - age;
                     if (key_abs < chunk_start_abs || (key_abs - chunk_start_abs) >= c_len) { continue; }
                     let s_idx = key_abs % win_w;
                     let k_off = wk_base + s_idx * d + v_off;
                     let kt = key_abs - chunk_start_abs;
-                    let k_inv = states[wkinv_base + s_idx * n_heads + h];
+                    let k_inv = st_rd(wkinv_base + s_idx * n_heads + h);
                     var dk_u = array<f32, 32>();
                     var dot_k = 0.0;
                     for (var r = 0u; r < HD; r += 1u) {
-                        let kv = states[k_off + r];
-                        let diff = states[q_off + r] - kv;
+                        let kv = st_rd(k_off + r);
+                        let diff = st_rd(q_off + r) - kv;
                         let fp = pwl_l1_val(abs(diff)).y;
                         let sgn = select(select(0.0, -1.0, diff < -1e-7), 1.0, diff > 1e-7);
                         let dkr = -d_pwl * fp * sgn;
@@ -1330,9 +1361,9 @@ fn train_chunk(
                     }
                     let dkk_off = dk_win_base + kt * d + v_off;
                     for (var r = 0u; r < HD; r += 1u) {
-                        let kv = states[k_off + r];
+                        let kv = st_rd(k_off + r);
                         let sgn = select(select(0.0, -1.0, kv < -1e-7), 1.0, kv > 1e-7);
-                        states[dkk_off + r] += (dk_u[r] - sgn * dot_k) * k_inv;
+                        st_add(dkk_off + r, (dk_u[r] - sgn * dot_k) * k_inv);
                     }
                 }
                 workgroupBarrier();
@@ -1341,10 +1372,10 @@ fn train_chunk(
                 if (lane == 0u) {
                     var dot_q = 0.0;
                     for (var r = 0u; r < HD; r += 1u) {
-                        dot_q += sh_t1[v_off + r] * states[q_off + r];
+                        dot_q += sh_t1[v_off + r] * st_rd(q_off + r);
                     }
                     for (var r = 0u; r < HD; r += 1u) {
-                        let qv = states[q_off + r];
+                        let qv = st_rd(q_off + r);
                         let sgn = select(select(0.0, -1.0, qv < -1e-7), 1.0, qv > 1e-7);
                         sh_t2[v_off + r] = (sh_t1[v_off + r] - sgn * dot_q) * q_inv;
                     }
@@ -1355,15 +1386,15 @@ fn train_chunk(
                 for (var i = tid; i < d; i += WG_SIZE) {
                     let dq_i = sh_t2[i];
                     let wq = weights[l_wq_base + i];
-                    var nq = states[tc_t + i];
+                    var nq = st_rd(tc_t + i);
                     if (i >= split && t >= 1u) {
-                        nq += 0.5 * meta_f32(s_bi_off + i) * states[tc_tm1 + i];
+                        nq += 0.5 * meta_f32(s_bi_off + i) * st_rd(tc_tm1 + i);
                     }
                     atomic_add_f32(l_wq_base + i, dq_i * nq);
                     let vq = dq_i * wq;
-                    states[dn_win_base + t * d + i] += vq;
+                    st_add(dn_win_base + t * d + i, vq);
                     if (i >= split && t >= 1u) {
-                        states[dn_win_base + (t - 1u) * d + i] += 0.5 * vq * meta_f32(s_bi_off + i);
+                        st_add(dn_win_base + (t - 1u) * d + i, 0.5 * vq * meta_f32(s_bi_off + i));
                     }
                 }
                 workgroupBarrier();
@@ -1372,8 +1403,8 @@ fn train_chunk(
             // Route accumulated `dv_win_base[t]` and `dk_win_base[t]` back into `dn_win_base` + `w_v, w_k` grads!
             for (var t = 0u; t <= last_t; t += 1u) {
                 for (var i = tid; i < d; i += WG_SIZE) {
-                    sh_t1[i] = states[dv_win_base + t * d + i];
-                    sh_t2[i] = states[dk_win_base + t * d + i];
+                    sh_t1[i] = st_rd(dv_win_base + t * d + i);
+                    sh_t2[i] = st_rd(dk_win_base + t * d + i);
                 }
                 fwht_split_sh_t1(tid, d);
                 fwht_split_sh_t2(tid, d);
@@ -1382,19 +1413,19 @@ fn train_chunk(
                 let tc_tm2 = lb + 3u * d + 2u * mat_len + select(0u, t - 2u, t >= 2u) * pt_stride;
                 for (var i = tid; i < d; i += WG_SIZE) {
                     let dv_i = sh_t1[i];
-                    atomic_add_f32(l_wv_base + i, dv_i * states[tc_t + i]);
-                    states[dn_win_base + t * d + i] += dv_i * weights[l_wv_base + i];
+                    atomic_add_f32(l_wv_base + i, dv_i * st_rd(tc_t + i));
+                    st_add(dn_win_base + t * d + i, dv_i * weights[l_wv_base + i]);
                     if (t >= 1u) {
                         let dk_i = sh_t2[i];
-                        var nk = states[tc_tm1 + i];
+                        var nk = st_rd(tc_tm1 + i);
                         if (i >= split && t >= 2u) {
-                            nk += 0.5 * meta_f32(s_bi_off + i) * states[tc_tm2 + i];
+                            nk += 0.5 * meta_f32(s_bi_off + i) * st_rd(tc_tm2 + i);
                         }
                         atomic_add_f32(l_wk_base + i, dk_i * nk);
                         let vk = dk_i * weights[l_wk_base + i];
-                        states[dn_win_base + (t - 1u) * d + i] += vk;
+                        st_add(dn_win_base + (t - 1u) * d + i, vk);
                         if (i >= split && t >= 2u) {
-                            states[dn_win_base + (t - 2u) * d + i] += 0.5 * vk * meta_f32(s_bi_off + i);
+                            st_add(dn_win_base + (t - 2u) * d + i, 0.5 * vk * meta_f32(s_bi_off + i));
                         }
                     }
                 }
@@ -1409,12 +1440,12 @@ fn train_chunk(
 
         // 2.2. Time-Mix Exact Reverse-Mode Chunk BPTT (`t = last_t down to 0`)!
         for (var i = tid; i < mat_len; i += WG_SIZE) {
-            states[dmats_off + i] = 0.0;
+            st_wr(dmats_off + i, 0.0);
         }
         for (var i = tid; i < d; i += WG_SIZE) {
-            states[dn_delay1_base + i] = 0.0;
-            states[dn_delay2_base + i] = 0.0;
-            states[dh_carry_base + i] = 0.0;
+            st_wr(dn_delay1_base + i, 0.0);
+            st_wr(dn_delay2_base + i, 0.0);
+            st_wr(dh_carry_base + i, 0.0);
         }
         if (tid < n_heads) {
             sh_dbeta[tid] = 0.0;
@@ -1435,24 +1466,24 @@ fn train_chunk(
             for (var i = tid; i < d; i += WG_SIZE) {
                 var w_add = 0.0;
                 if (P.l1_window > 0u) {
-                    w_add = states[dn_win_base + t * d + i];
+                    w_add = st_rd(dn_win_base + t * d + i);
                 }
-                sh_x[i] = states[dn_delay1_base + i] + w_add;
-                states[dn_delay1_base + i] = states[dn_delay2_base + i];
-                states[dn_delay2_base + i] = 0.0;
+                sh_x[i] = st_rd(dn_delay1_base + i) + w_add;
+                st_wr(dn_delay1_base + i, st_rd(dn_delay2_base + i));
+                st_wr(dn_delay2_base + i, 0.0);
             }
             // Load cached q/k metadata for this step `t` into shared memory
             if (tid < n_heads) {
                 let h = tid;
-                sh_q_inv[h] = states[m_base_t + 8u * n_heads + h];
-                sh_q_mask[h] = bitcast<u32>(states[m_base_t + 9u * n_heads + h]);
-                sh_k_inv[h] = states[m_base_t + 18u * n_heads + h];
-                sh_k_mask[h] = bitcast<u32>(states[m_base_t + 19u * n_heads + h]);
+                sh_q_inv[h] = st_rd(m_base_t + 8u * n_heads + h);
+                sh_q_mask[h] = bitcast<u32>(st_rd(m_base_t + 9u * n_heads + h));
+                sh_k_inv[h] = st_rd(m_base_t + 18u * n_heads + h);
+                sh_k_mask[h] = bitcast<u32>(st_rd(m_base_t + 19u * n_heads + h));
                 for (var j = 0u; j < TOP_K; j += 1u) {
-                    sh_q_idx[h * 4u + j] = bitcast<u32>(states[m_base_t + h * 4u + j]);
-                    sh_q_val[h * 4u + j] = states[m_base_t + 4u * n_heads + h * 4u + j];
-                    sh_k_idx[h * 4u + j] = bitcast<u32>(states[m_base_t + 10u * n_heads + h * 4u + j]);
-                    sh_k_val[h * 4u + j] = states[m_base_t + 14u * n_heads + h * 4u + j];
+                    sh_q_idx[h * 4u + j] = bitcast<u32>(st_rd(m_base_t + h * 4u + j));
+                    sh_q_val[h * 4u + j] = st_rd(m_base_t + 4u * n_heads + h * 4u + j);
+                    sh_k_idx[h * 4u + j] = bitcast<u32>(st_rd(m_base_t + 10u * n_heads + h * 4u + j));
+                    sh_k_val[h * 4u + j] = st_rd(m_base_t + 14u * n_heads + h * 4u + j);
                 }
             }
             workgroupBarrier();
@@ -1461,8 +1492,8 @@ fn train_chunk(
             let act_t = workgroupUniformLoad(&sh_active[t]);
             if (act_t != 0u) {
                 for (var i = tid; i < d; i += WG_SIZE) {
-                    let gi_rs = states[cg_off + i] * rs;
-                    let oi = states[tc_off + 4u * d + i];
+                    let gi_rs = st_rd(cg_off + i) * rs;
+                    let oi = st_rd(tc_off + 4u * d + i);
                     atomic_add_f32(lw + 3u * d + i, gi_rs * oi);
                     sh_t1[i] = gi_rs * weights[lw + 3u * d + i] * meta_f32(s_o_off + i);
                     sh_t2[i] = 0.0;
@@ -1478,7 +1509,7 @@ fn train_chunk(
                     for (var j = 0u; j < TOP_K; j += 1u) {
                         let col_idx = sh_q_idx[h * 4u + j];
                         let cell = ds_off + col_idx * HD + r;
-                        states[cell] = clamp(states[cell] + dor * sh_q_val[h * 4u + j], -6.0, 6.0);
+                        st_wr(cell, clamp(st_rd(cell) + dor * sh_q_val[h * 4u + j], -6.0, 6.0));
                     }
                 }
                 // Compute `dq_raw[j]` & exact L2-norm Jacobian per head (`tid < n_heads`)
@@ -1491,7 +1522,7 @@ fn train_chunk(
                         let qcb = qcols_base + (h * 4u + j) * HD;
                         var acc = 0.0;
                         for (var r = 0u; r < HD; r += 1u) {
-                            acc += sh_t1[v_off + r] * states[qcb + r];
+                            acc += sh_t1[v_off + r] * st_rd(qcb + r);
                         }
                         dq_raw[j] = acc;
                         dot_q += acc * sh_q_val[h * 4u + j];
@@ -1509,15 +1540,15 @@ fn train_chunk(
                 let tc_tm1 = lb + 3u * d + 2u * mat_len + select(0u, t - 1u, t >= 1u) * pt_stride;
                 for (var i = tid; i < d; i += WG_SIZE) {
                     let dq_i = sh_t2[i];
-                    var nq = states[tc_off + i];
+                    var nq = st_rd(tc_off + i);
                     if (i >= split && t >= 1u) {
-                        nq += 0.5 * meta_f32(s_bi_off + i) * states[tc_tm1 + i];
+                        nq += 0.5 * meta_f32(s_bi_off + i) * st_rd(tc_tm1 + i);
                     }
                     atomic_add_f32(l_wq_base + i, dq_i * nq);
                     let vq = dq_i * weights[l_wq_base + i];
                     sh_x[i] += vq;
                     if (i >= split) {
-                        states[dn_delay1_base + i] += 0.5 * vq * meta_f32(s_bi_off + i);
+                        st_add(dn_delay1_base + i, 0.5 * vq * meta_f32(s_bi_off + i));
                     }
                 }
                 workgroupBarrier();
@@ -1533,9 +1564,9 @@ fn train_chunk(
                 var dv_r = 0.0;
                 for (var j = 0u; j < TOP_K; j += 1u) {
                     let col_idx = sh_k_idx[h * 4u + j];
-                    let sm = bitcast<u32>(states[sat_base + h * 4u + j]);
+                    let sm = bitcast<u32>(st_rd(sat_base + h * 4u + j));
                     if (((sm >> r) & 1u) != 0u) {
-                        dv_r += beta * states[ds_off + col_idx * HD + r] * sh_k_val[h * 4u + j];
+                        dv_r += beta * st_rd(ds_off + col_idx * HD + r) * sh_k_val[h * 4u + j];
                     }
                 }
                 sh_t1[i] = dv_r;
@@ -1555,15 +1586,15 @@ fn train_chunk(
                 for (var j = 0u; j < TOP_K; j += 1u) {
                     let col_idx = sh_k_idx[h * 4u + j];
                     let kv = sh_k_val[h * 4u + j];
-                    let sm = bitcast<u32>(states[sat_base + h * 4u + j]);
+                    let sm = bitcast<u32>(st_rd(sat_base + h * 4u + j));
                     let pre_off = kcols_base + (h * 4u + j) * HD;
                     var dot_diff = 0.0;
                     var dot_pre = 0.0;
                     for (var r = 0u; r < HD; r += 1u) {
                         if (((sm >> r) & 1u) != 0u) {
-                            dot_diff += states[ds_off + col_idx * HD + r] * states[diff_base + v_off + r];
+                            dot_diff += st_rd(ds_off + col_idx * HD + r) * st_rd(diff_base + v_off + r);
                         }
-                        dot_pre += sh_t1[v_off + r] * states[pre_off + r];
+                        dot_pre += sh_t1[v_off + r] * st_rd(pre_off + r);
                     }
                     dk_raw[j] = beta * dot_diff - dot_pre;
                     d_beta_h += dot_diff * kv;
@@ -1591,10 +1622,10 @@ fn train_chunk(
                 for (var j = 0u; j < TOP_K; j += 1u) {
                     let col_idx = sh_k_idx[h * 4u + j];
                     let kv = sh_k_val[h * 4u + j];
-                    let sm = bitcast<u32>(states[sat_base + h * 4u + j]);
+                    let sm = bitcast<u32>(st_rd(sat_base + h * 4u + j));
                     let cell = ds_off + col_idx * HD + r;
-                    let d_eff = select(0.0, states[cell], ((sm >> r) & 1u) != 0u);
-                    states[cell] = clamp(gamma * d_eff - dv_r * kv, -6.0, 6.0);
+                    let d_eff = select(0.0, st_rd(cell), ((sm >> r) & 1u) != 0u);
+                    st_wr(cell, clamp(gamma * d_eff - dv_r * kv, -6.0, 6.0));
                 }
             }
             // Inverse split-half WHT on `dv` (`sh_t1`) and `dk` (`sh_t2`) + v5 `w_v, w_k` grads!
@@ -1604,35 +1635,35 @@ fn train_chunk(
             let tc_tm2_w = lb + 3u * d + 2u * mat_len + select(0u, t - 2u, t >= 2u) * pt_stride;
             for (var i = tid; i < d; i += WG_SIZE) {
                 let dv_i = sh_t1[i];
-                atomic_add_f32(l_wv_base + i, dv_i * states[tc_off + i]);
+                atomic_add_f32(l_wv_base + i, dv_i * st_rd(tc_off + i));
                 sh_x[i] += dv_i * weights[l_wv_base + i];
                 let dk_i = sh_t2[i];
                 if (t >= 1u) {
-                    var nk = states[tc_tm1_w + i];
+                    var nk = st_rd(tc_tm1_w + i);
                     if (i >= split && t >= 2u) {
-                        nk += 0.5 * meta_f32(s_bi_off + i) * states[tc_tm2_w + i];
+                        nk += 0.5 * meta_f32(s_bi_off + i) * st_rd(tc_tm2_w + i);
                     }
                     atomic_add_f32(l_wk_base + i, dk_i * nk);
                 }
                 let vk = dk_i * weights[l_wk_base + i];
-                states[dn_delay1_base + i] += vk;
+                st_add(dn_delay1_base + i, vk);
                 if (i >= split) {
-                    states[dn_delay2_base + i] += 0.5 * vk * meta_f32(s_bi_off + i);
+                    st_add(dn_delay2_base + i, 0.5 * vk * meta_f32(s_bi_off + i));
                 }
             }
             workgroupBarrier();
 
             // 2C. Selective Mamba WHT-SSM exact BPTT at layer `l`
             for (var i = tid; i < d; i += WG_SIZE) {
-                let gi_rs = select(0.0, states[cg_off + i] * rs, act_t != 0u);
-                let hi = states[tc_off + 3u * d + i];
+                let gi_rs = select(0.0, st_rd(cg_off + i) * rs, act_t != 0u);
+                let hi = st_rd(tc_off + 3u * d + i);
                 if (act_t != 0u) {
                     atomic_add_f32(lw + 2u * d + i, gi_rs * hi);
                 }
-                let gh = gi_rs * weights[lw + 2u * d + i] + states[dh_carry_base + i];
-                let gi = states[tc_off + 2u * d + i];
-                let ri = states[tc_off + d + i];
-                let ni = states[tc_off + i];
+                let gh = gi_rs * weights[lw + 2u * d + i] + st_rd(dh_carry_base + i);
+                let gi = st_rd(tc_off + 2u * d + i);
+                let ri = st_rd(tc_off + d + i);
+                let ni = st_rd(tc_off + i);
                 let d_logit = gh * (ni - ri) * gi * (1.0 - gi);
                 let alpha_v = weights[lw + i];
                 sh_t2[i] = sh_x[i] + gi * gh + d_logit * alpha_v;
@@ -1642,13 +1673,13 @@ fn train_chunk(
             }
             fwht_sh_t1(tid, d);
             for (var i = tid; i < d; i += WG_SIZE) {
-                states[dh_carry_base + i] = sh_t1[i] * meta_f32(s_rec_off + i);
+                st_wr(dh_carry_base + i, sh_t1[i] * meta_f32(s_rec_off + i));
             }
             // Back through Pre-RMSNorm of Time-Mix (`sh_t2`) and add to residual skip `chunk_grad[t]`!
-            let inv_rms_t = states[tc_off + 7u * d];
+            let inv_rms_t = st_rd(tc_off + 7u * d);
             rms_norm_bwd_t2(tid, d, tc_off, inv_rms_t);
             for (var i = tid; i < d; i += WG_SIZE) {
-                states[cg_off + i] += sh_t2[i];
+                st_add(cg_off + i, sh_t2[i]);
             }
             if (tid == 0u) {
                 sh_active[t] = 1u;
@@ -1673,7 +1704,7 @@ fn train_chunk(
         }
         let cg_off = chunk_grad_base + t * d;
         for (var i = tid; i < d; i += WG_SIZE) {
-            sh_x[i] = states[cg_off + i];
+            sh_x[i] = st_rd(cg_off + i);
         }
         fwht_sh_x(tid, d);
         let idx = P.chunk_pos + t;
