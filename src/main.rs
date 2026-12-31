@@ -38,7 +38,8 @@ USAGE:
                  [--heads 6] [--kv-heads 6] [--ffn 512] [--experts 1] [--top-k 1] [--seq-len 128]
                  [--steps 1200] [--batch 8] [--lr 0.004] [--save <FILE.bitnet>]
   bitlm v7-chat  --load <FILE.bitnet> [--len 80] [--temp 0.3] [--top-k 20] [--top-p 0.9]
-                 [--threads 0] [--qa]
+                 [--rep-penalty 1.05] [--threads 0] [--qa] [--prompt <STR>]
+  bitlm v7-eval  --load <FILE.bitnet> [--val data/vi_wiki/val.txt] [--max-bytes 200000] [--threads 0]
   bitlm v7-bench [--load <FILE.bitnet>] [--d-model 2048] [--layers 16] [--heads 16] [--kv-heads 4]
                  [--ffn 1024] [--experts 16] [--top-k 2] [--vocab 4096] [--tokens 128] [--threads 0]
   bitlm zero-bench     [--data data/vi_qa_v7/train.txt] [--val data/vi_qa_v7/val.txt] [--v7 data/vi_qa_v7.bitnet]
@@ -1111,6 +1112,7 @@ fn cmd_v7_chat(args: &[String]) {
     let mut max_len: usize = 80;
     let mut threads: usize = 0;
     let mut qa_mode = false;
+    let mut one_shot_prompt: Option<String> = None;
     let mut scfg = SamplingConfig {
         temperature: 0.25,
         top_k: 20,
@@ -1127,9 +1129,11 @@ fn cmd_v7_chat(args: &[String]) {
             "--temp" => scfg.temperature = next_arg(args, &mut i, "--temp").parse().unwrap(),
             "--top-k" => scfg.top_k = next_arg(args, &mut i, "--top-k").parse().unwrap(),
             "--top-p" => scfg.top_p = next_arg(args, &mut i, "--top-p").parse().unwrap(),
+            "--rep-penalty" => scfg.rep_penalty = next_arg(args, &mut i, "--rep-penalty").parse().unwrap(),
             "--seed" => scfg.seed = next_arg(args, &mut i, "--seed").parse().unwrap(),
             "--threads" => threads = parse_threads(next_arg(args, &mut i, "--threads").parse().unwrap()),
             "--qa" => qa_mode = true,
+            "--prompt" => one_shot_prompt = Some(next_arg(args, &mut i, "--prompt")),
             other => {
                 eprintln!("Unknown flag: {other}");
                 process::exit(1);
@@ -1152,10 +1156,11 @@ fn cmd_v7_chat(args: &[String]) {
         eprintln!("Failed to load v7 checkpoint {load_path}: {e}");
         process::exit(1);
     });
+    let load_s = t0.elapsed().as_secs_f64();
     println!(
         "=== BitLM v7 Pure 1.58-bit Neural Chat (W1.58A8 NEON | loaded {} in {:.3}s) ===",
         load_path,
-        t0.elapsed().as_secs_f64()
+        load_s
     );
     println!(
         "Arch: d={} L={} H={}/{} FFN={} MoE={}/top-{} | Params: {:.2}M ({:.2}M active) | 2-bit RAM: {:.2} MB | threads={} | qa={} | temp={:.2}",
@@ -1176,8 +1181,67 @@ fn cmd_v7_chat(args: &[String]) {
     println!("Commands: /temp <f>, /len <n>, /quit\n");
 
     let mut rng = XorShift64::new(scfg.seed);
-    let stdin = io::stdin();
     let mut stdout = io::stdout();
+
+    if let Some(raw_prompt) = one_shot_prompt {
+        let prompt_clean = raw_prompt.replace("\\n", "\n");
+        let formatted = if qa_mode {
+            format!("Hỏi: {prompt_clean}\nĐáp:")
+        } else {
+            prompt_clean
+        };
+        print!("bitlm-v7> ");
+        let _ = stdout.flush();
+        let tg = Instant::now();
+        let mut utf8_pending: Vec<u8> = Vec::new();
+        let (ntok, nbytes) = model.generate_stream(
+            formatted.as_bytes(),
+            max_len,
+            &scfg,
+            &mut rng,
+            threads,
+            |chunk| {
+                utf8_pending.extend_from_slice(chunk);
+                match std::str::from_utf8(&utf8_pending) {
+                    Ok(valid) => {
+                        print!("{valid}");
+                        let _ = stdout.flush();
+                        utf8_pending.clear();
+                    }
+                    Err(e) => {
+                        let valid_up_to = e.valid_up_to();
+                        if valid_up_to > 0 {
+                            if let Ok(valid) = std::str::from_utf8(&utf8_pending[..valid_up_to]) {
+                                print!("{valid}");
+                                let _ = stdout.flush();
+                            }
+                            utf8_pending.drain(..valid_up_to);
+                        }
+                        if e.error_len().is_some() {
+                            print!("{}", String::from_utf8_lossy(&utf8_pending));
+                            let _ = stdout.flush();
+                            utf8_pending.clear();
+                        }
+                    }
+                }
+            },
+        );
+        if !utf8_pending.is_empty() {
+            print!("{}", String::from_utf8_lossy(&utf8_pending));
+        }
+        let dt = tg.elapsed().as_secs_f64().max(1e-9);
+        println!(
+            "\n  [{} tok / {} B in {:.3}s = {:.0} tok/s ({:.0} B/s)]",
+            ntok,
+            nbytes,
+            dt,
+            ntok as f64 / dt,
+            nbytes as f64 / dt
+        );
+        return;
+    }
+
+    let stdin = io::stdin();
 
     loop {
         print!("you> ");
@@ -1213,10 +1277,11 @@ fn cmd_v7_chat(args: &[String]) {
             continue;
         }
 
+        let unescaped = trimmed.replace("\\n", "\n");
         let formatted = if qa_mode {
-            format!("Hỏi: {trimmed}\nĐáp:")
+            format!("Hỏi: {unescaped}\nĐáp:")
         } else {
-            trimmed.to_string()
+            unescaped
         };
 
         print!("bitlm-v7> ");
@@ -1269,6 +1334,209 @@ fn cmd_v7_chat(args: &[String]) {
         );
     }
     println!("Bye!");
+}
+
+fn cmd_v7_eval(args: &[String]) {
+    use bitlm::bitnet::{KvCache, V7Scratch};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut load_path = String::new();
+    let mut val_path = "data/vi_wiki/val.txt".to_string();
+    let mut max_bytes: usize = 200_000;
+    let mut threads: usize = 0;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--load" => load_path = next_arg(args, &mut i, "--load"),
+            "--val" => val_path = next_arg(args, &mut i, "--val"),
+            "--max-bytes" => max_bytes = next_arg(args, &mut i, "--max-bytes").parse().unwrap(),
+            "--threads" => threads = parse_threads(next_arg(args, &mut i, "--threads").parse().unwrap()),
+            other => {
+                eprintln!("Unknown flag: {other}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+    if load_path.is_empty() {
+        eprintln!("Error: --load is required for v7-eval");
+        process::exit(1);
+    }
+    if threads == 0 {
+        threads = parse_threads(0);
+    }
+
+    let t0 = Instant::now();
+    let model = BitNetV7::load_packed(&load_path).unwrap_or_else(|e| {
+        eprintln!("Failed to load v7 checkpoint {load_path}: {e}");
+        process::exit(1);
+    });
+    let load_s = t0.elapsed().as_secs_f64();
+    let text = fs::read_to_string(&val_path).unwrap_or_else(|e| {
+        eprintln!("Failed to read val file {val_path}: {e}");
+        process::exit(1);
+    });
+
+    // Match `evaluate_vi_wiki_bpb` in `scripts/train_bitlm158.py` exactly.
+    let mut docs: Vec<(Vec<u32>, usize)> = Vec::new();
+    let mut cur_ids: Vec<u32> = Vec::new();
+    let mut cur_words: usize = 0;
+    let mut acc_bytes: usize = 0;
+    for ln in text.lines() {
+        if acc_bytes >= max_bytes {
+            break;
+        }
+        let tr = ln.trim();
+        if tr.len() < 20 || tr.starts_with('=') {
+            if cur_ids.len() >= 4 {
+                docs.push((std::mem::take(&mut cur_ids), cur_words));
+            }
+            cur_ids.clear();
+            cur_words = 0;
+            continue;
+        }
+        let ids = model.encode_u32(tr.as_bytes());
+        if ids.len() < 4 {
+            continue;
+        }
+        for &id in &ids[1..] {
+            acc_bytes += model.token_bytes_u32(id).len().max(1);
+        }
+        cur_ids.extend_from_slice(&ids);
+        cur_words += tr.split_whitespace().count();
+    }
+    if cur_ids.len() >= 4 {
+        docs.push((cur_ids, cur_words));
+    }
+
+    let max_seq = model.cfg.max_seq_len;
+    let mut chunks: Vec<Vec<u32>> = Vec::new();
+    let mut total_words: usize = 0;
+    for (ids, nw) in &docs {
+        total_words += *nw;
+        let mut start = 0usize;
+        while start + 1 < ids.len() {
+            let end = (start + max_seq + 1).min(ids.len());
+            if end - start >= 2 {
+                chunks.push(ids[start..end].to_vec());
+            }
+            start += max_seq;
+        }
+    }
+
+    let te = Instant::now();
+    let next_idx = AtomicUsize::new(0);
+    let workers = threads.min(chunks.len().max(1));
+    let partials: Vec<(f64, f64, usize, usize, usize, usize)> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let m_ref = &model;
+            let c_ref = &chunks;
+            let idx_ref = &next_idx;
+            handles.push(s.spawn(move || {
+                let mut sc = V7Scratch::new(&m_ref.cfg);
+                let mut cache = KvCache::new(&m_ref.cfg);
+                let mut logits = vec![0.0f32; m_ref.cfg.vocab_size];
+                let mut sum_nll = 0.0f64;
+                let mut sum_bits = 0.0f64;
+                let mut n_bytes = 0usize;
+                let mut top1_ok = 0usize;
+                let mut top5_ok = 0usize;
+                let mut n_toks = 0usize;
+                let inv_ln2 = 1.0f64 / std::f64::consts::LN_2;
+
+                loop {
+                    let ci = idx_ref.fetch_add(1, Ordering::Relaxed);
+                    if ci >= c_ref.len() {
+                        break;
+                    }
+                    let chunk = &c_ref[ci];
+                    cache.clear();
+                    for t in 0..(chunk.len() - 1) {
+                        m_ref.forward_one_token_fast_u32(
+                            chunk[t],
+                            &mut cache,
+                            &mut sc,
+                            &mut logits,
+                            1,
+                        );
+                        let target = chunk[t + 1] as usize;
+                        let target_logit = logits[target];
+                        let mut max_l = f32::NEG_INFINITY;
+                        let mut better = 0usize;
+                        for &l in &logits {
+                            if l > max_l {
+                                max_l = l;
+                            }
+                            if l > target_logit {
+                                better += 1;
+                            }
+                        }
+                        let mut sum_e = 0.0f64;
+                        for &l in &logits {
+                            sum_e += ((l - max_l) as f64).exp();
+                        }
+                        let nll = -((target_logit - max_l) as f64 - sum_e.ln());
+                        sum_nll += nll;
+                        sum_bits += nll * inv_ln2;
+                        n_bytes += m_ref.token_bytes_u32(chunk[t + 1]).len().max(1);
+                        if better == 0 {
+                            top1_ok += 1;
+                        }
+                        if better < 5 {
+                            top5_ok += 1;
+                        }
+                        n_toks += 1;
+                    }
+                }
+                (sum_nll, sum_bits, n_bytes, top1_ok, top5_ok, n_toks)
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let mut sum_nll = 0.0f64;
+    let mut sum_bits = 0.0f64;
+    let mut n_bytes = 0usize;
+    let mut top1_ok = 0usize;
+    let mut top5_ok = 0usize;
+    let mut n_toks = 0usize;
+    for (sn, sb, nb, t1, t5, nt) in partials {
+        sum_nll += sn;
+        sum_bits += sb;
+        n_bytes += nb;
+        top1_ok += t1;
+        top5_ok += t5;
+        n_toks += nt;
+    }
+
+    let bpb = sum_bits / n_bytes.max(1) as f64;
+    let word_ppl = (sum_nll / total_words.max(1) as f64).min(20.0).exp();
+    let t1 = 100.0 * top1_ok as f64 / n_toks.max(1) as f64;
+    let t5 = 100.0 * top5_ok as f64 / n_toks.max(1) as f64;
+    let dt = te.elapsed().as_secs_f64().max(1e-9);
+    println!(
+        "=== BitLM v7 Packed 1.58-bit Eval ({} | load {:.3}s | {} threads) ===",
+        load_path,
+        load_s,
+        workers
+    );
+    println!(
+        "Val={} | docs={} chunks={} toks={} bytes={} words={} | {:.1}s ({:.0} tok/s)",
+        val_path,
+        docs.len(),
+        chunks.len(),
+        n_toks,
+        n_bytes,
+        total_words,
+        dt,
+        n_toks as f64 / dt
+    );
+    println!(
+        "Val Pure BPB={:.4} | Word PPL={:.1} | T1={:.1}% | T5={:.1}%",
+        bpb, word_ppl, t1, t5
+    );
 }
 
 fn cmd_v7_bench(args: &[String]) {
@@ -2790,6 +3058,7 @@ fn main() {
         "bench" => cmd_bench(&args[2..]),
         "v7-train" => cmd_v7_train(&args[2..]),
         "v7-chat" => cmd_v7_chat(&args[2..]),
+        "v7-eval" => cmd_v7_eval(&args[2..]),
         "v7-bench" => cmd_v7_bench(&args[2..]),
         "zero-bench" => cmd_zero_bench(&args[2..]),
         "zero-scale" => cmd_zero_scale(&args[2..]),
