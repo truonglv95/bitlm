@@ -483,7 +483,7 @@ def build_pruned_bpe_bundle(
             it2["id"] = new_id
             new_added.append(it2)
             cb = item["content"].encode("utf-8")
-            if item.get("special", False) or cb.startswith(b"<|"):
+            if item.get("special", False) or cb.startswith(b"<|") or cb in (b"<think>", b"</think>"):
                 special_tokens.append((new_id, cb))
 
     raw_json["model"]["vocab"] = new_vocab_map
