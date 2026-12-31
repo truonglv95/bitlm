@@ -1,7 +1,8 @@
-//! Safe Rust FFI Wrapper for Native NVIDIA CUDA Engine (`cuda/bitlm_unified.cu`, `--features cuda`).
+//! Safe Rust FFI Wrapper for Native NVIDIA CUDA v3 Engine (`cuda/bitlm_unified.cu`, `--features cuda`).
 //! Zero external crates! Shares the exact `BufferLayout` & `.unified` (`BLMUNIF1`) binary format
-//! with CPU and WebGPU trainers, unlocking flat 24GB–80GB VRAM (`batch=512..1024`), Warp-Shuffle FWHT,
-//! hardware `atomicAdd(float*)`, and `__half2` FP16 L1 Window Ring!
+//! with CPU and WebGPU trainers, unlocking flat 24GB–80GB VRAM (`batch=1024..1600`), L2-resident FP16
+//! weight mirror (`d_weights_f16`), FP16 2D DeltaNet `S/dS`, hot-node + fused-embedding atomic coalescing,
+//! Warp-Shuffle FWHT, and 2-token tiled `W_L1` backward!
 
 #[cfg(feature = "cuda")]
 pub(crate) mod cuda_impl {
