@@ -38,7 +38,7 @@ USAGE:
                  [--heads 6] [--kv-heads 6] [--ffn 512] [--experts 1] [--top-k 1] [--seq-len 128]
                  [--steps 1200] [--batch 8] [--lr 0.004] [--save <FILE.bitnet>]
   bitlm v7-chat  --load <FILE.bitnet> [--len 80] [--temp 0.3] [--top-k 20] [--top-p 0.9]
-                 [--rep-penalty 1.05] [--threads 0] [--qa] [--prompt <STR>]
+                 [--rep-penalty 1.05] [--threads 0] [--qa | --chatml [--no-think] [--system <STR>]] [--prompt <STR>]
   bitlm v7-eval  --load <FILE.bitnet> [--val data/vi_wiki/val.txt] [--max-bytes 200000] [--threads 0]
   bitlm v7-bench [--load <FILE.bitnet>] [--d-model 2048] [--layers 16] [--heads 16] [--kv-heads 4]
                  [--ffn 1024] [--experts 16] [--top-k 2] [--vocab 4096] [--tokens 128] [--threads 0]
@@ -1112,6 +1112,9 @@ fn cmd_v7_chat(args: &[String]) {
     let mut max_len: usize = 80;
     let mut threads: usize = 0;
     let mut qa_mode = false;
+    let mut chatml_mode = false;
+    let mut no_think = false;
+    let mut system_msg = "Bạn là trợ lý AI BitLM 1.58-bit thông minh, trả lời chính xác và ngắn gọn.".to_string();
     let mut one_shot_prompt: Option<String> = None;
     let mut scfg = SamplingConfig {
         temperature: 0.25,
@@ -1133,6 +1136,9 @@ fn cmd_v7_chat(args: &[String]) {
             "--seed" => scfg.seed = next_arg(args, &mut i, "--seed").parse().unwrap(),
             "--threads" => threads = parse_threads(next_arg(args, &mut i, "--threads").parse().unwrap()),
             "--qa" => qa_mode = true,
+            "--chatml" => chatml_mode = true,
+            "--no-think" => no_think = true,
+            "--system" => system_msg = next_arg(args, &mut i, "--system"),
             "--prompt" => one_shot_prompt = Some(next_arg(args, &mut i, "--prompt")),
             other => {
                 eprintln!("Unknown flag: {other}");
@@ -1180,16 +1186,25 @@ fn cmd_v7_chat(args: &[String]) {
     );
     println!("Commands: /temp <f>, /len <n>, /quit\n");
 
+    let format_turn = |user_text: &str| -> String {
+        if chatml_mode {
+            let suffix = if no_think { "<think>\n\n</think>\n" } else { "" };
+            format!(
+                "<|im_start|>system\n{system_msg}<|im_end|>\n<|im_start|>user\n{user_text}<|im_end|>\n<|im_start|>assistant\n{suffix}"
+            )
+        } else if qa_mode {
+            format!("Hỏi: {user_text}\nĐáp:")
+        } else {
+            user_text.to_string()
+        }
+    };
+
     let mut rng = XorShift64::new(scfg.seed);
     let mut stdout = io::stdout();
 
     if let Some(raw_prompt) = one_shot_prompt {
         let prompt_clean = raw_prompt.replace("\\n", "\n");
-        let formatted = if qa_mode {
-            format!("Hỏi: {prompt_clean}\nĐáp:")
-        } else {
-            prompt_clean
-        };
+        let formatted = format_turn(&prompt_clean);
         print!("bitlm-v7> ");
         let _ = stdout.flush();
         let tg = Instant::now();
@@ -1268,7 +1283,7 @@ fn cmd_v7_chat(args: &[String]) {
                 }
                 "/len" => {
                     if let Some(Ok(v)) = parts.get(1).map(|s| s.parse::<usize>()) {
-                        max_len = v.clamp(1, 256);
+                        max_len = v.clamp(1, 2048);
                         println!("[Length = {}]", max_len);
                     }
                 }
@@ -1278,11 +1293,7 @@ fn cmd_v7_chat(args: &[String]) {
         }
 
         let unescaped = trimmed.replace("\\n", "\n");
-        let formatted = if qa_mode {
-            format!("Hỏi: {unescaped}\nĐáp:")
-        } else {
-            unescaped
-        };
+        let formatted = format_turn(&unescaped);
 
         print!("bitlm-v7> ");
         let _ = stdout.flush();
