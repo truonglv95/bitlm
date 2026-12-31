@@ -571,6 +571,9 @@ fn train_chunk(
     // ========================================================================
     // PHASE 1: FORWARD ACROSS `t = 0 .. c_len` + SEMANTIC TREE SOFTMAX BACKWARD
     // ========================================================================
+    // Coalesce Semantic Tree root (`nid == 0`, hit by 100% of active tokens!) across the chunk -> 16x less global CAS contention!
+    var g_out0_w = array<f32, 8>();
+    var g_out0_b = 0.0;
     for (var t = 0u; t < c_len; t += 1u) {
         let idx = P.chunk_pos + t;
         let cur = tokens[tok_base + idx];
@@ -740,14 +743,15 @@ fn train_chunk(
             }
             workgroupBarrier();
 
-            // Persist Unit-L1 normalized q_t & k_t into Upgraded-L1 ring buffer BEFORE sh_t1 is overwritten with v_t!
+            // Persist Unit-L1 normalized q_t & FP16-packed k_t into Upgraded-L1 ring buffer BEFORE sh_t1 is overwritten with v_t!
             if (P.l1_window > 0u) {
                 let win_w = P.l1_window;
+                let half_d = d >> 1u;
                 let wb = lb + P.off_layer_win_base;
                 let abs_pos = bitcast<u32>(st_rd(wb));
                 let slot = abs_pos % win_w;
                 let wk_base = wb + 1u + win_w;
-                let wkinv_base = wk_base + 2u * win_w * d;
+                let wkinv_base = wk_base + win_w * d;
                 let wc_base = wkinv_base + win_w * n_heads + t * win_per_t_stride(d, n_heads, win_w);
                 if (tid == 0u) {
                     st_wr(wb + 1u + slot, bitcast<f32>(abs_pos));
@@ -757,6 +761,7 @@ fn train_chunk(
                 if (tid < n_heads) {
                     let h = tid;
                     let v_off = h * HD;
+                    let p_off = h * 16u;
                     var ql1 = L1_EPS;
                     var kl1 = L1_EPS;
                     for (var r = 0u; r < HD; r += 1u) {
@@ -767,9 +772,12 @@ fn train_chunk(
                     let k_inv = 1.0 / kl1;
                     st_wr(wkinv_base + slot * n_heads + h, k_inv);
                     st_wr(wc_base + 2u + 2u * d + h, q_inv);
-                    for (var r = 0u; r < HD; r += 1u) {
-                        st_wr(wc_base + 2u + d + v_off + r, sh_t1[v_off + r] * q_inv);
-                        st_wr(wk_base + slot * d + v_off + r, sh_t2[v_off + r] * k_inv);
+                    for (var p = 0u; p < 16u; p += 1u) {
+                        let r0 = v_off + p * 2u;
+                        st_wr(wc_base + 2u + d + r0, sh_t1[r0] * q_inv);
+                        st_wr(wc_base + 2u + d + r0 + 1u, sh_t1[r0 + 1u] * q_inv);
+                        let pk = pack2x16float(vec2<f32>(sh_t2[r0] * k_inv, sh_t2[r0 + 1u] * k_inv));
+                        st_wr(wk_base + slot * half_d + p_off + p, bitcast<f32>(pk));
                     }
                 }
                 workgroupBarrier();
@@ -781,15 +789,17 @@ fn train_chunk(
             }
             fwht_split_sh_t1(tid, d);
 
-            // Store v_t into Upgraded-L1 ring buffer
+            // Store FP16-packed v_t into Upgraded-L1 ring buffer (2x less VRAM & bandwidth!)
             if (P.l1_window > 0u) {
                 let win_w = P.l1_window;
+                let half_d = d >> 1u;
                 let wb = lb + P.off_layer_win_base;
                 let abs_pos = bitcast<u32>(st_rd(wb));
                 let slot = abs_pos % win_w;
-                let wv_base = wb + 1u + win_w + win_w * d;
-                for (var i = tid; i < d; i += WG_SIZE) {
-                    st_wr(wv_base + slot * d + i, sh_t1[i]);
+                let wv_base = wb + 1u + win_w + win_w * half_d;
+                for (var p = tid; p < half_d; p += WG_SIZE) {
+                    let pv = pack2x16float(vec2<f32>(sh_t1[2u * p], sh_t1[2u * p + 1u]));
+                    st_wr(wv_base + slot * half_d + p, bitcast<f32>(pv));
                 }
                 workgroupBarrier();
             }
@@ -870,38 +880,47 @@ fn train_chunk(
             }
             workgroupBarrier();
 
-            // 1C. Upgraded 4-Tech Multiplication-Free `L1` Sliding-Window Attention (`W = l1_window <= 64`)!
+            // 1C. Upgraded 4-Tech Multiplication-Free `L1` Sliding-Window Attention (FP16-packed ring + Shared-Q + Coalesced Pass C)!
             if (P.l1_window > 0u) {
                 let win_w = P.l1_window;
+                let half_d = d >> 1u;
                 let wb = lb + P.off_layer_win_base;
                 let abs_pos = bitcast<u32>(st_rd(wb));
                 let cur_len = min(abs_pos + 1u, win_w);
                 let wk_base = wb + 1u + win_w;
-                let wv_base = wk_base + win_w * d;
-                let wkinv_base = wv_base + win_w * d;
+                let wv_base = wk_base + win_w * half_d;
+                let wkinv_base = wv_base + win_w * half_d;
                 let wc_base = wkinv_base + win_w * n_heads + t * win_per_t_stride(d, n_heads, win_w);
                 let l_tau_base = lw + 4u * d + n_heads;
                 let l_bias_base = l_tau_base + n_heads;
                 let l_ascale_base = l_bias_base + n_heads;
+
+                // Cache `q_t` ONCE into L1 shared memory `sh_t1[0..d]` (eliminates 128x redundant global VRAM reads!)
+                for (var i = tid; i < d; i += WG_SIZE) {
+                    sh_t1[i] = st_rd(wc_base + 2u + d + i);
+                }
+                workgroupBarrier();
 
                 // 100% workgroup utilization: `tp_head = WG_SIZE / n_heads` threads per head!
                 let tp_head = WG_SIZE / n_heads;
                 let h = tid / tp_head;
                 let lane = tid % tp_head;
                 let v_off = h * HD;
+                let p_off = h * 16u;
                 let tau = exp2(weights[l_tau_base + h]);
                 let sink_bias = weights[l_bias_base + h];
-                let q_off = wc_base + 2u + d + v_off;
                 let alpha_off = wc_base + 2u + 2u * d + 2u * n_heads + h * win_w;
                 let met_off = alpha_off + n_heads * win_w;
 
-                // Pass A (parallel across `age` by all 128 threads!): compute `pwl_l1` metrics & scores!
+                // Pass A (parallel across `age`, FP16-packed K + Shared-Mem Q!): compute `pwl_l1` metrics & scores!
                 for (var age = lane; age < cur_len; age += tp_head) {
                     let s_idx = (abs_pos - age) % win_w;
-                    let k_off = wk_base + s_idx * d + v_off;
+                    let k_off = wk_base + s_idx * half_d + p_off;
                     var pwl = 0.0;
-                    for (var r = 0u; r < HD; r += 1u) {
-                        pwl += pwl_l1_val(abs(st_rd(q_off + r) - st_rd(k_off + r))).x;
+                    for (var p = 0u; p < 16u; p += 1u) {
+                        let kv = unpack2x16float(bitcast<u32>(st_rd(k_off + p)));
+                        pwl += pwl_l1_val(abs(sh_t1[v_off + 2u * p] - kv.x)).x
+                             + pwl_l1_val(abs(sh_t1[v_off + 2u * p + 1u] - kv.y)).x;
                     }
                     let met = -pwl;
                     st_wr(met_off + age, met);
@@ -909,35 +928,49 @@ fn train_chunk(
                 }
                 workgroupBarrier();
 
-                // Pass B (`lane == 0` per head): tiny 64-element softmax with sink bias
+                // Pass B (`lane == 0` per head): local-cached softmax with sink bias (1 read + 1 write per age!)
                 if (lane == 0u) {
+                    var sc_buf = array<f32, 128>();
                     var max_s = sink_bias;
                     for (var age = 0u; age < cur_len; age += 1u) {
                         let sc = st_rd(alpha_off + age);
+                        sc_buf[age] = sc;
                         if (sc > max_s) { max_s = sc; }
                     }
                     var denom = exp(sink_bias - max_s);
                     for (var age = 0u; age < cur_len; age += 1u) {
-                        let e = exp(st_rd(alpha_off + age) - max_s);
-                        st_wr(alpha_off + age, e);
+                        let e = exp(sc_buf[age] - max_s);
+                        sc_buf[age] = e;
                         denom += e;
                     }
                     let inv_den = 1.0 / denom;
                     st_wr(wc_base + 2u + 2u * d + n_heads + h, exp(sink_bias - max_s) * inv_den);
                     for (var age = 0u; age < cur_len; age += 1u) {
-                        st_mul(alpha_off + age, inv_den);
+                        st_wr(alpha_off + age, sc_buf[age] * inv_den);
                     }
                 }
                 workgroupBarrier();
 
-                // Pass C (parallel across rows `r = lane..32` by all 128 threads!): weighted Value sum!
-                for (var r = lane; r < HD; r += tp_head) {
-                    var acc = 0.0;
-                    for (var age = 0u; age < cur_len; age += 1u) {
-                        let s_idx = (abs_pos - age) % win_w;
-                        acc += st_rd(alpha_off + age) * st_rd(wv_base + s_idx * d + v_off + r);
+                // Pass C (coalesced outer-`age` + inner FP16-packed `wv` in registers + sparsity skip!):
+                var acc = array<vec2<f32>, 4>(
+                    vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0)
+                );
+                for (var age = 0u; age < cur_len; age += 1u) {
+                    let a = st_rd(alpha_off + age);
+                    if (a < 1e-7) { continue; }
+                    let s_idx = (abs_pos - age) % win_w;
+                    let v_row = wv_base + s_idx * half_d + p_off;
+                    var pi = 0u;
+                    for (var p = lane; p < 16u; p += tp_head) {
+                        acc[pi] += a * unpack2x16float(bitcast<u32>(st_rd(v_row + p)));
+                        pi += 1u;
                     }
-                    sh_t2[v_off + r] = acc;
+                }
+                var pi_w = 0u;
+                for (var p = lane; p < 16u; p += tp_head) {
+                    sh_t2[v_off + 2u * p] = acc[pi_w].x;
+                    sh_t2[v_off + 2u * p + 1u] = acc[pi_w].y;
+                    pi_w += 1u;
                 }
                 workgroupBarrier();
                 if (tid == 0u) {
@@ -1047,13 +1080,24 @@ fn train_chunk(
                 let bit = packed & 1u;
                 let g_node = sh_t1[j] - f32(bit);
                 let gs = g_node * inv_sd;
-                if (tid == 0u) {
-                    atomic_add_f32(P.off_out_b + nid, g_node);
-                }
-                let w_off = P.off_out_w + nid * d;
-                for (var i = tid; i < d; i += WG_SIZE) {
-                    sh_t2[i] += gs * weights[w_off + i];
-                    atomic_add_f32(w_off + i, gs * sh_x[i]);
+                if (nid == 0u) {
+                    if (tid == 0u) {
+                        g_out0_b += g_node;
+                    }
+                    let w_off = P.off_out_w;
+                    for (var i = tid; i < d; i += WG_SIZE) {
+                        sh_t2[i] += gs * weights[w_off + i];
+                        g_out0_w[i >> 7u] += gs * sh_x[i];
+                    }
+                } else {
+                    if (tid == 0u) {
+                        atomic_add_f32(P.off_out_b + nid, g_node);
+                    }
+                    let w_off = P.off_out_w + nid * d;
+                    for (var i = tid; i < d; i += WG_SIZE) {
+                        sh_t2[i] += gs * weights[w_off + i];
+                        atomic_add_f32(w_off + i, gs * sh_x[i]);
+                    }
                 }
                 workgroupBarrier();
             }
@@ -1083,6 +1127,16 @@ fn train_chunk(
     let any_active = workgroupUniformLoad(&sh_flag);
     if (any_active == 0u) {
         return;
+    }
+    // Flush coalesced root node (`nid == 0`) grads ONCE per chunk!
+    if (tid == 0u && g_out0_b != 0.0) {
+        atomic_add_f32(P.off_out_b, g_out0_b);
+    }
+    for (var i = tid; i < d; i += WG_SIZE) {
+        let gw0 = g_out0_w[i >> 7u];
+        if (gw0 != 0.0) {
+            atomic_add_f32(P.off_out_w + i, gw0);
+        }
     }
 
     for (var l_rev = 0u; l_rev < P.n_layers; l_rev += 1u) {
@@ -1121,7 +1175,10 @@ fn train_chunk(
         workgroupBarrier();
         let last_t = workgroupUniformLoad(&sh_flag);
 
-        // 2.1. Channel-Mix Backward across `t = 0..=last_t`
+        // 2.1. Channel-Mix Backward across `t = 0..=last_t` (coalesce `glu_*` grads -> 16x fewer atomics!)
+        var g_gg = array<f32, 8>();
+        var g_gv = array<f32, 8>();
+        var g_go = array<f32, 8>();
         for (var t = 0u; t <= last_t; t += 1u) {
             let act_t = workgroupUniformLoad(&sh_active[t]);
             if (act_t == 0u) {
@@ -1161,9 +1218,10 @@ fn train_chunk(
                     sh_t2[i] += gi * dout * vv * sv.y * dg;
                     let sgj = silu_val_deriv(weights[l_ggate_base + j] * zj).x;
                     sh_t2[i] += sh_t1[j] * weights[l_gout_base + j] * sgj * weights[l_gval_base + j];
-                    atomic_add_f32(l_gout_base + i, gi * sv.x * vv);
-                    atomic_add_f32(l_ggate_base + i, gi * dout * vv * sv.y * zi);
-                    atomic_add_f32(l_gval_base + i, gi * dout * sv.x * zj);
+                    let k_idx = i >> 7u;
+                    g_go[k_idx] += gi * sv.x * vv;
+                    g_gg[k_idx] += gi * dout * vv * sv.y * zi;
+                    g_gv[k_idx] += gi * dout * sv.x * zj;
                 }
             }
             fwht_sh_t2(tid, d);
@@ -1178,6 +1236,24 @@ fn train_chunk(
             }
             workgroupBarrier();
         }
+        if ((P._pad0 & 1u) != 0u) {
+            for (var i = tid; i < d; i += WG_SIZE) {
+                let k_idx = i >> 7u;
+                atomic_add_f32(l_gout_base + i, g_go[k_idx]);
+                atomic_add_f32(l_ggate_base + i, g_gg[k_idx]);
+                atomic_add_f32(l_gval_base + i, g_gv[k_idx]);
+            }
+        }
+
+        // Coalesce all 8 per-layer Time-Mix shared vectors across `W_L1 + DeltaNet + SSM` (16-32x fewer global CAS loops!)
+        var g_ga = array<f32, 8>();
+        var g_gb = array<f32, 8>();
+        var g_ssc = array<f32, 8>();
+        var g_dsc = array<f32, 8>();
+        var g_asc = array<f32, 8>();
+        var g_wq = array<f32, 8>();
+        var g_wk = array<f32, 8>();
+        var g_wv = array<f32, 8>();
 
         // 2.15. Optional Upgraded 4-Tech `L1` Sliding-Window Attention Exact Backward!
         let dn_win_base = s_base + P.off_stream_win_scratch;
@@ -1185,10 +1261,11 @@ fn train_chunk(
         let dv_win_base = dk_win_base + BPTT_CHUNK * d;
         if (P.l1_window > 0u) {
             let win_w = P.l1_window;
+            let half_d = d >> 1u;
             let wb = lb + P.off_layer_win_base;
             let wk_base = wb + 1u + win_w;
-            let wv_base = wk_base + win_w * d;
-            let wkinv_base = wv_base + win_w * d;
+            let wv_base = wk_base + win_w * half_d;
+            let wkinv_base = wv_base + win_w * half_d;
             let wc0_base = wkinv_base + win_w * n_heads;
             let w_stride = win_per_t_stride(d, n_heads, win_w);
             let chunk_start_abs = bitcast<u32>(st_rd(wc0_base));
@@ -1219,68 +1296,63 @@ fn train_chunk(
                 for (var i = tid; i < d; i += WG_SIZE) {
                     let gi_rs = st_rd(cg_off + i) * rs;
                     let ow = st_rd(wc_base + 2u + i);
-                    atomic_add_f32(l_ascale_base + i, gi_rs * ow);
+                    g_asc[i >> 7u] += gi_rs * ow;
                     sh_t1[i] = gi_rs * weights[l_ascale_base + i] * meta_f32(s_o_off + i);
-                    sh_t2[i] = 0.0;
+                    // Pre-cache `q_t` into `sh_t2[0..d]` (reused in Step 1D & Step 1E!)
+                    sh_t2[i] = st_rd(wc_base + 2u + d + i);
                 }
                 fwht_split_sh_t1(tid, d); // sh_t1 = do_win_h
                 let abs_t = bitcast<u32>(st_rd(wc_base));
                 let cur_len = bitcast<u32>(st_rd(wc_base + 1u));
+                let max_local_age = min(cur_len, t + 1u); // Exact: only ages <= t fall inside current chunk!
 
                 // 100% workgroup utilization in Backward (`tp_head = WG_SIZE / n_heads` threads/head!)
                 let tp_head = WG_SIZE / n_heads;
                 let h = tid / tp_head;
                 let lane = tid % tp_head;
                 let v_off = h * HD;
-                let q_off = wc_base + 2u + d + v_off;
+                let p_off = h * 16u;
                 let q_inv = st_rd(wc_base + 2u + 2u * d + h);
                 let alpha_sink = st_rd(wc_base + 2u + 2u * d + n_heads + h);
                 let alpha_off = wc_base + 2u + 2u * d + 2u * n_heads + h * win_w;
                 let met_off = alpha_off + n_heads * win_w;
                 let tau = exp2(weights[l_tau_base + h]);
 
-                // Pass 1 (parallel across `age` by all 128 threads): compute `d_alpha[age]` & store in `states[alpha_off + age]`?
-                // Keep `states[alpha_off + age]` intact; store `d_sc[age]` directly into `states[met_off + age]` after accumulating `d_tau`!
-                // Wait: compute `d_alpha[age]` in parallel, storing temporarily into `sh_x`? No — use `sh_x[h * 64 + age]`? `16*64=1024` fits `sh_x[1024]` for `H<=16`, OR simply recompute `d_alpha`?
-                // Even cleaner & works for ALL `H <= 32` (`D <= 1024`): store `d_alpha` in `states[met_off + age]`? Need `met` first -> save `d_alpha` in `sh_red`? No, compute `d_alpha` -> `avg` in parallel!
-                // Step 1A: Parallel `dv_win_base` across `r = lane..32` (all 128 threads, ZERO atomics!)
-                for (var r = lane; r < HD; r += tp_head) {
-                    let dor = sh_t1[v_off + r];
-                    for (var age = 0u; age < cur_len; age += 1u) {
-                        let key_abs = abs_t - age;
-                        let s_idx = key_abs % win_w;
-                        if (bitcast<u32>(st_rd(wb + 1u + s_idx)) == key_abs) {
-                            if (key_abs >= chunk_start_abs && (key_abs - chunk_start_abs) < c_len) {
-                                let kt = key_abs - chunk_start_abs;
-                                st_add(dv_win_base + kt * d + v_off + r, st_rd(alpha_off + age) * dor);
-                            }
+                // Step 1A: Exact 8-16x faster `dv_win_base` (ONLY `age < max_local_age`, outer-`age` coalesced + sparsity skip!)
+                for (var age = 0u; age < max_local_age; age += 1u) {
+                    let a = st_rd(alpha_off + age);
+                    if (a < 1e-7) { continue; }
+                    let key_abs = abs_t - age;
+                    let s_idx = key_abs % win_w;
+                    if (bitcast<u32>(st_rd(wb + 1u + s_idx)) == key_abs) {
+                        let kt = key_abs - chunk_start_abs;
+                        let dv_row = dv_win_base + kt * d + v_off;
+                        for (var r = lane; r < HD; r += tp_head) {
+                            st_add(dv_row + r, a * sh_t1[v_off + r]);
                         }
                     }
                 }
-                // Step 1B: Parallel `d_alpha[age]` across `age = lane..cur_len`, writing `d_sc` directly into `states[alpha_off + age]` (no longer needed after Step 1A!)
+                // Step 1B: Parallel `dot[age]` with FP16-packed `wv` saved in `local_dots[32]` (eliminates 100% of Step 1C VRAM reads!)
+                var local_dots = array<f32, 32>();
                 var local_avg = 0.0;
+                var ai = 0u;
                 for (var age = lane; age < cur_len; age += tp_head) {
                     let key_abs = abs_t - age;
                     let s_idx = key_abs % win_w;
                     var dot = 0.0;
                     if (bitcast<u32>(st_rd(wb + 1u + s_idx)) == key_abs) {
-                        let v_s_off = wv_base + s_idx * d + v_off;
-                        for (var r = 0u; r < HD; r += 1u) {
-                            dot += sh_t1[v_off + r] * st_rd(v_s_off + r);
+                        let v_s_off = wv_base + s_idx * half_d + p_off;
+                        for (var p = 0u; p < 16u; p += 1u) {
+                            let vv = unpack2x16float(bitcast<u32>(st_rd(v_s_off + p)));
+                            dot += sh_t1[v_off + 2u * p] * vv.x + sh_t1[v_off + 2u * p + 1u] * vv.y;
                         }
                     }
-                    let a = st_rd(alpha_off + age);
-                    local_avg += a * dot;
-                    // Temporarily pack `dot` into `sh_x`? `states[alpha_off + age]` needs `a` to compute `a*(dot - avg)`!
-                    // Instead: pack `d_alpha` into `sh_red`? Wait: `d_tau` only needs `met`, so compute `a * dot` now and store `dot` into `states[met_off + age]` AFTER reading `met`? No, we need `avg` before `d_sc`!
-                    // Store `local_avg` in `sh_red[tid]` -> reduce across `tp_head` lanes!
-                    sh_red[tid] = local_avg;
+                    local_dots[ai] = dot;
+                    ai += 1u;
+                    local_avg += st_rd(alpha_off + age) * dot;
                 }
-                if (lane >= cur_len) {
-                    sh_red[tid] = 0.0;
-                }
+                sh_red[tid] = local_avg;
                 workgroupBarrier();
-                // Reduce `avg` per head (`lane == 0` sums `tp_head <= 64` values in `sh_red`)
                 if (lane == 0u) {
                     var avg_h = 0.0;
                     for (var k = 0u; k < tp_head; k += 1u) {
@@ -1292,22 +1364,19 @@ fn train_chunk(
                 workgroupBarrier();
                 let avg = sh_red[h * tp_head];
 
-                // Step 1C: Parallel `d_sc[age]` across `age = lane..cur_len`, overwriting `states[alpha_off + age]` with `d_pwl = -d_sc * tau` & accumulating `d_tau`!
+                // Step 1C: Parallel `d_sc[age]` reusing `local_dots` (0 `wv_base` VRAM reads!)
                 var local_dtau = 0.0;
+                var ai2 = 0u;
                 for (var age = lane; age < cur_len; age += tp_head) {
                     let key_abs = abs_t - age;
                     let s_idx = key_abs % win_w;
                     var d_pwl = 0.0;
                     if (bitcast<u32>(st_rd(wb + 1u + s_idx)) == key_abs) {
-                        let v_s_off = wv_base + s_idx * d + v_off;
-                        var dot = 0.0;
-                        for (var r = 0u; r < HD; r += 1u) {
-                            dot += sh_t1[v_off + r] * st_rd(v_s_off + r);
-                        }
-                        let d_sc = st_rd(alpha_off + age) * (dot - avg);
+                        let d_sc = st_rd(alpha_off + age) * (local_dots[ai2] - avg);
                         local_dtau += d_sc * tau * ln2 * st_rd(met_off + age);
                         d_pwl = -d_sc * tau;
                     }
+                    ai2 += 1u;
                     st_wr(alpha_off + age, d_pwl);
                 }
                 sh_red[tid] = local_dtau;
@@ -1321,61 +1390,77 @@ fn train_chunk(
                 }
                 workgroupBarrier();
 
-                // Step 1D: Parallel `dq_u[r]` across `r = lane..32` -> `sh_t1[v_off + r]` (we are done with `do_win_h`!)
-                //          AND parallel `dk_u` across `age = lane..cur_len` into `dk_win_base`!
-                for (var r = lane; r < HD; r += tp_head) {
-                    let qv = st_rd(q_off + r);
-                    var dq_r = 0.0;
-                    for (var age = 0u; age < cur_len; age += 1u) {
-                        let d_pwl = st_rd(alpha_off + age);
-                        if (abs(d_pwl) < 1e-10) { continue; }
-                        let key_abs = abs_t - age;
-                        let s_idx = key_abs % win_w;
-                        let diff = qv - st_rd(wk_base + s_idx * d + v_off + r);
-                        let fp = pwl_l1_val(abs(diff)).y;
-                        let sgn = select(select(0.0, -1.0, diff < -1e-7), 1.0, diff > 1e-7);
-                        dq_r += d_pwl * fp * sgn;
-                    }
-                    sh_t1[v_off + r] = dq_r;
-                }
-                // Parallel `dk_u` + Unit-L1 backward across `age = lane..cur_len` (distinct `kt` per `age`, ZERO race conditions!)
-                for (var age = lane; age < cur_len; age += tp_head) {
+                // Step 1D: Coalesced outer-`age` `dq_u` (FP16-packed `wk` + Shared-Mem `q` in `sh_t2` + sparsity skip!)
+                var dq_acc = array<vec2<f32>, 4>(
+                    vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0)
+                );
+                for (var age = 0u; age < cur_len; age += 1u) {
                     let d_pwl = st_rd(alpha_off + age);
-                    if (abs(d_pwl) < 1e-10) { continue; }
+                    if (abs(d_pwl) < 1e-8) { continue; }
+                    let s_idx = (abs_t - age) % win_w;
+                    let k_row = wk_base + s_idx * half_d + p_off;
+                    var pi = 0u;
+                    for (var p = lane; p < 16u; p += tp_head) {
+                        let kv = unpack2x16float(bitcast<u32>(st_rd(k_row + p)));
+                        let diff0 = sh_t2[v_off + 2u * p] - kv.x;
+                        let diff1 = sh_t2[v_off + 2u * p + 1u] - kv.y;
+                        let fp0 = pwl_l1_val(abs(diff0)).y;
+                        let fp1 = pwl_l1_val(abs(diff1)).y;
+                        let sgn0 = select(select(0.0, -1.0, diff0 < -1e-7), 1.0, diff0 > 1e-7);
+                        let sgn1 = select(select(0.0, -1.0, diff1 < -1e-7), 1.0, diff1 > 1e-7);
+                        dq_acc[pi] += vec2<f32>(d_pwl * fp0 * sgn0, d_pwl * fp1 * sgn1);
+                        pi += 1u;
+                    }
+                }
+                var pi_dq = 0u;
+                for (var p = lane; p < 16u; p += tp_head) {
+                    sh_t1[v_off + 2u * p] = dq_acc[pi_dq].x;
+                    sh_t1[v_off + 2u * p + 1u] = dq_acc[pi_dq].y;
+                    pi_dq += 1u;
+                }
+                // Parallel `dk_u` ONLY over `age < max_local_age` (8-16x fewer iterations, FP16-packed `wk` + Shared-Mem `q`!)
+                for (var age = lane; age < max_local_age; age += tp_head) {
+                    let d_pwl = st_rd(alpha_off + age);
+                    if (abs(d_pwl) < 1e-8) { continue; }
                     let key_abs = abs_t - age;
-                    if (key_abs < chunk_start_abs || (key_abs - chunk_start_abs) >= c_len) { continue; }
                     let s_idx = key_abs % win_w;
-                    let k_off = wk_base + s_idx * d + v_off;
+                    let k_off = wk_base + s_idx * half_d + p_off;
                     let kt = key_abs - chunk_start_abs;
                     let k_inv = st_rd(wkinv_base + s_idx * n_heads + h);
+                    var kv_reg = array<f32, 32>();
                     var dk_u = array<f32, 32>();
                     var dot_k = 0.0;
-                    for (var r = 0u; r < HD; r += 1u) {
-                        let kv = st_rd(k_off + r);
-                        let diff = st_rd(q_off + r) - kv;
-                        let fp = pwl_l1_val(abs(diff)).y;
-                        let sgn = select(select(0.0, -1.0, diff < -1e-7), 1.0, diff > 1e-7);
-                        let dkr = -d_pwl * fp * sgn;
-                        dk_u[r] = dkr;
-                        dot_k += dkr * kv;
+                    for (var p = 0u; p < 16u; p += 1u) {
+                        let kv = unpack2x16float(bitcast<u32>(st_rd(k_off + p)));
+                        let r0 = 2u * p;
+                        let r1 = r0 + 1u;
+                        kv_reg[r0] = kv.x;
+                        kv_reg[r1] = kv.y;
+                        let d0 = sh_t2[v_off + r0] - kv.x;
+                        let d1 = sh_t2[v_off + r1] - kv.y;
+                        let dkr0 = -d_pwl * pwl_l1_val(abs(d0)).y * select(select(0.0, -1.0, d0 < -1e-7), 1.0, d0 > 1e-7);
+                        let dkr1 = -d_pwl * pwl_l1_val(abs(d1)).y * select(select(0.0, -1.0, d1 < -1e-7), 1.0, d1 > 1e-7);
+                        dk_u[r0] = dkr0;
+                        dk_u[r1] = dkr1;
+                        dot_k += dkr0 * kv.x + dkr1 * kv.y;
                     }
                     let dkk_off = dk_win_base + kt * d + v_off;
                     for (var r = 0u; r < HD; r += 1u) {
-                        let kv = st_rd(k_off + r);
+                        let kv = kv_reg[r];
                         let sgn = select(select(0.0, -1.0, kv < -1e-7), 1.0, kv > 1e-7);
                         st_add(dkk_off + r, (dk_u[r] - sgn * dot_k) * k_inv);
                     }
                 }
                 workgroupBarrier();
 
-                // Step 1E: Unit-L1 backward on `dq_u` (`sh_t1`) -> `sh_t2` (parallel per head!)
+                // Step 1E: Unit-L1 backward on `dq_u` (`sh_t1`) using cached `q` in `sh_t2` -> in-place `sh_t2` (0 global reads!)
                 if (lane == 0u) {
                     var dot_q = 0.0;
                     for (var r = 0u; r < HD; r += 1u) {
-                        dot_q += sh_t1[v_off + r] * st_rd(q_off + r);
+                        dot_q += sh_t1[v_off + r] * sh_t2[v_off + r];
                     }
                     for (var r = 0u; r < HD; r += 1u) {
-                        let qv = st_rd(q_off + r);
+                        let qv = sh_t2[v_off + r];
                         let sgn = select(select(0.0, -1.0, qv < -1e-7), 1.0, qv > 1e-7);
                         sh_t2[v_off + r] = (sh_t1[v_off + r] - sgn * dot_q) * q_inv;
                     }
@@ -1390,7 +1475,7 @@ fn train_chunk(
                     if (i >= split && t >= 1u) {
                         nq += 0.5 * meta_f32(s_bi_off + i) * st_rd(tc_tm1 + i);
                     }
-                    atomic_add_f32(l_wq_base + i, dq_i * nq);
+                    g_wq[i >> 7u] += dq_i * nq;
                     let vq = dq_i * wq;
                     st_add(dn_win_base + t * d + i, vq);
                     if (i >= split && t >= 1u) {
@@ -1412,8 +1497,9 @@ fn train_chunk(
                 let tc_tm1 = lb + 3u * d + 2u * mat_len + select(0u, t - 1u, t >= 1u) * pt_stride;
                 let tc_tm2 = lb + 3u * d + 2u * mat_len + select(0u, t - 2u, t >= 2u) * pt_stride;
                 for (var i = tid; i < d; i += WG_SIZE) {
+                    let k_idx = i >> 7u;
                     let dv_i = sh_t1[i];
-                    atomic_add_f32(l_wv_base + i, dv_i * st_rd(tc_t + i));
+                    g_wv[k_idx] += dv_i * st_rd(tc_t + i);
                     st_add(dn_win_base + t * d + i, dv_i * weights[l_wv_base + i]);
                     if (t >= 1u) {
                         let dk_i = sh_t2[i];
@@ -1421,7 +1507,7 @@ fn train_chunk(
                         if (i >= split && t >= 2u) {
                             nk += 0.5 * meta_f32(s_bi_off + i) * st_rd(tc_tm2 + i);
                         }
-                        atomic_add_f32(l_wk_base + i, dk_i * nk);
+                        g_wk[k_idx] += dk_i * nk;
                         let vk = dk_i * weights[l_wk_base + i];
                         st_add(dn_win_base + (t - 1u) * d + i, vk);
                         if (i >= split && t >= 2u) {
@@ -1494,7 +1580,7 @@ fn train_chunk(
                 for (var i = tid; i < d; i += WG_SIZE) {
                     let gi_rs = st_rd(cg_off + i) * rs;
                     let oi = st_rd(tc_off + 4u * d + i);
-                    atomic_add_f32(lw + 3u * d + i, gi_rs * oi);
+                    g_dsc[i >> 7u] += gi_rs * oi;
                     sh_t1[i] = gi_rs * weights[lw + 3u * d + i] * meta_f32(s_o_off + i);
                     sh_t2[i] = 0.0;
                 }
@@ -1544,7 +1630,7 @@ fn train_chunk(
                     if (i >= split && t >= 1u) {
                         nq += 0.5 * meta_f32(s_bi_off + i) * st_rd(tc_tm1 + i);
                     }
-                    atomic_add_f32(l_wq_base + i, dq_i * nq);
+                    g_wq[i >> 7u] += dq_i * nq;
                     let vq = dq_i * weights[l_wq_base + i];
                     sh_x[i] += vq;
                     if (i >= split) {
@@ -1634,8 +1720,9 @@ fn train_chunk(
             let tc_tm1_w = lb + 3u * d + 2u * mat_len + select(0u, t - 1u, t >= 1u) * pt_stride;
             let tc_tm2_w = lb + 3u * d + 2u * mat_len + select(0u, t - 2u, t >= 2u) * pt_stride;
             for (var i = tid; i < d; i += WG_SIZE) {
+                let k_idx = i >> 7u;
                 let dv_i = sh_t1[i];
-                atomic_add_f32(l_wv_base + i, dv_i * st_rd(tc_off + i));
+                g_wv[k_idx] += dv_i * st_rd(tc_off + i);
                 sh_x[i] += dv_i * weights[l_wv_base + i];
                 let dk_i = sh_t2[i];
                 if (t >= 1u) {
@@ -1643,7 +1730,7 @@ fn train_chunk(
                     if (i >= split && t >= 2u) {
                         nk += 0.5 * meta_f32(s_bi_off + i) * st_rd(tc_tm2_w + i);
                     }
-                    atomic_add_f32(l_wk_base + i, dk_i * nk);
+                    g_wk[k_idx] += dk_i * nk;
                 }
                 let vk = dk_i * weights[l_wk_base + i];
                 st_add(dn_delay1_base + i, vk);
@@ -1655,10 +1742,11 @@ fn train_chunk(
 
             // 2C. Selective Mamba WHT-SSM exact BPTT at layer `l`
             for (var i = tid; i < d; i += WG_SIZE) {
+                let k_idx = i >> 7u;
                 let gi_rs = select(0.0, st_rd(cg_off + i) * rs, act_t != 0u);
                 let hi = st_rd(tc_off + 3u * d + i);
                 if (act_t != 0u) {
-                    atomic_add_f32(lw + 2u * d + i, gi_rs * hi);
+                    g_ssc[k_idx] += gi_rs * hi;
                 }
                 let gh = gi_rs * weights[lw + 2u * d + i] + st_rd(dh_carry_base + i);
                 let gi = st_rd(tc_off + 2u * d + i);
@@ -1667,8 +1755,8 @@ fn train_chunk(
                 let d_logit = gh * (ni - ri) * gi * (1.0 - gi);
                 let alpha_v = weights[lw + i];
                 sh_t2[i] = sh_x[i] + gi * gh + d_logit * alpha_v;
-                atomic_add_f32(lw + i, d_logit * ni);
-                atomic_add_f32(lw + d + i, d_logit);
+                g_ga[k_idx] += d_logit * ni;
+                g_gb[k_idx] += d_logit;
                 sh_t1[i] = (1.0 - gi) * gh;
             }
             fwht_sh_t1(tid, d);
@@ -1687,7 +1775,21 @@ fn train_chunk(
             workgroupBarrier();
         }
 
-        // Flush accumulated per-head `delta_beta_logit` grads once per layer!
+        // Flush ALL coalesced per-layer grads ONCE per layer per chunk!
+        let l_ascale_flush = lw + 4u * d + 3u * n_heads;
+        for (var i = tid; i < d; i += WG_SIZE) {
+            let k_idx = i >> 7u;
+            atomic_add_f32(lw + i, g_ga[k_idx]);
+            atomic_add_f32(lw + d + i, g_gb[k_idx]);
+            atomic_add_f32(lw + 2u * d + i, g_ssc[k_idx]);
+            atomic_add_f32(lw + 3u * d + i, g_dsc[k_idx]);
+            if (P.l1_window > 0u) {
+                atomic_add_f32(l_ascale_flush + i, g_asc[k_idx]);
+            }
+            atomic_add_f32(l_wq_base + i, g_wq[k_idx]);
+            atomic_add_f32(l_wk_base + i, g_wk[k_idx]);
+            atomic_add_f32(l_wv_base + i, g_wv[k_idx]);
+        }
         if (tid < n_heads) {
             atomic_add_f32(lw + 4u * d + tid, sh_dbeta[tid]);
         }
@@ -1729,6 +1831,10 @@ fn train_chunk(
 // ============================================================================
 
 fn apply_rms_scalar(w_idx: u32, sq_idx: u32, lr: f32, decay: f32, clip: f32) {
+    let peek_u = atomicLoad(&grads[w_idx]);
+    if (peek_u == 0u) {
+        return;
+    }
     let raw_u = atomicExchange(&grads[w_idx], 0u);
     let g_raw = bitcast<f32>(raw_u) * P.grad_scale;
     if (g_raw == 0.0 || P.apply_updates == 0u) {
@@ -1743,8 +1849,13 @@ fn apply_rms_scalar(w_idx: u32, sq_idx: u32, lr: f32, decay: f32, clip: f32) {
 }
 
 fn apply_rms_pair(w_idx: u32, sq_idx: u32, lr: f32, decay: f32, clip: f32) {
-    let raw0 = atomicExchange(&grads[w_idx], 0u);
-    let raw1 = atomicExchange(&grads[w_idx + 1u], 0u);
+    let p0 = atomicLoad(&grads[w_idx]);
+    let p1 = atomicLoad(&grads[w_idx + 1u]);
+    if (p0 == 0u && p1 == 0u) {
+        return;
+    }
+    let raw0 = select(0u, atomicExchange(&grads[w_idx], 0u), p0 != 0u);
+    let raw1 = select(0u, atomicExchange(&grads[w_idx + 1u], 0u), p1 != 0u);
     let g0_r = bitcast<f32>(raw0) * P.grad_scale;
     let g1_r = bitcast<f32>(raw1) * P.grad_scale;
     if ((g0_r == 0.0 && g1_r == 0.0) || P.apply_updates == 0u) {

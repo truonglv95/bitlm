@@ -106,6 +106,7 @@ impl UnifiedGpuTrainer {
         _model: &BitLmUnified,
         device: ComputeDevice,
         _gpu_batch: usize,
+        _gpu_accum: usize,
     ) -> Result<Option<Self>, String> {
         match device {
             ComputeDevice::Cpu | ComputeDevice::Auto => Ok(None),
@@ -150,8 +151,8 @@ mod gpu_impl {
     use std::time::Instant;
 
     const SHADER_SRC: &str = include_str!("shaders/bitlm_unified.wgsl");
-    // Keep per-submit GPU duration safe on Windows WDDM (1-2) & macOS Metal (2), while unleashing 8 chunks/submit on headless Linux Vulkan!
-    const SUBMIT_CHUNKS: usize = 8;
+    // Keep per-submit GPU duration safe on Windows WDDM (1-2) & macOS Metal (2), while feeding 32 chunks/submit on headless Linux Vulkan!
+    const SUBMIT_CHUNKS: usize = 32;
     const UNIFORM_STRIDE: usize = 256; // WebGPU guaranteed min_uniform_buffer_offset_alignment!
 
     #[repr(C)]
@@ -354,7 +355,8 @@ mod gpu_impl {
             let mat_len = h * DELTA_HEAD_DIM * DELTA_HEAD_DIM;
             let off_layer_win_base = (3 * d + 2 * mat_len + BPTT_CHUNK * per_t_stride) as u32;
             let win_layer_extra = if w_l1 > 0 {
-                let win_ring = 1 + w_l1 + 2 * w_l1 * d + w_l1 * h;
+                // FP16-packed K & V rings (`pack2x16float`): `win_w * (d/2) + win_w * (d/2) = win_w * d` floats (2x smaller!)
+                let win_ring = 1 + w_l1 + w_l1 * d + w_l1 * h;
                 let win_per_t = 2 + 2 * d + 2 * h + 2 * h * w_l1;
                 (win_ring + BPTT_CHUNK * win_per_t) as u32
             } else {
@@ -547,6 +549,7 @@ mod gpu_impl {
         layout: BufferLayout,
         batch_size: usize,
         streams_per_bank: usize,
+        gpu_accum: usize,
         res_scale: f32,
         use_glu_wht: bool,
         train_pipeline: wgpu::ComputePipeline,
@@ -644,6 +647,7 @@ mod gpu_impl {
             model: &BitLmUnified,
             choice: ComputeDevice,
             requested_batch: usize,
+            requested_accum: usize,
         ) -> Result<Option<Self>, String> {
             if choice == ComputeDevice::Cpu {
                 return Ok(None);
@@ -711,7 +715,7 @@ mod gpu_impl {
             let os_states_cap: u64 = if cfg!(target_os = "windows") {
                 768 * 1024 * 1024
             } else if cfg!(target_os = "linux") {
-                5632 * 1024 * 1024
+                6144 * 1024 * 1024
             } else {
                 2048 * 1024 * 1024
             };
@@ -724,16 +728,18 @@ mod gpu_impl {
             let max_safe_batch = (max_per_bank * 3).min(max_total_os).max(1);
             let batch_size = requested_batch.max(1).min(max_safe_batch);
             let streams_per_bank = ((batch_size + 2) / 3).max(1);
+            let gpu_accum = requested_accum.max(1).min(16);
             let vram_mb = (
                 (layout.total_weights as u64) * 8
                 + (layout.total_sq as u64) * 4
                 + (batch_size as u64) * bytes_per_stream
             ) as f64 / (1024.0 * 1024.0);
             println!(
-                "  [GPU Init] {} | batch={} streams (3x{} banks) | est VRAM={:.1} MB (states={:.1} MB)",
+                "  [GPU Init] {} | batch={} streams (3x{} banks, accum={}x, fp16-ring) | est VRAM={:.1} MB (states={:.1} MB)",
                 adapter_info,
                 batch_size,
                 streams_per_bank,
+                gpu_accum,
                 vram_mb,
                 ((batch_size as u64) * bytes_per_stream) as f64 / (1024.0 * 1024.0)
             );
@@ -942,6 +948,7 @@ mod gpu_impl {
                 layout,
                 batch_size,
                 streams_per_bank,
+                gpu_accum,
                 res_scale,
                 use_glu_wht: model.use_glu_wht,
                 train_pipeline,
@@ -1017,22 +1024,24 @@ mod gpu_impl {
             self.queue.write_buffer(&self.tokens_buf, 0, &u32_slice_to_bytes(&tok_u32));
 
             let rms_wgs = (self.layout.total_sq + 255) / 256;
-            // Scale mini-batch accumulated gradients cleanly by `1 / sqrt(B)` so `clamp(-3, 3)` matches CPU scale!
-            let grad_scale = (b as f32).sqrt().recip();
+            // Scale mini-batch accumulated gradients cleanly by `1 / sqrt(B * accum)` so `clamp(-3, 3)` matches CPU scale!
+            let accum = self.gpu_accum.max(1);
+            let grad_scale = ((b * accum) as f32).sqrt().recip();
             let mut uniform_stage = vec![0u8; SUBMIT_CHUNKS * UNIFORM_STRIDE];
+            let mut do_rms = [false; SUBMIT_CHUNKS];
+            let mut chunk_counter = 0usize;
 
             let mut pos = 0usize;
             let total_chunks = (n_steps + BPTT_CHUNK - 1) / BPTT_CHUNK;
             let total_stage_toks = b * n_steps;
             let mut last_log = Instant::now();
-            // For deep/wide scaled models (`L * W_L1 >= 512`, e.g. BitLM-35M L=8 W=128), submit 1 chunk at a time
-            // so every Windows Vulkan submit stays well below the 2-second WDDM TDR watchdog!
+            // Keep Windows WDDM / macOS Metal submits short (<2s TDR), while unleashing 32 chunks/submit on headless Linux Vulkan!
             let max_submit_slots = if cfg!(target_os = "windows") {
                 if self.layout.n_layers * self.layout.l1_window >= 512 { 1 } else { 2 }
             } else if cfg!(target_os = "linux") {
                 SUBMIT_CHUNKS
             } else {
-                if self.layout.n_layers * self.layout.l1_window >= 512 { 1 } else { 2 }
+                if self.layout.n_layers * self.layout.l1_window >= 512 { 2 } else { 4 }
             };
             while pos < n_steps {
                 let mut n_slots = 0usize;
@@ -1044,6 +1053,9 @@ mod gpu_impl {
                     let lr = lr_end + (lr_start - lr_end) * cos_f;
                     last_lr = lr;
                     let c_len = (n_steps - slot_pos).min(BPTT_CHUNK);
+                    let next_pos = slot_pos + c_len;
+                    chunk_counter += 1;
+                    do_rms[n_slots] = (chunk_counter % accum == 0) || (next_pos >= n_steps);
                     let gp = GpuParams {
                         dim: self.layout.dim as u32,
                         n_layers: self.layout.n_layers as u32,
@@ -1090,7 +1102,7 @@ mod gpu_impl {
                     let bytes = gp.to_bytes();
                     uniform_stage[n_slots * UNIFORM_STRIDE..n_slots * UNIFORM_STRIDE + 160]
                         .copy_from_slice(&bytes);
-                    slot_pos += c_len;
+                    slot_pos = next_pos;
                     n_slots += 1;
                 }
 
@@ -1113,7 +1125,7 @@ mod gpu_impl {
                         cpass.set_bind_group(0, &self.bind_group, &[dyn_off]);
                         cpass.dispatch_workgroups(b as u32, 1, 1);
                     }
-                    {
+                    if do_rms[slot] {
                         let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                             label: Some("rmsprop_pass"),
                             timestamp_writes: None,
@@ -1229,7 +1241,7 @@ mod gpu_impl {
             let tree = BinaryOutputTree::build_semantic_from_tokens(&seq, &counts);
             let lm = BitLmUnified::new(64, 4, tree, 999);
 
-            let Some(mut gpu) = UnifiedGpuTrainer::try_new(&lm, ComputeDevice::Auto, 8)
+            let Some(mut gpu) = UnifiedGpuTrainer::try_new(&lm, ComputeDevice::Auto, 8, 1)
                 .expect("GPU init failed")
             else {
                 // Skip gracefully on headless CI machines without hardware GPU
@@ -1265,7 +1277,7 @@ mod gpu_impl {
             let tree = BinaryOutputTree::build_semantic_from_tokens(&seq, &counts);
             let lm = BitLmUnified::new_with_l1(64, 2, 64, tree, 1313);
 
-            let Some(mut gpu) = UnifiedGpuTrainer::try_new(&lm, ComputeDevice::Auto, 8)
+            let Some(mut gpu) = UnifiedGpuTrainer::try_new(&lm, ComputeDevice::Auto, 8, 1)
                 .expect("GPU init failed")
             else {
                 return;
@@ -1303,7 +1315,7 @@ mod gpu_impl {
             let wk_init: Vec<f32> = lm.layers[0].w_k.iter().map(|a| a.load()).collect();
             let wv_init: Vec<f32> = lm.layers[0].w_v.iter().map(|a| a.load()).collect();
 
-            let Some(mut gpu) = UnifiedGpuTrainer::try_new(&lm, ComputeDevice::Auto, 8)
+            let Some(mut gpu) = UnifiedGpuTrainer::try_new(&lm, ComputeDevice::Auto, 8, 2)
                 .expect("GPU init failed")
             else {
                 return;

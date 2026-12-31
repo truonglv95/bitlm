@@ -3157,6 +3157,7 @@ pub struct UnifiedTrainConfig {
     pub corpus_dir: Option<String>,
     pub device: ComputeDevice,
     pub gpu_batch: usize,
+    pub gpu_accum: usize,
     pub l1_window: usize,
     pub use_glu_wht: bool,
 }
@@ -3466,7 +3467,7 @@ pub fn run_unified_train(cfg: &UnifiedTrainConfig) {
     };
     shuffle_epoch(&mut doc_order, ckpt.model.seed, cur_epoch);
 
-    let mut gpu_trainer = match UnifiedGpuTrainer::try_new(&ckpt.model, cfg.device, cfg.gpu_batch) {
+    let mut gpu_trainer = match UnifiedGpuTrainer::try_new(&ckpt.model, cfg.device, cfg.gpu_batch, cfg.gpu_accum) {
         Ok(g) => g,
         Err(e) => {
             eprintln!("Error initializing compute device: {e}");
