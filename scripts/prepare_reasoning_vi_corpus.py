@@ -262,7 +262,7 @@ def gen_math_cot(rng: random.Random, n: int) -> List[str]:
                 f"Đổi sang kWh bằng cách chia cho 1000: {wh} / 1000 = {kwh:.3g} kWh. </think> "
                 f"Tổng điện năng tiêu thụ là {kwh:.3g} kWh."
             )
-        out.append(f"Hỏi: {q}\nĐáp: {cot}")
+        out.append(f"Hỏi: {q}\nĐáp: {cot}\n<|endoftext|>")
     return out
 
 
@@ -326,7 +326,7 @@ def gen_logic_cot(rng: random.Random, n: int) -> List[str]:
                 steps.append(f"k={k}: +{a*k+b} -> {s}")
             q = f"Cho đoạn mã Python: s = 0; for k in range(1, {n_loop + 1}): s += {a}*k + {b}. Sau vòng lặp, giá trị của s là bao nhiêu?"
             cot = f"<think> Thực hiện từng bước vòng lặp k từ 1 đến {n_loop}: {'; '.join(steps)}. </think> Giá trị cuối cùng của s là {s}."
-        out.append(f"Hỏi: {q}\nĐáp: {cot}")
+        out.append(f"Hỏi: {q}\nĐáp: {cot}\n<|endoftext|>")
     return out
 
 
