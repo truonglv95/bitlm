@@ -36,6 +36,10 @@ import json
 import math
 import os
 import re
+
+# Disable HF Kernel Hub prebuilt CUDA `.so` auto-loading to prevent PyTorch/CUDA ABI mismatches on cloud GPUs.
+os.environ.setdefault("USE_KERNELS", "0")
+os.environ.setdefault("HF_HUB_DISABLE_KERNELS", "1")
 import struct
 import subprocess
 import sys
@@ -596,6 +600,20 @@ def run_phase_a_blockwise_qat(
     if resume_dir is not None:
         resume_dir.mkdir(parents=True, exist_ok=True)
 
+    n_layers = len(model.model.layers)
+
+    # Fast-path: if ALL blocks already have saved checkpoints in resume_dir, load them directly in ~2s
+    # without re-running calibration forward passes!
+    if resume_dir is not None and all((resume_dir / f"block_{l:03d}.pt").exists() for l in range(n_layers)):
+        t_res = time.time()
+        for l_idx in range(n_layers):
+            layer = model.model.layers[l_idx]
+            wrap_layer_bitlinear(layer)
+            freeze_layer_bitlinear(layer)
+            layer.load_state_dict(torch.load(resume_dir / f"block_{l_idx:03d}.pt", map_location="cpu", weights_only=True))
+        print(f"\n[Phase A] Fast-resumed all {n_layers}/{n_layers} completed blocks from {resume_dir} in {time.time()-t_res:.1f}s!")
+        return
+
     # 1. Embed calibration sequences on CPU (cheap & zero GPU peak)
     print(f"\n[Phase A] Block-wise EfficientQAT on {len(calib_tokens)} calibration seqs (device={device}, dtype={amp_dtype})...")
     embed_mod = model.model.embed_tokens.to(device)
@@ -611,7 +629,6 @@ def run_phase_a_blockwise_qat(
     if hasattr(model.model, "rotary_emb"):
         model.model.rotary_emb.to(device)
 
-    n_layers = len(model.model.layers)
     n_seqs = len(hs_cpu)
 
     for l_idx in range(n_layers):
@@ -623,7 +640,7 @@ def run_phase_a_blockwise_qat(
         if ckpt_file is not None and ckpt_file.exists():
             wrap_layer_bitlinear(layer)
             freeze_layer_bitlinear(layer)
-            layer.load_state_dict(torch.load(ckpt_file, map_location="cpu"))
+            layer.load_state_dict(torch.load(ckpt_file, map_location="cpu", weights_only=True))
             layer.to(device)
             with torch.no_grad():
                 for i in range(0, n_seqs, block_batch):
@@ -632,7 +649,8 @@ def run_phase_a_blockwise_qat(
                     pos_ids = torch.arange(T, device=device).unsqueeze(0).expand(B, T)
                     pos_emb = _build_position_embeddings(model, hb, pos_ids)
                     mask = _make_causal_4d_mask(B, T, device, amp_dtype)
-                    ob = _call_decoder_layer(layer, hb, pos_ids, pos_emb, mask)
+                    with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+                        ob = _call_decoder_layer(layer, hb, pos_ids, pos_emb, mask)
                     for j in range(B):
                         hs_cpu[i + j] = ob[j].to(hs_cpu[0].dtype).cpu()
             layer.to("cpu")
