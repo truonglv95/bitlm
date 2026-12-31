@@ -294,5 +294,41 @@ pub(crate) mod cuda_impl {
                 cuda.adapter_summary()
             );
         }
+
+        #[test]
+        fn test_cuda_unified_v8_d512_hybrid_l1_glu_learns() {
+            let seq: Vec<u16> = (0..16384).map(|i| (i % 6) as u16).collect();
+            let counts = vec![100u64; 16];
+            let tree = BinaryOutputTree::build_semantic_from_tokens(&seq, &counts);
+            let mut lm = BitLmUnified::new_with_l1(512, 4, 128, tree, 2027);
+            lm.enable_glu_wht();
+            lm.enable_hybrid_l1();
+
+            let Some(mut cuda) = CudaUnifiedTrainer::try_new(&lm, 16, 2)
+                .expect("CUDA v2 init failed")
+            else {
+                return;
+            };
+            let mut sc = UnifiedScratch::new_with_l1(512, 4, 128);
+            let mut z = vec![0.0f32; 512];
+            let _ = lm.step_forward(0, 5, 4, None, &mut sc, &mut z);
+            let p_before = lm.tree_log_prob(&z, 1).exp();
+
+            for _ in 0..4 {
+                let _ = cuda.train_segment(&seq, 0.025, 0.010, 1e-5, 0.99);
+            }
+            cuda.sync_to_cpu(&lm);
+
+            sc.reset_doc();
+            for &tok in &[0u16, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0] {
+                let _ = lm.step_forward(tok, (tok + 5) % 6, (tok + 4) % 6, None, &mut sc, &mut z);
+            }
+            let p_after = lm.tree_log_prob(&z, 1).exp();
+            assert!(
+                p_after > p_before + 0.45,
+                "CUDA-v2 D=512 Hybrid-L1+GLU ({}) failed to learn: before={p_before}, after={p_after}",
+                cuda.adapter_summary()
+            );
+        }
     }
 }
