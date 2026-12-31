@@ -1388,7 +1388,7 @@ def main():
         run_verify_rust()
         return
 
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedModel
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
@@ -1440,7 +1440,7 @@ def main():
         "trust_remote_code": True,
     }
     # Explicitly disable transformers 5.x HF Kernel Hub prebuilt `.so` loading (prevents CUDA/PyTorch ABI mismatch)
-    if "use_kernels" in inspect.signature(AutoModelForCausalLM.from_pretrained).parameters:
+    if "use_kernels" in inspect.signature(PreTrainedModel.from_pretrained).parameters:
         load_kw["use_kernels"] = False
     model = AutoModelForCausalLM.from_pretrained(args.model, **load_kw)
     if hasattr(model, "set_use_kernels"):
