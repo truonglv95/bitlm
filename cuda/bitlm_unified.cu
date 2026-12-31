@@ -592,7 +592,10 @@ __global__ void __launch_bounds__(128, 4) train_chunk_kernel(
     // ========================================================================
     // PHASE 1: FORWARD (`t = 0 .. c_len`) + SEMANTIC TREE SOFTMAX BACKWARD
     // ========================================================================
-    float g_out0_w[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float2 g_out0_w[4] = {
+        make_float2(0.0f, 0.0f), make_float2(0.0f, 0.0f),
+        make_float2(0.0f, 0.0f), make_float2(0.0f, 0.0f)
+    };
     float g_out0_b = 0.0f;
     const bool aligned_out8 = ((P.off_out_w | d) & 7u) == 0u;
 
@@ -1166,12 +1169,13 @@ __global__ void __launch_bounds__(128, 4) train_chunk_kernel(
                 if (nid == 0u) {
                     if (tid == 0) g_out0_b += g_node;
                     for (uint32_t p = (uint32_t)tid; p < half_d; p += (uint32_t)WG_SIZE) {
+                        uint32_t kp = p >> 7u;
                         uint32_t i0 = 2u * p, i1 = i0 + 1u;
                         float2 wv = unpack_f16x2(__ldg(&weights_f16[wp + p]));
                         sh_t2[i0] += gs * wv.x;
                         sh_t2[i1] += gs * wv.y;
-                        g_out0_w[i0 >> 7u] += gs * sh_x[i0];
-                        g_out0_w[i1 >> 7u] += gs * sh_x[i1];
+                        g_out0_w[kp].x += gs * sh_x[i0];
+                        g_out0_w[kp].y += gs * sh_x[i1];
                     }
                 } else if (nid <= 3u) {
                     // Zero-register coalescing for hot top tree nodes nid=1, 2, 3!
@@ -1224,8 +1228,11 @@ __global__ void __launch_bounds__(128, 4) train_chunk_kernel(
 
     // Flush coalesced top-4 Semantic Tree nodes (`nid = 0, 1, 2, 3`) ONCE per chunk!
     if (tid == 0) atomic_add_nz(grads, P.off_out_b, g_out0_b);
-    for (uint32_t i = (uint32_t)tid; i < d; i += (uint32_t)WG_SIZE) {
-        atomic_add_nz(grads, P.off_out_w + i, g_out0_w[i >> 7u]);
+    for (uint32_t p = (uint32_t)tid; p < half_d; p += (uint32_t)WG_SIZE) {
+        uint32_t kp = p >> 7u;
+        uint32_t i0 = 2u * p, i1 = i0 + 1u;
+        atomic_add_nz(grads, P.off_out_w + i0, g_out0_w[kp].x);
+        atomic_add_nz(grads, P.off_out_w + i1, g_out0_w[kp].y);
     }
     uint32_t top_m = sh_top_mask;
     for (uint32_t k = 0u; k < 3u; k++) {
@@ -1344,14 +1351,14 @@ __global__ void __launch_bounds__(128, 4) train_chunk_kernel(
             }
         }
 
-        float g_ga[8]  = {0,0,0,0,0,0,0,0};
-        float g_gb[8]  = {0,0,0,0,0,0,0,0};
-        float g_ssc[8] = {0,0,0,0,0,0,0,0};
-        float g_dsc[8] = {0,0,0,0,0,0,0,0};
-        float g_asc[8] = {0,0,0,0,0,0,0,0};
-        float g_wq[8]  = {0,0,0,0,0,0,0,0};
-        float g_wk[8]  = {0,0,0,0,0,0,0,0};
-        float g_wv[8]  = {0,0,0,0,0,0,0,0};
+        float2 g_ga[4]  = {make_float2(0,0), make_float2(0,0), make_float2(0,0), make_float2(0,0)};
+        float2 g_gb[4]  = {make_float2(0,0), make_float2(0,0), make_float2(0,0), make_float2(0,0)};
+        float2 g_ssc[4] = {make_float2(0,0), make_float2(0,0), make_float2(0,0), make_float2(0,0)};
+        float2 g_dsc[4] = {make_float2(0,0), make_float2(0,0), make_float2(0,0), make_float2(0,0)};
+        float2 g_asc[4] = {make_float2(0,0), make_float2(0,0), make_float2(0,0), make_float2(0,0)};
+        float2 g_wq[4]  = {make_float2(0,0), make_float2(0,0), make_float2(0,0), make_float2(0,0)};
+        float2 g_wk[4]  = {make_float2(0,0), make_float2(0,0), make_float2(0,0), make_float2(0,0)};
+        float2 g_wv[4]  = {make_float2(0,0), make_float2(0,0), make_float2(0,0), make_float2(0,0)};
 
         // 2.15. Sparsity-Skip + `uint4` 128-bit `__ldg` + 2-Token Tiled `W_L1` Backward
         const uint32_t dn_win_base = L.off_stream_win_scratch;
@@ -1411,11 +1418,12 @@ __global__ void __launch_bounds__(128, 4) train_chunk_kernel(
                 if (act0) {
                     uint32_t cg0 = chunk_grad_base + t0 * d;
                     for (uint32_t p = (uint32_t)tid; p < half_d; p += (uint32_t)WG_SIZE) {
+                        uint32_t kp = p >> 7u;
                         uint32_t i0 = 2u * p, i1 = i0 + 1u;
                         float g0 = st[cg0 + i0] * rs, g1 = st[cg0 + i1] * rs;
                         float2 ow = unpack_f16x2(__float_as_uint(st[wc0 + L.wc_ow_off + p]));
-                        g_asc[i0 >> 7u] += g0 * ow.x;
-                        g_asc[i1 >> 7u] += g1 * ow.y;
+                        g_asc[kp].x += g0 * ow.x;
+                        g_asc[kp].y += g1 * ow.y;
                         sh_t1[i0] = g0 * __ldg(&weights[l_ascale_base + i0]) * meta_f32(meta_u32, s_o_off + i0);
                         sh_t1[i1] = g1 * __ldg(&weights[l_ascale_base + i1]) * meta_f32(meta_u32, s_o_off + i1);
                     }
@@ -1436,11 +1444,12 @@ __global__ void __launch_bounds__(128, 4) train_chunk_kernel(
                 if (act1) {
                     uint32_t cg1 = chunk_grad_base + t1 * d;
                     for (uint32_t p = (uint32_t)tid; p < half_d; p += (uint32_t)WG_SIZE) {
+                        uint32_t kp = p >> 7u;
                         uint32_t i0 = 2u * p, i1 = i0 + 1u;
                         float g0 = st[cg1 + i0] * rs, g1 = st[cg1 + i1] * rs;
                         float2 ow = unpack_f16x2(__float_as_uint(st[wc1 + L.wc_ow_off + p]));
-                        g_asc[i0 >> 7u] += g0 * ow.x;
-                        g_asc[i1 >> 7u] += g1 * ow.y;
+                        g_asc[kp].x += g0 * ow.x;
+                        g_asc[kp].y += g1 * ow.y;
                         sh_x[i0] = g0 * __ldg(&weights[l_ascale_base + i0]) * meta_f32(meta_u32, s_o_off + i0);
                         sh_x[i1] = g1 * __ldg(&weights[l_ascale_base + i1]) * meta_f32(meta_u32, s_o_off + i1);
                     }
@@ -1726,14 +1735,15 @@ __global__ void __launch_bounds__(128, 4) train_chunk_kernel(
                     uint32_t tc_t = lb + L.tc0_rel + t0 * L.pt_stride;
                     uint32_t tc_tm1 = lb + L.tc0_rel + ((t0 >= 1u) ? (t0 - 1u) : 0u) * L.pt_stride;
                     for (uint32_t p = (uint32_t)tid; p < half_d; p += (uint32_t)WG_SIZE) {
+                        uint32_t kp = p >> 7u;
                         uint32_t i0 = 2u * p, i1 = i0 + 1u;
                         float2 n0 = unpack_f16x2(__float_as_uint(st[tc_t + p]));
                         float2 nm1 = (t0 >= 1u) ? unpack_f16x2(__float_as_uint(st[tc_tm1 + p])) : make_float2(0.0f, 0.0f);
                         float nq0 = n0.x + ((i0 >= split && t0 >= 1u) ? (0.5f * meta_f32(meta_u32, s_bi_off + i0) * nm1.x) : 0.0f);
                         float nq1 = n0.y + ((i1 >= split && t0 >= 1u) ? (0.5f * meta_f32(meta_u32, s_bi_off + i1) * nm1.y) : 0.0f);
                         float dq_0 = sh_t2[i0], dq_1 = sh_t2[i1];
-                        g_wq[i0 >> 7u] += dq_0 * nq0;
-                        g_wq[i1 >> 7u] += dq_1 * nq1;
+                        g_wq[kp].x += dq_0 * nq0;
+                        g_wq[kp].y += dq_1 * nq1;
                         float vq0 = dq_0 * __ldg(&weights[l_wq_base + i0]);
                         float vq1 = dq_1 * __ldg(&weights[l_wq_base + i1]);
                         st[dn_win_base + t0 * d + i0] += vq0;
@@ -1766,14 +1776,15 @@ __global__ void __launch_bounds__(128, 4) train_chunk_kernel(
                     uint32_t tc_t = lb + L.tc0_rel + t1 * L.pt_stride;
                     uint32_t tc_tm1 = lb + L.tc0_rel + (t1 - 1u) * L.pt_stride;
                     for (uint32_t p = (uint32_t)tid; p < half_d; p += (uint32_t)WG_SIZE) {
+                        uint32_t kp = p >> 7u;
                         uint32_t i0 = 2u * p, i1 = i0 + 1u;
                         float2 n0 = unpack_f16x2(__float_as_uint(st[tc_t + p]));
                         float2 nm1 = unpack_f16x2(__float_as_uint(st[tc_tm1 + p]));
                         float nq0 = n0.x + ((i0 >= split) ? (0.5f * meta_f32(meta_u32, s_bi_off + i0) * nm1.x) : 0.0f);
                         float nq1 = n0.y + ((i1 >= split) ? (0.5f * meta_f32(meta_u32, s_bi_off + i1) * nm1.y) : 0.0f);
                         float dq_0 = sh_t2[i0], dq_1 = sh_t2[i1];
-                        g_wq[i0 >> 7u] += dq_0 * nq0;
-                        g_wq[i1 >> 7u] += dq_1 * nq1;
+                        g_wq[kp].x += dq_0 * nq0;
+                        g_wq[kp].y += dq_1 * nq1;
                         float vq0 = dq_0 * __ldg(&weights[l_wq_base + i0]);
                         float vq1 = dq_1 * __ldg(&weights[l_wq_base + i1]);
                         st[dn_win_base + t1 * d + i0] += vq0;
@@ -1796,11 +1807,12 @@ __global__ void __launch_bounds__(128, 4) train_chunk_kernel(
                 uint32_t tc_tm1 = lb + L.tc0_rel + ((t >= 1u) ? (t - 1u) : 0u) * L.pt_stride;
                 uint32_t tc_tm2 = lb + L.tc0_rel + ((t >= 2u) ? (t - 2u) : 0u) * L.pt_stride;
                 for (uint32_t p = (uint32_t)tid; p < half_d; p += (uint32_t)WG_SIZE) {
+                    uint32_t kp = p >> 7u;
                     uint32_t i0 = 2u * p, i1 = i0 + 1u;
                     float2 nt = unpack_f16x2(__float_as_uint(st[tc_t + p]));
                     float dv0 = sh_t1[i0], dv1 = sh_t1[i1];
-                    g_wv[i0 >> 7u] += dv0 * nt.x;
-                    g_wv[i1 >> 7u] += dv1 * nt.y;
+                    g_wv[kp].x += dv0 * nt.x;
+                    g_wv[kp].y += dv1 * nt.y;
                     st[dn_win_base + t * d + i0] += dv0 * __ldg(&weights[l_wv_base + i0]);
                     st[dn_win_base + t * d + i1] += dv1 * __ldg(&weights[l_wv_base + i1]);
                     if (t >= 1u) {
@@ -1809,8 +1821,8 @@ __global__ void __launch_bounds__(128, 4) train_chunk_kernel(
                         float nk0 = nm1.x + ((i0 >= split && t >= 2u) ? (0.5f * meta_f32(meta_u32, s_bi_off + i0) * nm2.x) : 0.0f);
                         float nk1 = nm1.y + ((i1 >= split && t >= 2u) ? (0.5f * meta_f32(meta_u32, s_bi_off + i1) * nm2.y) : 0.0f);
                         float dk0 = sh_t2[i0], dk1 = sh_t2[i1];
-                        g_wk[i0 >> 7u] += dk0 * nk0;
-                        g_wk[i1 >> 7u] += dk1 * nk1;
+                        g_wk[kp].x += dk0 * nk0;
+                        g_wk[kp].y += dk1 * nk1;
                         float vk0 = dk0 * __ldg(&weights[l_wk_base + i0]);
                         float vk1 = dk1 * __ldg(&weights[l_wk_base + i1]);
                         st[dn_win_base + (t - 1u) * d + i0] += vk0;
@@ -1873,11 +1885,12 @@ __global__ void __launch_bounds__(128, 4) train_chunk_kernel(
             uint32_t act_t = sh_active[t];
             if (act_t != 0u) {
                 for (uint32_t p = (uint32_t)tid; p < half_d; p += (uint32_t)WG_SIZE) {
+                    uint32_t kp = p >> 7u;
                     uint32_t i0 = 2u * p, i1 = i0 + 1u;
                     float g0 = st[cg_off + i0] * rs, g1 = st[cg_off + i1] * rs;
                     float2 ov = unpack_f16x2(__float_as_uint(st[tc_off + 4u * half_d + p]));
-                    g_dsc[i0 >> 7u] += g0 * ov.x;
-                    g_dsc[i1 >> 7u] += g1 * ov.y;
+                    g_dsc[kp].x += g0 * ov.x;
+                    g_dsc[kp].y += g1 * ov.y;
                     sh_t1[i0] = g0 * __ldg(&weights[lw + 3u * d + i0]) * meta_f32(meta_u32, s_o_off + i0);
                     sh_t1[i1] = g1 * __ldg(&weights[lw + 3u * d + i1]) * meta_f32(meta_u32, s_o_off + i1);
                     sh_t2[i0] = 0.0f; sh_t2[i1] = 0.0f;
@@ -1936,14 +1949,15 @@ __global__ void __launch_bounds__(128, 4) train_chunk_kernel(
                 fwht_split_inplace(sh_t2, tid, d);
                 uint32_t tc_tm1 = lb + L.tc0_rel + ((t >= 1u) ? (t - 1u) : 0u) * L.pt_stride;
                 for (uint32_t p = (uint32_t)tid; p < half_d; p += (uint32_t)WG_SIZE) {
+                    uint32_t kp = p >> 7u;
                     uint32_t i0 = 2u * p, i1 = i0 + 1u;
                     float2 n0 = unpack_f16x2(__float_as_uint(st[tc_off + p]));
                     float2 nm1 = (t >= 1u) ? unpack_f16x2(__float_as_uint(st[tc_tm1 + p])) : make_float2(0.0f, 0.0f);
                     float nq0 = n0.x + ((i0 >= split && t >= 1u) ? (0.5f * meta_f32(meta_u32, s_bi_off + i0) * nm1.x) : 0.0f);
                     float nq1 = n0.y + ((i1 >= split && t >= 1u) ? (0.5f * meta_f32(meta_u32, s_bi_off + i1) * nm1.y) : 0.0f);
                     float dq0 = sh_t2[i0], dq1 = sh_t2[i1];
-                    g_wq[i0 >> 7u] += dq0 * nq0;
-                    g_wq[i1 >> 7u] += dq1 * nq1;
+                    g_wq[kp].x += dq0 * nq0;
+                    g_wq[kp].y += dq1 * nq1;
                     float vq0 = dq0 * __ldg(&weights[l_wq_base + i0]);
                     float vq1 = dq1 * __ldg(&weights[l_wq_base + i1]);
                     sh_x[i0] += vq0; sh_x[i1] += vq1;
@@ -2059,11 +2073,12 @@ __global__ void __launch_bounds__(128, 4) train_chunk_kernel(
             uint32_t tc_tm1_w = lb + L.tc0_rel + ((t >= 1u) ? (t - 1u) : 0u) * L.pt_stride;
             uint32_t tc_tm2_w = lb + L.tc0_rel + ((t >= 2u) ? (t - 2u) : 0u) * L.pt_stride;
             for (uint32_t p = (uint32_t)tid; p < half_d; p += (uint32_t)WG_SIZE) {
+                uint32_t kp = p >> 7u;
                 uint32_t i0 = 2u * p, i1 = i0 + 1u;
                 float2 nt = unpack_f16x2(__float_as_uint(st[tc_off + p]));
                 float dv0 = sh_t1[i0], dv1 = sh_t1[i1];
-                g_wv[i0 >> 7u] += dv0 * nt.x;
-                g_wv[i1 >> 7u] += dv1 * nt.y;
+                g_wv[kp].x += dv0 * nt.x;
+                g_wv[kp].y += dv1 * nt.y;
                 sh_x[i0] += dv0 * __ldg(&weights[l_wv_base + i0]);
                 sh_x[i1] += dv1 * __ldg(&weights[l_wv_base + i1]);
                 float dk0 = sh_t2[i0], dk1 = sh_t2[i1];
@@ -2072,8 +2087,8 @@ __global__ void __launch_bounds__(128, 4) train_chunk_kernel(
                     float2 nm2 = (t >= 2u) ? unpack_f16x2(__float_as_uint(st[tc_tm2_w + p])) : make_float2(0.0f, 0.0f);
                     float nk0 = nm1.x + ((i0 >= split && t >= 2u) ? (0.5f * meta_f32(meta_u32, s_bi_off + i0) * nm2.x) : 0.0f);
                     float nk1 = nm1.y + ((i1 >= split && t >= 2u) ? (0.5f * meta_f32(meta_u32, s_bi_off + i1) * nm2.y) : 0.0f);
-                    g_wk[i0 >> 7u] += dk0 * nk0;
-                    g_wk[i1 >> 7u] += dk1 * nk1;
+                    g_wk[kp].x += dk0 * nk0;
+                    g_wk[kp].y += dk1 * nk1;
                 }
                 float vk0 = dk0 * __ldg(&weights[l_wk_base + i0]);
                 float vk1 = dk1 * __ldg(&weights[l_wk_base + i1]);
@@ -2086,6 +2101,7 @@ __global__ void __launch_bounds__(128, 4) train_chunk_kernel(
 
             // 2C. Selective Mamba WHT-SSM exact BPTT
             for (uint32_t p = (uint32_t)tid; p < half_d; p += (uint32_t)WG_SIZE) {
+                uint32_t kp = p >> 7u;
                 uint32_t i0 = 2u * p, i1 = i0 + 1u;
                 float2 nv = unpack_f16x2(__float_as_uint(st[tc_off + p]));
                 float2 rv = unpack_f16x2(__float_as_uint(st[tc_off + half_d + p]));
@@ -2095,8 +2111,8 @@ __global__ void __launch_bounds__(128, 4) train_chunk_kernel(
                 float gr0 = (act_t != 0u) ? (st[cg_off + i0] * rs) : 0.0f;
                 float gr1 = (act_t != 0u) ? (st[cg_off + i1] * rs) : 0.0f;
                 if (act_t != 0u) {
-                    g_ssc[i0 >> 7u] += gr0 * hv.x;
-                    g_ssc[i1 >> 7u] += gr1 * hv.y;
+                    g_ssc[kp].x += gr0 * hv.x;
+                    g_ssc[kp].y += gr1 * hv.y;
                 }
                 float gh0 = gr0 * __ldg(&weights[lw + 2u * d + i0]) + st[dh_carry_base + i0];
                 float gh1 = gr1 * __ldg(&weights[lw + 2u * d + i1]) + st[dh_carry_base + i1];
@@ -2104,8 +2120,8 @@ __global__ void __launch_bounds__(128, 4) train_chunk_kernel(
                 float dl1 = gh1 * (nv.y - rv.y) * gv.y * (1.0f - gv.y);
                 sh_t2[i0] = sh_x[i0] + gv.x * gh0 + dl0 * __ldg(&weights[lw + i0]);
                 sh_t2[i1] = sh_x[i1] + gv.y * gh1 + dl1 * __ldg(&weights[lw + i1]);
-                g_ga[i0 >> 7u] += dl0 * nv.x; g_ga[i1 >> 7u] += dl1 * nv.y;
-                g_gb[i0 >> 7u] += dl0;        g_gb[i1 >> 7u] += dl1;
+                g_ga[kp].x += dl0 * nv.x; g_ga[kp].y += dl1 * nv.y;
+                g_gb[kp].x += dl0;        g_gb[kp].y += dl1;
                 sh_t1[i0] = (1.0f - gv.x) * gh0;
                 sh_t1[i1] = (1.0f - gv.y) * gh1;
             }
@@ -2121,16 +2137,27 @@ __global__ void __launch_bounds__(128, 4) train_chunk_kernel(
         }
 
         uint32_t l_ascale_flush = lw + 4u * d + 3u * n_heads;
-        for (uint32_t i = (uint32_t)tid; i < d; i += (uint32_t)WG_SIZE) {
-            uint32_t k_idx = i >> 7u;
-            atomic_add_nz(grads, lw + i, g_ga[k_idx]);
-            atomic_add_nz(grads, lw + d + i, g_gb[k_idx]);
-            atomic_add_nz(grads, lw + 2u * d + i, g_ssc[k_idx]);
-            atomic_add_nz(grads, lw + 3u * d + i, g_dsc[k_idx]);
-            if (has_l1) atomic_add_nz(grads, l_ascale_flush + i, g_asc[k_idx]);
-            atomic_add_nz(grads, l_wq_base + i, g_wq[k_idx]);
-            atomic_add_nz(grads, l_wk_base + i, g_wk[k_idx]);
-            atomic_add_nz(grads, l_wv_base + i, g_wv[k_idx]);
+        for (uint32_t p = (uint32_t)tid; p < half_d; p += (uint32_t)WG_SIZE) {
+            uint32_t kp = p >> 7u;
+            uint32_t i0 = 2u * p, i1 = i0 + 1u;
+            atomic_add_nz(grads, lw + i0, g_ga[kp].x);
+            atomic_add_nz(grads, lw + i1, g_ga[kp].y);
+            atomic_add_nz(grads, lw + d + i0, g_gb[kp].x);
+            atomic_add_nz(grads, lw + d + i1, g_gb[kp].y);
+            atomic_add_nz(grads, lw + 2u * d + i0, g_ssc[kp].x);
+            atomic_add_nz(grads, lw + 2u * d + i1, g_ssc[kp].y);
+            atomic_add_nz(grads, lw + 3u * d + i0, g_dsc[kp].x);
+            atomic_add_nz(grads, lw + 3u * d + i1, g_dsc[kp].y);
+            if (has_l1) {
+                atomic_add_nz(grads, l_ascale_flush + i0, g_asc[kp].x);
+                atomic_add_nz(grads, l_ascale_flush + i1, g_asc[kp].y);
+            }
+            atomic_add_nz(grads, l_wq_base + i0, g_wq[kp].x);
+            atomic_add_nz(grads, l_wq_base + i1, g_wq[kp].y);
+            atomic_add_nz(grads, l_wk_base + i0, g_wk[kp].x);
+            atomic_add_nz(grads, l_wk_base + i1, g_wk[kp].y);
+            atomic_add_nz(grads, l_wv_base + i0, g_wv[kp].x);
+            atomic_add_nz(grads, l_wv_base + i1, g_wv[kp].y);
         }
         if ((uint32_t)tid < n_heads) atomic_add_nz(grads, lw + 4u * d + (uint32_t)tid, sh_dbeta[tid]);
         __syncthreads();

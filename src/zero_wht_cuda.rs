@@ -306,10 +306,18 @@ pub(crate) mod cuda_impl {
             lm.enable_hybrid_l1();
 
             let Some(mut cuda) = CudaUnifiedTrainer::try_new(&lm, 16, 2)
-                .expect("CUDA v2 init failed")
+                .expect("CUDA v3 init failed")
             else {
                 return;
             };
+            let snap = |v: &[crate::zero_wht_unified::AtomicF32]| -> Vec<f32> {
+                v.iter().map(|a| a.load()).collect()
+            };
+            let w_wq_before = snap(&lm.layers[1].w_q);
+            let w_ga_before = snap(&lm.layers[1].gate_alpha);
+            let w_asc_before = snap(&lm.layers[1].attn_scale);
+            let w_out0_before = snap(&lm.out_w[0..512]);
+
             let mut sc = UnifiedScratch::new_with_l1(512, 4, 128);
             let mut z = vec![0.0f32; 512];
             let _ = lm.step_forward(0, 5, 4, None, &mut sc, &mut z);
@@ -320,6 +328,23 @@ pub(crate) mod cuda_impl {
             }
             cuda.sync_to_cpu(&lm);
 
+            // Verify all 4 quarters [0..128, 128..256, 256..384, 384..512] of every coalesced 1D vector updated!
+            let check_quarters = |name: &str, before: &[f32], after: &[f32]| {
+                for q in 0..4 {
+                    let diff: f32 = (q * 128..(q + 1) * 128)
+                        .map(|i| (after[i] - before[i]).abs())
+                        .sum();
+                    assert!(
+                        diff > 1e-4,
+                        "CUDA-v3 coalescing bug: {name} quarter {q} had zero update (diff={diff})"
+                    );
+                }
+            };
+            check_quarters("w_q", &w_wq_before, &snap(&lm.layers[1].w_q));
+            check_quarters("gate_alpha", &w_ga_before, &snap(&lm.layers[1].gate_alpha));
+            check_quarters("attn_scale", &w_asc_before, &snap(&lm.layers[1].attn_scale));
+            check_quarters("out_w[0]", &w_out0_before, &snap(&lm.out_w[0..512]));
+
             sc.reset_doc();
             for &tok in &[0u16, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0] {
                 let _ = lm.step_forward(tok, (tok + 5) % 6, (tok + 4) % 6, None, &mut sc, &mut z);
@@ -327,7 +352,7 @@ pub(crate) mod cuda_impl {
             let p_after = lm.tree_log_prob(&z, 1).exp();
             assert!(
                 p_after > p_before + 0.45,
-                "CUDA-v2 D=512 Hybrid-L1+GLU ({}) failed to learn: before={p_before}, after={p_after}",
+                "CUDA-v3 D=512 Hybrid-L1+GLU ({}) failed to learn: before={p_before}, after={p_after}",
                 cuda.adapter_summary()
             );
         }
