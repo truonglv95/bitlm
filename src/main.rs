@@ -2526,6 +2526,7 @@ fn cmd_unified_train(args: &[String]) {
     let mut gpu_batch: usize = 128;
     let mut gpu_accum: usize = 1;
     let mut l1_window: usize = 64;
+    let mut hybrid_l1: bool = false;
     let mut use_glu_wht: bool = false;
 
     let mut i = 0;
@@ -2594,6 +2595,7 @@ fn cmd_unified_train(args: &[String]) {
             "--gpu-batch" => gpu_batch = next_arg(args, &mut i, "--gpu-batch").parse().unwrap_or(128),
             "--gpu-accum" => gpu_accum = next_arg(args, &mut i, "--gpu-accum").parse().unwrap_or(1),
             "--l1-window" => l1_window = next_arg(args, &mut i, "--l1-window").parse().unwrap_or(64),
+            "--hybrid-l1" => hybrid_l1 = true,
             "--glu-wht" => use_glu_wht = true,
             other => {
                 eprintln!("Unknown flag for unified-train: {other}");
@@ -2632,6 +2634,7 @@ fn cmd_unified_train(args: &[String]) {
         gpu_batch,
         gpu_accum,
         l1_window,
+        hybrid_l1,
         use_glu_wht,
     };
     bitlm::zero_wht_unified::run_unified_train(&cfg);

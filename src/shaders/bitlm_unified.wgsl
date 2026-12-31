@@ -78,31 +78,70 @@ struct Params {
 @group(0) @binding(6) var<storage, read_write> states0: array<f32>;
 @group(0) @binding(7) var<storage, read_write> states1: array<f32>;
 @group(0) @binding(8) var<storage, read_write> states2: array<f32>;
+@group(0) @binding(9) var<storage, read_write> states3: array<f32>;
+@group(0) @binding(10) var<storage, read_write> states4: array<f32>;
+@group(0) @binding(11) var<storage, read_write> states5: array<f32>;
+@group(0) @binding(12) var<storage, read_write> states6: array<f32>;
+@group(0) @binding(13) var<storage, read_write> states7: array<f32>;
 
 var<private> p_bank: u32;
 
 fn st_rd(idx: u32) -> f32 {
-    if (p_bank == 0u) { return states0[idx]; }
-    if (p_bank == 1u) { return states1[idx]; }
-    return states2[idx];
+    switch (p_bank) {
+        case 0u: { return states0[idx]; }
+        case 1u: { return states1[idx]; }
+        case 2u: { return states2[idx]; }
+        case 3u: { return states3[idx]; }
+        case 4u: { return states4[idx]; }
+        case 5u: { return states5[idx]; }
+        case 6u: { return states6[idx]; }
+        default: { return states7[idx]; }
+    }
 }
 
 fn st_wr(idx: u32, val: f32) {
-    if (p_bank == 0u) { states0[idx] = val; }
-    else if (p_bank == 1u) { states1[idx] = val; }
-    else { states2[idx] = val; }
+    switch (p_bank) {
+        case 0u: { states0[idx] = val; }
+        case 1u: { states1[idx] = val; }
+        case 2u: { states2[idx] = val; }
+        case 3u: { states3[idx] = val; }
+        case 4u: { states4[idx] = val; }
+        case 5u: { states5[idx] = val; }
+        case 6u: { states6[idx] = val; }
+        default: { states7[idx] = val; }
+    }
 }
 
 fn st_add(idx: u32, delta: f32) {
-    if (p_bank == 0u) { states0[idx] += delta; }
-    else if (p_bank == 1u) { states1[idx] += delta; }
-    else { states2[idx] += delta; }
+    switch (p_bank) {
+        case 0u: { states0[idx] += delta; }
+        case 1u: { states1[idx] += delta; }
+        case 2u: { states2[idx] += delta; }
+        case 3u: { states3[idx] += delta; }
+        case 4u: { states4[idx] += delta; }
+        case 5u: { states5[idx] += delta; }
+        case 6u: { states6[idx] += delta; }
+        default: { states7[idx] += delta; }
+    }
 }
 
 fn st_mul(idx: u32, factor: f32) {
-    if (p_bank == 0u) { states0[idx] *= factor; }
-    else if (p_bank == 1u) { states1[idx] *= factor; }
-    else { states2[idx] *= factor; }
+    switch (p_bank) {
+        case 0u: { states0[idx] *= factor; }
+        case 1u: { states1[idx] *= factor; }
+        case 2u: { states2[idx] *= factor; }
+        case 3u: { states3[idx] *= factor; }
+        case 4u: { states4[idx] *= factor; }
+        case 5u: { states5[idx] *= factor; }
+        case 6u: { states6[idx] *= factor; }
+        default: { states7[idx] *= factor; }
+    }
+}
+
+fn layer_uses_l1(l: u32) -> bool {
+    if (P.l1_window == 0u) { return false; }
+    if ((P._pad0 & 2u) != 0u) { return (l & 1u) == 1u; }
+    return true;
 }
 
 // Workgroup Shared Memory strictly <= 13.5 KB (fits WebGPU universal 16 KB minimum on ALL GPUs!)
@@ -521,7 +560,7 @@ fn train_chunk(
     let n_groups = d >> 1u;
     let rs = P.res_scale;
     let c_len = P.c_len;
-    let spb = max(P._pad0 >> 1u, 1u);
+    let spb = max(P._pad0 >> 2u, 1u);
     p_bank = b / spb;
     let local_b = b - p_bank * spb;
     let s_base = local_b * P.stream_stride;
@@ -537,7 +576,7 @@ fn train_chunk(
             for (var i = tid; i < clear_len; i += WG_SIZE) {
                 st_wr(lb + i, 0.0);
             }
-            if (P.l1_window > 0u) {
+            if (layer_uses_l1(l)) {
                 let wb = lb + P.off_layer_win_base;
                 if (tid == 0u) {
                     st_wr(wb, bitcast<f32>(0u));
@@ -744,7 +783,7 @@ fn train_chunk(
             workgroupBarrier();
 
             // Persist Unit-L1 normalized q_t & FP16-packed k_t into Upgraded-L1 ring buffer BEFORE sh_t1 is overwritten with v_t!
-            if (P.l1_window > 0u) {
+            if (layer_uses_l1(l)) {
                 let win_w = P.l1_window;
                 let half_d = d >> 1u;
                 let wb = lb + P.off_layer_win_base;
@@ -790,7 +829,7 @@ fn train_chunk(
             fwht_split_sh_t1(tid, d);
 
             // Store FP16-packed v_t into Upgraded-L1 ring buffer (2x less VRAM & bandwidth!)
-            if (P.l1_window > 0u) {
+            if (layer_uses_l1(l)) {
                 let win_w = P.l1_window;
                 let half_d = d >> 1u;
                 let wb = lb + P.off_layer_win_base;
@@ -881,7 +920,7 @@ fn train_chunk(
             workgroupBarrier();
 
             // 1C. Upgraded 4-Tech Multiplication-Free `L1` Sliding-Window Attention (FP16-packed ring + Shared-Q + Coalesced Pass C)!
-            if (P.l1_window > 0u) {
+            if (layer_uses_l1(l)) {
                 let win_w = P.l1_window;
                 let half_d = d >> 1u;
                 let wb = lb + P.off_layer_win_base;
@@ -1259,7 +1298,7 @@ fn train_chunk(
         let dn_win_base = s_base + P.off_stream_win_scratch;
         let dk_win_base = dn_win_base + BPTT_CHUNK * d;
         let dv_win_base = dk_win_base + BPTT_CHUNK * d;
-        if (P.l1_window > 0u) {
+        if (layer_uses_l1(l)) {
             let win_w = P.l1_window;
             let half_d = d >> 1u;
             let wb = lb + P.off_layer_win_base;
@@ -1551,7 +1590,7 @@ fn train_chunk(
             // Load `sh_x = dn_s = dn_delay1 (+ dn_win_acc)`, shift `dn_delay1 <- dn_delay2`, zero `dn_delay2`
             for (var i = tid; i < d; i += WG_SIZE) {
                 var w_add = 0.0;
-                if (P.l1_window > 0u) {
+                if (layer_uses_l1(l)) {
                     w_add = st_rd(dn_win_base + t * d + i);
                 }
                 sh_x[i] = st_rd(dn_delay1_base + i) + w_add;
@@ -1783,7 +1822,7 @@ fn train_chunk(
             atomic_add_f32(lw + d + i, g_gb[k_idx]);
             atomic_add_f32(lw + 2u * d + i, g_ssc[k_idx]);
             atomic_add_f32(lw + 3u * d + i, g_dsc[k_idx]);
-            if (P.l1_window > 0u) {
+            if (layer_uses_l1(l)) {
                 atomic_add_f32(l_ascale_flush + i, g_asc[k_idx]);
             }
             atomic_add_f32(l_wq_base + i, g_wq[k_idx]);

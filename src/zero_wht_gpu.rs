@@ -16,12 +16,14 @@ use crate::zero_wht_unified::BitLmUnified;
 /// User-selectable execution target for `unified-train`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComputeDevice {
-    /// Prefer hardware GPU if compiled with `--features gpu` & available, else multi-core CPU.
+    /// Prefer hardware GPU (Native CUDA if compiled with `--features cuda`, else WebGPU `--features gpu`), else multi-core CPU.
     Auto,
     /// Force 100% Pure Safe Rust multi-core CPU.
     Cpu,
-    /// Prefer best available hardware GPU (Metal on macOS, Vulkan/DX12 on Windows/Linux).
+    /// Prefer best available hardware GPU (Native CUDA, Metal, Vulkan, or DX12).
     Gpu,
+    /// Force Native NVIDIA CUDA Engine (`--features cuda`, flat 24-80 GB VRAM, Warp-FWHT, hardware atomicAdd).
+    Cuda,
     /// Prefer Apple Metal backend (macOS).
     Metal,
     /// Prefer Vulkan backend (Linux & Windows — NVIDIA, AMD, Intel).
@@ -35,12 +37,13 @@ impl ComputeDevice {
         match s.trim().to_ascii_lowercase().as_str() {
             "auto" => Ok(Self::Auto),
             "cpu" => Ok(Self::Cpu),
-            "gpu" | "cuda" | "rocm" | "mps" => Ok(Self::Gpu),
+            "gpu" | "rocm" | "mps" => Ok(Self::Gpu),
+            "cuda" => Ok(Self::Cuda),
             "metal" => Ok(Self::Metal),
             "vulkan" | "vk" => Ok(Self::Vulkan),
             "dx12" | "d3d12" | "directx" => Ok(Self::Dx12),
             other => Err(format!(
-                "Unknown --device '{other}' (expected: auto, cpu, gpu, metal, vulkan, dx12, cuda)"
+                "Unknown --device '{other}' (expected: auto, cpu, gpu, cuda, metal, vulkan, dx12)"
             )),
         }
     }
@@ -50,6 +53,7 @@ impl ComputeDevice {
             Self::Auto => "auto",
             Self::Cpu => "cpu",
             Self::Gpu => "gpu",
+            Self::Cuda => "cuda",
             Self::Metal => "metal",
             Self::Vulkan => "vulkan",
             Self::Dx12 => "dx12",
@@ -64,6 +68,10 @@ pub fn print_compute_devices() {
         .unwrap_or(1);
     println!("=== BitLM Compute Devices ===");
     println!("  [CPU] {} logical cores (100% Safe Rust, 0 MatMul, always available)", cpus);
+    #[cfg(feature = "cuda")]
+    {
+        crate::zero_wht_cuda::cuda_impl::print_cuda_devices();
+    }
     #[cfg(feature = "gpu")]
     {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
@@ -78,66 +86,391 @@ pub fn print_compute_devices() {
                 let info = ad.get_info();
                 let lim = ad.limits();
                 println!(
-                    "  [GPU #{idx}] {} | backend={:?} | type={:?} | vendor=0x{:04x} | max_buf={} MB | max_wg_shm={} KB",
+                    "  [GPU #{idx}] {} | backend={:?} | type={:?} | vendor=0x{:04x} | max_buf={} MB | max_wg_shm={} KB | max_sb={}",
                     info.name,
                     info.backend,
                     info.device_type,
                     info.vendor,
                     lim.max_buffer_size / (1024 * 1024),
-                    lim.max_compute_workgroup_storage_size / 1024
+                    lim.max_compute_workgroup_storage_size / 1024,
+                    lim.max_storage_buffers_per_shader_stage
                 );
             }
         }
     }
-    #[cfg(not(feature = "gpu"))]
+    #[cfg(not(any(feature = "gpu", feature = "cuda")))]
     {
         println!("  [GPU] Binary compiled in 0-dependency CPU-only mode.");
-        println!("        To enable universal GPU (Apple Metal / NVIDIA & AMD Vulkan / DX12):");
-        println!("          cargo build --release --features gpu");
+        println!("        To enable universal GPU (Metal/Vulkan/DX12): cargo build --release --features gpu");
+        println!("        To enable Native NVIDIA CUDA (24GB+ flat):   cargo build --release --features cuda");
     }
 }
 
-#[cfg(not(feature = "gpu"))]
-pub(crate) struct UnifiedGpuTrainer;
+/// Shared flat buffer layout for BOTH Native CUDA (`--features cuda`) and Universal WebGPU (`--features gpu`).
+#[cfg(any(feature = "gpu", feature = "cuda"))]
+pub(crate) struct BufferLayout {
+    pub(crate) dim: usize,
+    pub(crate) n_layers: usize,
+    pub(crate) l1_window: usize,
+    pub(crate) vocab_size: usize,
+    pub(crate) n_heads: usize,
+    pub(crate) off_in_emb: u32,
+    pub(crate) off_layers_base: u32,
+    pub(crate) layer_stride_w: u32,
+    pub(crate) off_out_w: u32,
+    pub(crate) off_out_b: u32,
+    pub(crate) total_weights: u32,
+    pub(crate) off_sq_layers_base: u32,
+    pub(crate) layer_stride_sq: u32,
+    pub(crate) off_sq_out_w: u32,
+    pub(crate) off_sq_out_b: u32,
+    pub(crate) total_sq: u32,
+    pub(crate) off_s_m1: u32,
+    pub(crate) off_s_m2: u32,
+    pub(crate) off_layer_signs_base: u32,
+    pub(crate) layer_signs_stride: u32,
+    pub(crate) off_path_offsets: u32,
+    pub(crate) off_path_lens: u32,
+    pub(crate) off_path_entries: u32,
+    pub(crate) off_layer_win_base: u32,
+    pub(crate) layer_state_stride: u32,
+    pub(crate) off_stream_chunk_base: u32,
+    pub(crate) off_stream_win_scratch: u32,
+    pub(crate) stream_stride: u32,
+}
 
-#[cfg(not(feature = "gpu"))]
+#[cfg(any(feature = "gpu", feature = "cuda"))]
+impl BufferLayout {
+    pub(crate) fn compute(model: &BitLmUnified) -> Self {
+        use crate::zero_wht_unified::{BPTT_CHUNK, DELTA_HEAD_DIM, R_COARSE, R_MED, R_ULTRA};
+        let d = model.dim;
+        let l = model.n_layers;
+        let w_l1 = model.l1_window;
+        let v = model.tree.vocab_size;
+        let h = d / DELTA_HEAD_DIM;
+        let g = d / 2;
+        let c_cells = g * R_COARSE * R_COARSE;
+        let m_cells = g * R_MED * R_MED;
+        let u_cells = g * R_ULTRA * R_ULTRA;
+
+        let off_in_emb = 0u32;
+        let off_layers_base = (v * d) as u32;
+        let layer_stride_w = (11 * d + 3 * h + 2 * (c_cells + m_cells + u_cells)) as u32;
+        let off_out_w = off_layers_base + (l as u32) * layer_stride_w;
+        let off_out_b = off_out_w + ((v - 1) * d) as u32;
+        let total_weights = off_out_b + (v - 1) as u32;
+
+        let off_sq_layers_base = (v * d) as u32;
+        let layer_stride_sq = (11 * d + 3 * h + c_cells + m_cells + u_cells) as u32;
+        let off_sq_out_w = off_sq_layers_base + (l as u32) * layer_stride_sq;
+        let off_sq_out_b = off_sq_out_w + ((v - 1) * d) as u32;
+        let total_sq = off_sq_out_b + (v - 1) as u32;
+
+        let off_s_m1 = 0u32;
+        let off_s_m2 = d as u32;
+        let off_layer_signs_base = (2 * d) as u32;
+        let layer_signs_stride = (7 * d + h) as u32;
+        let off_path_offsets = off_layer_signs_base + (l as u32) * layer_signs_stride;
+        let off_path_lens = off_path_offsets + v as u32;
+        let off_path_entries = off_path_lens + v as u32;
+
+        let per_t_stride = 16 * d + 2 + 24 * h;
+        let mat_len = h * DELTA_HEAD_DIM * DELTA_HEAD_DIM;
+        let off_layer_win_base = (3 * d + 2 * mat_len + BPTT_CHUNK * per_t_stride) as u32;
+        let win_layer_extra = if w_l1 > 0 {
+            // FP16-packed K & V rings (`pack2x16float` / `__half2`): `win_w * d` floats total (2x smaller!)
+            let win_ring = 1 + w_l1 + w_l1 * d + w_l1 * h;
+            let win_per_t = 2 + 2 * d + 2 * h + 2 * h * w_l1;
+            (win_ring + BPTT_CHUNK * win_per_t) as u32
+        } else {
+            0u32
+        };
+        let layer_state_stride = off_layer_win_base + win_layer_extra;
+        let off_stream_chunk_base = (l as u32) * layer_state_stride;
+        let off_stream_win_scratch = off_stream_chunk_base + ((BPTT_CHUNK + 3) * d) as u32;
+        let win_scratch_extra = if w_l1 > 0 {
+            (3 * BPTT_CHUNK * d) as u32
+        } else {
+            0u32
+        };
+        let stream_stride = off_stream_win_scratch + win_scratch_extra;
+
+        Self {
+            dim: d,
+            n_layers: l,
+            l1_window: w_l1,
+            vocab_size: v,
+            n_heads: h,
+            off_in_emb,
+            off_layers_base,
+            layer_stride_w,
+            off_out_w,
+            off_out_b,
+            total_weights,
+            off_sq_layers_base,
+            layer_stride_sq,
+            off_sq_out_w,
+            off_sq_out_b,
+            total_sq,
+            off_s_m1,
+            off_s_m2,
+            off_layer_signs_base,
+            layer_signs_stride,
+            off_path_offsets,
+            off_path_lens,
+            off_path_entries,
+            off_layer_win_base,
+            layer_state_stride,
+            off_stream_chunk_base,
+            off_stream_win_scratch,
+            stream_stride,
+        }
+    }
+}
+
+#[cfg(any(feature = "gpu", feature = "cuda"))]
+pub(crate) fn pack_model_buffers(model: &BitLmUnified, lay: &BufferLayout) -> (Vec<f32>, Vec<f32>, Vec<u32>) {
+    let mut w = Vec::with_capacity(lay.total_weights as usize);
+    let mut sq = Vec::with_capacity(lay.total_sq as usize);
+
+    for a in &model.in_emb { w.push(a.load()); }
+    for a in &model.in_sq { sq.push(a.load()); }
+
+    for layer in &model.layers {
+        for a in &layer.gate_alpha { w.push(a.load()); }
+        for a in &layer.gate_beta { w.push(a.load()); }
+        for a in &layer.ssm_scale { w.push(a.load()); }
+        for a in &layer.delta_scale { w.push(a.load()); }
+        for a in &layer.delta_beta_logit { w.push(a.load()); }
+        for a in &layer.attn_log2_tau { w.push(a.load()); }
+        for a in &layer.attn_sink_bias { w.push(a.load()); }
+        for a in &layer.attn_scale { w.push(a.load()); }
+        for a in &layer.w_q { w.push(a.load()); }
+        for a in &layer.w_k { w.push(a.load()); }
+        for a in &layer.w_v { w.push(a.load()); }
+        for a in &layer.glu_gate { w.push(a.load()); }
+        for a in &layer.glu_val { w.push(a.load()); }
+        for a in &layer.glu_out { w.push(a.load()); }
+        for p in &layer.lut.c_val { w.push(p[0].load()); w.push(p[1].load()); }
+        for p in &layer.lut.m_val { w.push(p[0].load()); w.push(p[1].load()); }
+        for p in &layer.lut.u_val { w.push(p[0].load()); w.push(p[1].load()); }
+
+        for a in &layer.gate_alpha_sq { sq.push(a.load()); }
+        for a in &layer.gate_beta_sq { sq.push(a.load()); }
+        for a in &layer.ssm_scale_sq { sq.push(a.load()); }
+        for a in &layer.delta_scale_sq { sq.push(a.load()); }
+        for a in &layer.delta_beta_sq { sq.push(a.load()); }
+        for a in &layer.attn_log2_tau_sq { sq.push(a.load()); }
+        for a in &layer.attn_sink_bias_sq { sq.push(a.load()); }
+        for a in &layer.attn_scale_sq { sq.push(a.load()); }
+        for a in &layer.w_q_sq { sq.push(a.load()); }
+        for a in &layer.w_k_sq { sq.push(a.load()); }
+        for a in &layer.w_v_sq { sq.push(a.load()); }
+        for a in &layer.glu_gate_sq { sq.push(a.load()); }
+        for a in &layer.glu_val_sq { sq.push(a.load()); }
+        for a in &layer.glu_out_sq { sq.push(a.load()); }
+        for a in &layer.lut.c_sq { sq.push(a.load()); }
+        for a in &layer.lut.m_sq { sq.push(a.load()); }
+        for a in &layer.lut.u_sq { sq.push(a.load()); }
+    }
+
+    for a in &model.out_w { w.push(a.load()); }
+    for a in &model.out_b { w.push(a.load()); }
+    for a in &model.out_w_sq { sq.push(a.load()); }
+    for a in &model.out_b_sq { sq.push(a.load()); }
+
+    assert_eq!(w.len(), lay.total_weights as usize);
+    assert_eq!(sq.len(), lay.total_sq as usize);
+
+    let mut meta: Vec<u32> = Vec::with_capacity(lay.off_path_entries as usize + lay.vocab_size * 14);
+    for &x in &model.s_m1 { meta.push(x.to_bits()); }
+    for &x in &model.s_m2 { meta.push(x.to_bits()); }
+    for layer in &model.layers {
+        for &x in &layer.s_rec { meta.push(x.to_bits()); }
+        for &x in &layer.s_qk { meta.push(x.to_bits()); }
+        for &x in &layer.s_bi { meta.push(x.to_bits()); }
+        for &x in &layer.s_v { meta.push(x.to_bits()); }
+        for &x in &layer.s_o { meta.push(x.to_bits()); }
+        for &x in &layer.s_c_in { meta.push(x.to_bits()); }
+        for &x in &layer.s_c_out { meta.push(x.to_bits()); }
+        for &x in &layer.gamma { meta.push(x.to_bits()); }
+    }
+    assert_eq!(meta.len(), lay.off_path_offsets as usize);
+    let mut path_entries: Vec<u32> = Vec::with_capacity(lay.vocab_size * 13);
+    let mut path_offsets: Vec<u32> = Vec::with_capacity(lay.vocab_size);
+    let mut path_lens: Vec<u32> = Vec::with_capacity(lay.vocab_size);
+    for p in &model.tree.paths {
+        path_offsets.push(path_entries.len() as u32);
+        path_lens.push(p.len() as u32);
+        for &(nid, bit) in p {
+            path_entries.push((nid << 1) | (bit as u32));
+        }
+    }
+    meta.extend_from_slice(&path_offsets);
+    meta.extend_from_slice(&path_lens);
+    meta.extend_from_slice(&path_entries);
+
+    (w, sq, meta)
+}
+
+#[cfg(any(feature = "gpu", feature = "cuda"))]
+pub(crate) fn unpack_to_model(model: &BitLmUnified, w: &[f32], sq: &[f32]) {
+    let mut wi = 0usize;
+    let mut si = 0usize;
+
+    for a in &model.in_emb { a.store(w[wi]); wi += 1; }
+    for a in &model.in_sq { a.store(sq[si]); si += 1; }
+
+    for layer in &model.layers {
+        for a in &layer.gate_alpha { a.store(w[wi]); wi += 1; }
+        for a in &layer.gate_beta { a.store(w[wi]); wi += 1; }
+        for a in &layer.ssm_scale { a.store(w[wi]); wi += 1; }
+        for a in &layer.delta_scale { a.store(w[wi]); wi += 1; }
+        for a in &layer.delta_beta_logit { a.store(w[wi]); wi += 1; }
+        for a in &layer.attn_log2_tau { a.store(w[wi]); wi += 1; }
+        for a in &layer.attn_sink_bias { a.store(w[wi]); wi += 1; }
+        for a in &layer.attn_scale { a.store(w[wi]); wi += 1; }
+        for a in &layer.w_q { a.store(w[wi]); wi += 1; }
+        for a in &layer.w_k { a.store(w[wi]); wi += 1; }
+        for a in &layer.w_v { a.store(w[wi]); wi += 1; }
+        for a in &layer.glu_gate { a.store(w[wi]); wi += 1; }
+        for a in &layer.glu_val { a.store(w[wi]); wi += 1; }
+        for a in &layer.glu_out { a.store(w[wi]); wi += 1; }
+        for p in &layer.lut.c_val { p[0].store(w[wi]); p[1].store(w[wi + 1]); wi += 2; }
+        for p in &layer.lut.m_val { p[0].store(w[wi]); p[1].store(w[wi + 1]); wi += 2; }
+        for p in &layer.lut.u_val { p[0].store(w[wi]); p[1].store(w[wi + 1]); wi += 2; }
+
+        for a in &layer.gate_alpha_sq { a.store(sq[si]); si += 1; }
+        for a in &layer.gate_beta_sq { a.store(sq[si]); si += 1; }
+        for a in &layer.ssm_scale_sq { a.store(sq[si]); si += 1; }
+        for a in &layer.delta_scale_sq { a.store(sq[si]); si += 1; }
+        for a in &layer.delta_beta_sq { a.store(sq[si]); si += 1; }
+        for a in &layer.attn_log2_tau_sq { a.store(sq[si]); si += 1; }
+        for a in &layer.attn_sink_bias_sq { a.store(sq[si]); si += 1; }
+        for a in &layer.attn_scale_sq { a.store(sq[si]); si += 1; }
+        for a in &layer.w_q_sq { a.store(sq[si]); si += 1; }
+        for a in &layer.w_k_sq { a.store(sq[si]); si += 1; }
+        for a in &layer.w_v_sq { a.store(sq[si]); si += 1; }
+        for a in &layer.glu_gate_sq { a.store(sq[si]); si += 1; }
+        for a in &layer.glu_val_sq { a.store(sq[si]); si += 1; }
+        for a in &layer.glu_out_sq { a.store(sq[si]); si += 1; }
+        for a in &layer.lut.c_sq { a.store(sq[si]); si += 1; }
+        for a in &layer.lut.m_sq { a.store(sq[si]); si += 1; }
+        for a in &layer.lut.u_sq { a.store(sq[si]); si += 1; }
+    }
+
+    for a in &model.out_w { a.store(w[wi]); wi += 1; }
+    for a in &model.out_b { a.store(w[wi]); wi += 1; }
+    for a in &model.out_w_sq { a.store(sq[si]); si += 1; }
+    for a in &model.out_b_sq { a.store(sq[si]); si += 1; }
+}
+
+/// Unified GPU Trainer dispatcher seamlessly selecting Native CUDA (`--features cuda`) or Universal WebGPU (`--features gpu`).
+pub(crate) enum UnifiedGpuTrainer {
+    #[cfg(feature = "cuda")]
+    Cuda(crate::zero_wht_cuda::cuda_impl::CudaUnifiedTrainer),
+    #[cfg(feature = "gpu")]
+    Wgpu(gpu_impl::WgpuUnifiedTrainer),
+    #[allow(dead_code)]
+    _None,
+}
+
+#[allow(unused_variables)]
 impl UnifiedGpuTrainer {
     pub(crate) fn try_new(
-        _model: &BitLmUnified,
+        model: &BitLmUnified,
         device: ComputeDevice,
-        _gpu_batch: usize,
-        _gpu_accum: usize,
+        gpu_batch: usize,
+        gpu_accum: usize,
     ) -> Result<Option<Self>, String> {
+        if device == ComputeDevice::Cpu {
+            return Ok(None);
+        }
+        #[cfg(feature = "cuda")]
+        if matches!(device, ComputeDevice::Auto | ComputeDevice::Gpu | ComputeDevice::Cuda) {
+            if let Some(c) = crate::zero_wht_cuda::cuda_impl::CudaUnifiedTrainer::try_new(
+                model,
+                gpu_batch,
+                gpu_accum,
+            )? {
+                return Ok(Some(Self::Cuda(c)));
+            }
+            if device == ComputeDevice::Cuda {
+                return Err("No NVIDIA CUDA GPU detected (`--device cuda`).".to_string());
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        if device == ComputeDevice::Cuda {
+            #[cfg(not(feature = "gpu"))]
+            return Err(
+                "CUDA backend requested, but binary was compiled without `--features cuda`.\n\
+                 Rebuild with: cargo build --release --features cuda"
+                    .to_string(),
+            );
+        }
+        #[cfg(feature = "gpu")]
+        {
+            if let Some(w) = gpu_impl::WgpuUnifiedTrainer::try_new(model, device, gpu_batch, gpu_accum)? {
+                return Ok(Some(Self::Wgpu(w)));
+            }
+        }
         match device {
-            ComputeDevice::Cpu | ComputeDevice::Auto => Ok(None),
+            ComputeDevice::Auto | ComputeDevice::Cpu => Ok(None),
             _ => Err(
-                "GPU backend requested, but binary was compiled without `--features gpu`.\n\
-                 Rebuild with: cargo build --release --features gpu"
+                "GPU backend requested, but binary was compiled without `--features gpu` or `--features cuda`.\n\
+                 Rebuild with: cargo build --release --features cuda   (NVIDIA flat VRAM)\n\
+                           or: cargo build --release --features gpu    (Metal/Vulkan/DX12)"
                     .to_string(),
             ),
         }
     }
 
     pub(crate) fn adapter_summary(&self) -> String {
-        String::new()
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(c) => c.adapter_summary(),
+            #[cfg(feature = "gpu")]
+            Self::Wgpu(w) => w.adapter_summary(),
+            Self::_None => String::new(),
+        }
     }
 
     pub(crate) fn batch_size(&self) -> usize {
-        0
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(c) => c.batch_size(),
+            #[cfg(feature = "gpu")]
+            Self::Wgpu(w) => w.batch_size(),
+            Self::_None => 0,
+        }
     }
 
     pub(crate) fn train_segment(
         &mut self,
-        _tokens: &[u16],
-        _lr_start: f32,
-        _lr_end: f32,
-        _wd: f32,
-        _skip_thr: f32,
+        tokens: &[u16],
+        lr_start: f32,
+        lr_end: f32,
+        wd: f32,
+        skip_thr: f32,
     ) -> (f64, f64, f64) {
-        (0.0, 0.0, 0.0)
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(c) => c.train_segment(tokens, lr_start, lr_end, wd, skip_thr),
+            #[cfg(feature = "gpu")]
+            Self::Wgpu(w) => w.train_segment(tokens, lr_start, lr_end, wd, skip_thr),
+            Self::_None => (0.0, 0.0, 0.0),
+        }
     }
 
-    pub(crate) fn sync_to_cpu(&self, _model: &BitLmUnified) {}
+    pub(crate) fn sync_to_cpu(&self, model: &BitLmUnified) {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(c) => c.sync_to_cpu(model),
+            #[cfg(feature = "gpu")]
+            Self::Wgpu(w) => w.sync_to_cpu(model),
+            Self::_None => {}
+        }
+    }
 }
 
 // ============================================================================
@@ -147,7 +480,7 @@ impl UnifiedGpuTrainer {
 #[cfg(feature = "gpu")]
 mod gpu_impl {
     use super::*;
-    use crate::zero_wht_unified::{BPTT_CHUNK, DELTA_HEAD_DIM, R_COARSE, R_MED, R_ULTRA};
+    use crate::zero_wht_unified::BPTT_CHUNK;
     use std::time::Instant;
 
     const SHADER_SRC: &str = include_str!("shaders/bitlm_unified.wgsl");
@@ -284,264 +617,7 @@ mod gpu_impl {
             .collect()
     }
 
-    struct BufferLayout {
-        dim: usize,
-        n_layers: usize,
-        l1_window: usize,
-        vocab_size: usize,
-        n_heads: usize,
-        off_in_emb: u32,
-        off_layers_base: u32,
-        layer_stride_w: u32,
-        off_out_w: u32,
-        off_out_b: u32,
-        total_weights: u32,
-        off_sq_layers_base: u32,
-        layer_stride_sq: u32,
-        off_sq_out_w: u32,
-        off_sq_out_b: u32,
-        total_sq: u32,
-        off_s_m1: u32,
-        off_s_m2: u32,
-        off_layer_signs_base: u32,
-        layer_signs_stride: u32,
-        off_path_offsets: u32,
-        off_path_lens: u32,
-        off_path_entries: u32,
-        off_layer_win_base: u32,
-        layer_state_stride: u32,
-        off_stream_chunk_base: u32,
-        off_stream_win_scratch: u32,
-        stream_stride: u32,
-    }
-
-    impl BufferLayout {
-        fn compute(model: &BitLmUnified) -> Self {
-            let d = model.dim;
-            let l = model.n_layers;
-            let w_l1 = model.l1_window;
-            let v = model.tree.vocab_size;
-            let h = d / DELTA_HEAD_DIM;
-            let g = d / 2;
-            let c_cells = g * R_COARSE * R_COARSE;
-            let m_cells = g * R_MED * R_MED;
-            let u_cells = g * R_ULTRA * R_ULTRA;
-
-            let off_in_emb = 0u32;
-            let off_layers_base = (v * d) as u32;
-            // Per layer: gate_alpha(D), gate_beta(D), ssm_scale(D), delta_scale(D), delta_beta(H),
-            //            attn_log2_tau(H), attn_sink_bias(H), attn_scale(D), w_q(D), w_k(D), w_v(D),
-            //            glu_gate(D), glu_val(D), glu_out(D), lut(2*(c+m+u))
-            let layer_stride_w = (11 * d + 3 * h + 2 * (c_cells + m_cells + u_cells)) as u32;
-            let off_out_w = off_layers_base + (l as u32) * layer_stride_w;
-            let off_out_b = off_out_w + ((v - 1) * d) as u32;
-            let total_weights = off_out_b + (v - 1) as u32;
-
-            let off_sq_layers_base = (v * d) as u32;
-            let layer_stride_sq = (11 * d + 3 * h + c_cells + m_cells + u_cells) as u32;
-            let off_sq_out_w = off_sq_layers_base + (l as u32) * layer_stride_sq;
-            let off_sq_out_b = off_sq_out_w + ((v - 1) * d) as u32;
-            let total_sq = off_sq_out_b + (v - 1) as u32;
-
-            let off_s_m1 = 0u32;
-            let off_s_m2 = d as u32;
-            let off_layer_signs_base = (2 * d) as u32;
-            let layer_signs_stride = (7 * d + h) as u32;
-            let off_path_offsets = off_layer_signs_base + (l as u32) * layer_signs_stride;
-            let off_path_lens = off_path_offsets + v as u32;
-            let off_path_entries = off_path_lens + v as u32;
-
-            let per_t_stride = 16 * d + 2 + 24 * h;
-            let mat_len = h * DELTA_HEAD_DIM * DELTA_HEAD_DIM;
-            let off_layer_win_base = (3 * d + 2 * mat_len + BPTT_CHUNK * per_t_stride) as u32;
-            let win_layer_extra = if w_l1 > 0 {
-                // FP16-packed K & V rings (`pack2x16float`): `win_w * (d/2) + win_w * (d/2) = win_w * d` floats (2x smaller!)
-                let win_ring = 1 + w_l1 + w_l1 * d + w_l1 * h;
-                let win_per_t = 2 + 2 * d + 2 * h + 2 * h * w_l1;
-                (win_ring + BPTT_CHUNK * win_per_t) as u32
-            } else {
-                0u32
-            };
-            let layer_state_stride = off_layer_win_base + win_layer_extra;
-            let off_stream_chunk_base = (l as u32) * layer_state_stride;
-            let off_stream_win_scratch = off_stream_chunk_base + ((BPTT_CHUNK + 3) * d) as u32;
-            let win_scratch_extra = if w_l1 > 0 {
-                (3 * BPTT_CHUNK * d) as u32
-            } else {
-                0u32
-            };
-            let stream_stride = off_stream_win_scratch + win_scratch_extra;
-
-            Self {
-                dim: d,
-                n_layers: l,
-                l1_window: w_l1,
-                vocab_size: v,
-                n_heads: h,
-                off_in_emb,
-                off_layers_base,
-                layer_stride_w,
-                off_out_w,
-                off_out_b,
-                total_weights,
-                off_sq_layers_base,
-                layer_stride_sq,
-                off_sq_out_w,
-                off_sq_out_b,
-                total_sq,
-                off_s_m1,
-                off_s_m2,
-                off_layer_signs_base,
-                layer_signs_stride,
-                off_path_offsets,
-                off_path_lens,
-                off_path_entries,
-                off_layer_win_base,
-                layer_state_stride,
-                off_stream_chunk_base,
-                off_stream_win_scratch,
-                stream_stride,
-            }
-        }
-    }
-
-    fn pack_model_buffers(model: &BitLmUnified, lay: &BufferLayout) -> (Vec<f32>, Vec<f32>, Vec<u32>) {
-        let mut w = Vec::with_capacity(lay.total_weights as usize);
-        let mut sq = Vec::with_capacity(lay.total_sq as usize);
-
-        for a in &model.in_emb { w.push(a.load()); }
-        for a in &model.in_sq { sq.push(a.load()); }
-
-        for layer in &model.layers {
-            for a in &layer.gate_alpha { w.push(a.load()); }
-            for a in &layer.gate_beta { w.push(a.load()); }
-            for a in &layer.ssm_scale { w.push(a.load()); }
-            for a in &layer.delta_scale { w.push(a.load()); }
-            for a in &layer.delta_beta_logit { w.push(a.load()); }
-            for a in &layer.attn_log2_tau { w.push(a.load()); }
-            for a in &layer.attn_sink_bias { w.push(a.load()); }
-            for a in &layer.attn_scale { w.push(a.load()); }
-            for a in &layer.w_q { w.push(a.load()); }
-            for a in &layer.w_k { w.push(a.load()); }
-            for a in &layer.w_v { w.push(a.load()); }
-            for a in &layer.glu_gate { w.push(a.load()); }
-            for a in &layer.glu_val { w.push(a.load()); }
-            for a in &layer.glu_out { w.push(a.load()); }
-            for p in &layer.lut.c_val { w.push(p[0].load()); w.push(p[1].load()); }
-            for p in &layer.lut.m_val { w.push(p[0].load()); w.push(p[1].load()); }
-            for p in &layer.lut.u_val { w.push(p[0].load()); w.push(p[1].load()); }
-
-            for a in &layer.gate_alpha_sq { sq.push(a.load()); }
-            for a in &layer.gate_beta_sq { sq.push(a.load()); }
-            for a in &layer.ssm_scale_sq { sq.push(a.load()); }
-            for a in &layer.delta_scale_sq { sq.push(a.load()); }
-            for a in &layer.delta_beta_sq { sq.push(a.load()); }
-            for a in &layer.attn_log2_tau_sq { sq.push(a.load()); }
-            for a in &layer.attn_sink_bias_sq { sq.push(a.load()); }
-            for a in &layer.attn_scale_sq { sq.push(a.load()); }
-            for a in &layer.w_q_sq { sq.push(a.load()); }
-            for a in &layer.w_k_sq { sq.push(a.load()); }
-            for a in &layer.w_v_sq { sq.push(a.load()); }
-            for a in &layer.glu_gate_sq { sq.push(a.load()); }
-            for a in &layer.glu_val_sq { sq.push(a.load()); }
-            for a in &layer.glu_out_sq { sq.push(a.load()); }
-            for a in &layer.lut.c_sq { sq.push(a.load()); }
-            for a in &layer.lut.m_sq { sq.push(a.load()); }
-            for a in &layer.lut.u_sq { sq.push(a.load()); }
-        }
-
-        for a in &model.out_w { w.push(a.load()); }
-        for a in &model.out_b { w.push(a.load()); }
-        for a in &model.out_w_sq { sq.push(a.load()); }
-        for a in &model.out_b_sq { sq.push(a.load()); }
-
-        assert_eq!(w.len(), lay.total_weights as usize);
-        assert_eq!(sq.len(), lay.total_sq as usize);
-
-        // Pack immutable signs + gamma + flattened BinaryOutputTree paths
-        let mut meta: Vec<u32> = Vec::with_capacity(lay.off_path_entries as usize + lay.vocab_size * 14);
-        for &x in &model.s_m1 { meta.push(x.to_bits()); }
-        for &x in &model.s_m2 { meta.push(x.to_bits()); }
-        for layer in &model.layers {
-            for &x in &layer.s_rec { meta.push(x.to_bits()); }
-            for &x in &layer.s_qk { meta.push(x.to_bits()); }
-            for &x in &layer.s_bi { meta.push(x.to_bits()); }
-            for &x in &layer.s_v { meta.push(x.to_bits()); }
-            for &x in &layer.s_o { meta.push(x.to_bits()); }
-            for &x in &layer.s_c_in { meta.push(x.to_bits()); }
-            for &x in &layer.s_c_out { meta.push(x.to_bits()); }
-            for &x in &layer.gamma { meta.push(x.to_bits()); }
-        }
-        assert_eq!(meta.len(), lay.off_path_offsets as usize);
-        let mut path_entries: Vec<u32> = Vec::with_capacity(lay.vocab_size * 13);
-        let mut path_offsets: Vec<u32> = Vec::with_capacity(lay.vocab_size);
-        let mut path_lens: Vec<u32> = Vec::with_capacity(lay.vocab_size);
-        for p in &model.tree.paths {
-            path_offsets.push(path_entries.len() as u32);
-            path_lens.push(p.len() as u32);
-            for &(nid, bit) in p {
-                path_entries.push((nid << 1) | (bit as u32));
-            }
-        }
-        meta.extend_from_slice(&path_offsets);
-        meta.extend_from_slice(&path_lens);
-        meta.extend_from_slice(&path_entries);
-
-        (w, sq, meta)
-    }
-
-    fn unpack_to_model(model: &BitLmUnified, w: &[f32], sq: &[f32]) {
-        let mut wi = 0usize;
-        let mut si = 0usize;
-
-        for a in &model.in_emb { a.store(w[wi]); wi += 1; }
-        for a in &model.in_sq { a.store(sq[si]); si += 1; }
-
-        for layer in &model.layers {
-            for a in &layer.gate_alpha { a.store(w[wi]); wi += 1; }
-            for a in &layer.gate_beta { a.store(w[wi]); wi += 1; }
-            for a in &layer.ssm_scale { a.store(w[wi]); wi += 1; }
-            for a in &layer.delta_scale { a.store(w[wi]); wi += 1; }
-            for a in &layer.delta_beta_logit { a.store(w[wi]); wi += 1; }
-            for a in &layer.attn_log2_tau { a.store(w[wi]); wi += 1; }
-            for a in &layer.attn_sink_bias { a.store(w[wi]); wi += 1; }
-            for a in &layer.attn_scale { a.store(w[wi]); wi += 1; }
-            for a in &layer.w_q { a.store(w[wi]); wi += 1; }
-            for a in &layer.w_k { a.store(w[wi]); wi += 1; }
-            for a in &layer.w_v { a.store(w[wi]); wi += 1; }
-            for a in &layer.glu_gate { a.store(w[wi]); wi += 1; }
-            for a in &layer.glu_val { a.store(w[wi]); wi += 1; }
-            for a in &layer.glu_out { a.store(w[wi]); wi += 1; }
-            for p in &layer.lut.c_val { p[0].store(w[wi]); p[1].store(w[wi + 1]); wi += 2; }
-            for p in &layer.lut.m_val { p[0].store(w[wi]); p[1].store(w[wi + 1]); wi += 2; }
-            for p in &layer.lut.u_val { p[0].store(w[wi]); p[1].store(w[wi + 1]); wi += 2; }
-
-            for a in &layer.gate_alpha_sq { a.store(sq[si]); si += 1; }
-            for a in &layer.gate_beta_sq { a.store(sq[si]); si += 1; }
-            for a in &layer.ssm_scale_sq { a.store(sq[si]); si += 1; }
-            for a in &layer.delta_scale_sq { a.store(sq[si]); si += 1; }
-            for a in &layer.delta_beta_sq { a.store(sq[si]); si += 1; }
-            for a in &layer.attn_log2_tau_sq { a.store(sq[si]); si += 1; }
-            for a in &layer.attn_sink_bias_sq { a.store(sq[si]); si += 1; }
-            for a in &layer.attn_scale_sq { a.store(sq[si]); si += 1; }
-            for a in &layer.w_q_sq { a.store(sq[si]); si += 1; }
-            for a in &layer.w_k_sq { a.store(sq[si]); si += 1; }
-            for a in &layer.w_v_sq { a.store(sq[si]); si += 1; }
-            for a in &layer.glu_gate_sq { a.store(sq[si]); si += 1; }
-            for a in &layer.glu_val_sq { a.store(sq[si]); si += 1; }
-            for a in &layer.glu_out_sq { a.store(sq[si]); si += 1; }
-            for a in &layer.lut.c_sq { a.store(sq[si]); si += 1; }
-            for a in &layer.lut.m_sq { a.store(sq[si]); si += 1; }
-            for a in &layer.lut.u_sq { a.store(sq[si]); si += 1; }
-        }
-
-        for a in &model.out_w { a.store(w[wi]); wi += 1; }
-        for a in &model.out_b { a.store(w[wi]); wi += 1; }
-        for a in &model.out_w_sq { a.store(sq[si]); si += 1; }
-        for a in &model.out_b_sq { a.store(sq[si]); si += 1; }
-    }
-
-    pub(crate) struct UnifiedGpuTrainer {
+    pub(crate) struct WgpuUnifiedTrainer {
         device: wgpu::Device,
         queue: wgpu::Queue,
         adapter_info: String,
@@ -552,6 +628,7 @@ mod gpu_impl {
         gpu_accum: usize,
         res_scale: f32,
         use_glu_wht: bool,
+        hybrid_l1: bool,
         train_pipeline: wgpu::ComputePipeline,
         rms_pipeline: wgpu::ComputePipeline,
         bgl: wgpu::BindGroupLayout,
@@ -560,19 +637,19 @@ mod gpu_impl {
         grads_buf: wgpu::Buffer,
         sq_buf: wgpu::Buffer,
         meta_buf: wgpu::Buffer,
-        states_bufs: [wgpu::Buffer; 3],
+        states_bufs: [wgpu::Buffer; 8],
         tokens_buf: wgpu::Buffer,
         tokens_cap: usize,
         bind_group: wgpu::BindGroup,
     }
 
-    impl UnifiedGpuTrainer {
+    impl WgpuUnifiedTrainer {
         fn pick_adapter(choice: ComputeDevice) -> Option<wgpu::Adapter> {
             let backends = match choice {
                 ComputeDevice::Metal => wgpu::Backends::METAL,
                 ComputeDevice::Vulkan => wgpu::Backends::VULKAN,
                 ComputeDevice::Dx12 => wgpu::Backends::DX12,
-                ComputeDevice::Gpu | ComputeDevice::Auto => wgpu::Backends::PRIMARY,
+                ComputeDevice::Gpu | ComputeDevice::Auto | ComputeDevice::Cuda => wgpu::Backends::PRIMARY,
                 ComputeDevice::Cpu => return None,
             };
             let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
@@ -617,7 +694,7 @@ mod gpu_impl {
             sq_buf: &wgpu::Buffer,
             meta_buf: &wgpu::Buffer,
             tokens_buf: &wgpu::Buffer,
-            states_bufs: &[wgpu::Buffer; 3],
+            states_bufs: &[wgpu::Buffer; 8],
         ) -> wgpu::BindGroup {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("bitlm_unified_bg"),
@@ -639,6 +716,11 @@ mod gpu_impl {
                     wgpu::BindGroupEntry { binding: 6, resource: states_bufs[0].as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 7, resource: states_bufs[1].as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 8, resource: states_bufs[2].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 9, resource: states_bufs[3].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 10, resource: states_bufs[4].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 11, resource: states_bufs[5].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 12, resource: states_bufs[6].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 13, resource: states_bufs[7].as_entire_binding() },
                 ],
             })
         }
@@ -715,9 +797,9 @@ mod gpu_impl {
             let os_states_cap: u64 = if cfg!(target_os = "windows") {
                 768 * 1024 * 1024
             } else if cfg!(target_os = "linux") {
-                6144 * 1024 * 1024
+                15360 * 1024 * 1024
             } else {
-                2048 * 1024 * 1024
+                3072 * 1024 * 1024
             };
             let per_bank_limit = (lim.max_storage_buffer_binding_size as u64)
                 .min(lim.max_buffer_size)
@@ -725,9 +807,9 @@ mod gpu_impl {
                 / 100;
             let max_per_bank = (per_bank_limit / bytes_per_stream.max(1)).max(1) as usize;
             let max_total_os = (os_states_cap / bytes_per_stream.max(1)).max(1) as usize;
-            let max_safe_batch = (max_per_bank * 3).min(max_total_os).max(1);
+            let max_safe_batch = (max_per_bank * 8).min(max_total_os).max(1);
             let batch_size = requested_batch.max(1).min(max_safe_batch);
-            let streams_per_bank = ((batch_size + 2) / 3).max(1);
+            let streams_per_bank = ((batch_size + 7) / 8).max(1);
             let gpu_accum = requested_accum.max(1).min(16);
             let vram_mb = (
                 (layout.total_weights as u64) * 8
@@ -735,7 +817,7 @@ mod gpu_impl {
                 + (batch_size as u64) * bytes_per_stream
             ) as f64 / (1024.0 * 1024.0);
             println!(
-                "  [GPU Init] {} | batch={} streams (3x{} banks, accum={}x, fp16-ring) | est VRAM={:.1} MB (states={:.1} MB)",
+                "  [GPU Init] {} | batch={} streams (8x{} banks, accum={}x, fp16-ring) | est VRAM={:.1} MB (states={:.1} MB)",
                 adapter_info,
                 batch_size,
                 streams_per_bank,
@@ -795,6 +877,11 @@ mod gpu_impl {
                 mk_state_bank(0, "states0"),
                 mk_state_bank(1, "states1"),
                 mk_state_bank(2, "states2"),
+                mk_state_bank(3, "states3"),
+                mk_state_bank(4, "states4"),
+                mk_state_bank(5, "states5"),
+                mk_state_bank(6, "states6"),
+                mk_state_bank(7, "states7"),
             ];
             let tokens_cap = 1_048_576usize;
             let tokens_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -902,6 +989,56 @@ mod gpu_impl {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 9,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 10,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 11,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 12,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 13,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
                 ],
             });
 
@@ -951,6 +1088,7 @@ mod gpu_impl {
                 gpu_accum,
                 res_scale,
                 use_glu_wht: model.use_glu_wht,
+                hybrid_l1: model.hybrid_l1,
                 train_pipeline,
                 rms_pipeline,
                 bgl,
@@ -1096,7 +1234,8 @@ mod gpu_impl {
                         l1_window: self.layout.l1_window as u32,
                         off_layer_win_base: self.layout.off_layer_win_base,
                         off_stream_win_scratch: self.layout.off_stream_win_scratch,
-                        _pad0: ((self.streams_per_bank as u32) << 1)
+                        _pad0: ((self.streams_per_bank as u32) << 2)
+                            | if self.hybrid_l1 { 2 } else { 0 }
                             | if self.use_glu_wht { 1 } else { 0 },
                     };
                     let bytes = gp.to_bytes();
@@ -1349,5 +1488,3 @@ mod gpu_impl {
     }
 }
 
-#[cfg(feature = "gpu")]
-pub(crate) use gpu_impl::UnifiedGpuTrainer;

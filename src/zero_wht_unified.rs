@@ -1862,6 +1862,7 @@ pub(crate) struct BitLmUnified {
     pub(crate) dim: usize,
     pub(crate) n_layers: usize,
     pub(crate) l1_window: usize,
+    pub(crate) hybrid_l1: bool,
     pub(crate) use_glu_wht: bool,
     pub(crate) seed: u64,
     pub(crate) s_m1: Vec<f32>,
@@ -1965,6 +1966,7 @@ impl BitLmUnified {
             dim,
             n_layers,
             l1_window,
+            hybrid_l1: false,
             use_glu_wht: false,
             seed,
             s_m1,
@@ -1985,6 +1987,17 @@ impl BitLmUnified {
         self.use_glu_wht = true;
         for l in &self.layers {
             l.init_glu_wht(self.seed);
+        }
+    }
+
+    pub(crate) fn enable_hybrid_l1(&mut self) {
+        if self.l1_window > 0 && self.n_layers >= 2 {
+            self.hybrid_l1 = true;
+            for (l, layer) in self.layers.iter_mut().enumerate() {
+                if (l & 1) == 0 {
+                    layer.l1_window = 0;
+                }
+            }
         }
     }
 
@@ -2802,7 +2815,7 @@ pub fn run_zero_wht_unified_test(wiki_train: &str, wiki_val: &str, max_threads: 
 // ============================================================================
 
 const UNIFIED_MAGIC: &[u8; 8] = b"BLMUNIF1";
-const UNIFIED_VERSION: u32 = 7;
+const UNIFIED_VERSION: u32 = 8;
 
 fn write_atomic_slice<W: Write>(w: &mut W, slice: &[AtomicF32]) -> io::Result<()> {
     let mut buf = Vec::with_capacity(65_536);
@@ -2882,10 +2895,17 @@ impl UnifiedCheckpoint {
             let file = File::create(&tmp_path)?;
             let mut w = BufWriter::with_capacity(1 << 20, file);
 
-            // Header (write v5 for pure backbones so Windows/Ubuntu v5 binaries stay compatible;
-            // write v6 when Query-First/QcStartPointer flags are set; write v7 when Butterfly-SwiGLU is enabled!)
+            // Header (write v5 for pure backbones; v6 for QcStartPointer; v7 for Butterfly-SwiGLU; v8 for hybrid_l1!)
             let write_v6 = self.model.reader.as_ref().map(|r| r.needs_v6()).unwrap_or(false);
-            let ver: u32 = if self.model.use_glu_wht { 7 } else if write_v6 { 6 } else { 5 };
+            let ver: u32 = if self.model.hybrid_l1 {
+                8
+            } else if self.model.use_glu_wht {
+                7
+            } else if write_v6 {
+                6
+            } else {
+                5
+            };
             w.write_all(UNIFIED_MAGIC)?;
             w.write_all(&ver.to_le_bytes())?;
             w.write_all(&(self.model.dim as u32).to_le_bytes())?;
@@ -2897,6 +2917,11 @@ impl UnifiedCheckpoint {
             w.write_all(&self.meta.best_bpb.to_le_bytes())?;
             w.write_all(&[if include_optim { 1u8 } else { 0u8 }])?;
             w.write_all(&(self.model.l1_window as u32).to_le_bytes())?;
+            if ver >= 8 {
+                let flags_v8 = (if self.model.use_glu_wht { 1u8 } else { 0u8 })
+                    | (if self.model.hybrid_l1 { 2u8 } else { 0u8 });
+                w.write_all(&[flags_v8])?;
+            }
 
             // Tokenizer + Output Tree
             self.tokenizer.write_to(&mut w)?;
@@ -3026,6 +3051,12 @@ impl UnifiedCheckpoint {
         } else {
             0
         };
+        let flags_v8 = if version >= 8 {
+            r.read_exact(&mut b1)?;
+            b1[0]
+        } else {
+            0u8
+        };
 
         let tokenizer = BpeTokenizer::read_from(&mut r)?;
         if tokenizer.vocab_size != vocab_size {
@@ -3104,8 +3135,11 @@ impl UnifiedCheckpoint {
             read_atomic_slice(&mut r, &model.out_w_sq)?;
             read_atomic_slice(&mut r, &model.out_b_sq)?;
         }
-        if version >= 7 {
+        if version == 7 || (version >= 8 && (flags_v8 & 1) != 0) {
             model.use_glu_wht = true;
+        }
+        if version >= 8 && (flags_v8 & 2) != 0 {
+            model.enable_hybrid_l1();
         }
         if version >= 3 {
             let mut has_r = [0u8; 1];
@@ -3159,6 +3193,7 @@ pub struct UnifiedTrainConfig {
     pub gpu_batch: usize,
     pub gpu_accum: usize,
     pub l1_window: usize,
+    pub hybrid_l1: bool,
     pub use_glu_wht: bool,
 }
 
@@ -3428,12 +3463,16 @@ pub fn run_unified_train(cfg: &UnifiedTrainConfig) {
         if cfg.use_glu_wht {
             model.enable_glu_wht();
         }
+        if cfg.hybrid_l1 {
+            model.enable_hybrid_l1();
+        }
         println!(
-            "Initialized fresh BitLM-Unified in {:.2}s | D={} L={} W_L1={} glu_wht={} V={} ({:.2}M params) | SemTree avg_depth={:.2}",
+            "Initialized fresh BitLM-Unified in {:.2}s | D={} L={} W_L1={}{} glu_wht={} V={} ({:.2}M params) | SemTree avg_depth={:.2}",
             t_init.elapsed().as_secs_f64(),
             model.dim,
             model.n_layers,
             model.l1_window,
+            if model.hybrid_l1 { "(hybrid-odd)" } else { "" },
             model.use_glu_wht,
             tok.vocab_size,
             model.total_params() as f64 / 1e6,
