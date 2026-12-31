@@ -32,14 +32,11 @@ from __future__ import annotations
 
 import argparse
 import gc
+import inspect
 import json
 import math
 import os
 import re
-
-# Disable HF Kernel Hub prebuilt CUDA `.so` auto-loading to prevent PyTorch/CUDA ABI mismatches on cloud GPUs.
-os.environ.setdefault("USE_KERNELS", "0")
-os.environ.setdefault("HF_HUB_DISABLE_KERNELS", "1")
 import struct
 import subprocess
 import sys
@@ -1437,12 +1434,20 @@ def main():
     # 2. Load source model on CPU RAM (supports BF16 or FP8!) and prune Embedding/lm_head
     t0 = time.time()
     print(f"[Stage 2] Loading {args.model} onto CPU RAM (low_cpu_mem_usage=True)...")
-    model = AutoModelForCausalLM.from_pretrained(
-        args.model,
-        torch_dtype="auto",
-        low_cpu_mem_usage=True,
-        trust_remote_code=True,
-    )
+    load_kw: Dict[str, Any] = {
+        "torch_dtype": "auto",
+        "low_cpu_mem_usage": True,
+        "trust_remote_code": True,
+    }
+    # Explicitly disable transformers 5.x HF Kernel Hub prebuilt `.so` loading (prevents CUDA/PyTorch ABI mismatch)
+    if "use_kernels" in inspect.signature(AutoModelForCausalLM.from_pretrained).parameters:
+        load_kw["use_kernels"] = False
+    model = AutoModelForCausalLM.from_pretrained(args.model, **load_kw)
+    if hasattr(model, "set_use_kernels"):
+        try:
+            model.set_use_kernels(False)
+        except Exception:
+            pass
     model.eval()
     apply_vocab_pruning_to_model(model, bundle)
     print(f"[Stage 2] Loaded & pruned Embedding/LM-Head to V={model.config.vocab_size} in {time.time()-t0:.1f}s")
