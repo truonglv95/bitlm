@@ -1440,14 +1440,9 @@ def main():
         "trust_remote_code": True,
     }
     # Explicitly disable transformers 5.x HF Kernel Hub prebuilt `.so` loading (prevents CUDA/PyTorch ABI mismatch)
-    if "use_kernels" in inspect.signature(PreTrainedModel.from_pretrained).parameters:
-        load_kw["use_kernels"] = False
+    if hasattr(PreTrainedModel, "set_use_kernels"):
+        PreTrainedModel.set_use_kernels = lambda self, *a, **kw: None
     model = AutoModelForCausalLM.from_pretrained(args.model, **load_kw)
-    if hasattr(model, "set_use_kernels"):
-        try:
-            model.set_use_kernels(False)
-        except Exception:
-            pass
     model.eval()
     apply_vocab_pruning_to_model(model, bundle)
     print(f"[Stage 2] Loaded & pruned Embedding/LM-Head to V={model.config.vocab_size} in {time.time()-t0:.1f}s")
