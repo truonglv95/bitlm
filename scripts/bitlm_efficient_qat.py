@@ -152,18 +152,23 @@ class EfficientBitLinear158(nn.Module):
         x_q = torch.clamp(torch.round(x_f / x_scale), -127.0, 127.0) * x_scale
         x_ste = x + (x_q.to(x.dtype) - x).detach()
 
-        g = self.gamma.abs().clamp(min=1e-5).to(x.dtype).unsqueeze(-1)
+        g = self.gamma.abs().clamp(min=1e-5).to(x.dtype)
+        b = self.bias.to(x.dtype) if self.bias is not None else None
         if self.frozen_ternary:
-            w_eff = self.q_weight.to(x.dtype) * g
+            # Exact algebraic factorization: F.linear(x, q * g[:, None], b) == F.linear(x, q) * g + b
+            # Avoids materializing `(out_dim, in_dim)` `w_eff` and its backward gradient every micro-batch!
+            y = F.linear(x_ste, self.q_weight.to(x.dtype))
+            y = y * g
+            if b is not None:
+                y = y + b
+            return y
         else:
             w = self.weight.to(x.dtype)
-            w_scaled = w / g.detach()
+            w_scaled = w / g.detach().unsqueeze(-1)
             q_hard = torch.clamp(torch.round(w_scaled), -1.0, 1.0)
             q_ste = w_scaled + (q_hard - w_scaled).detach()
-            w_eff = q_ste * g
-
-        b = self.bias.to(x.dtype) if self.bias is not None else None
-        return F.linear(x_ste, w_eff, b)
+            w_eff = q_ste * g.unsqueeze(-1)
+            return F.linear(x_ste, w_eff, b)
 
 
 def iter_layer_linears(layer: nn.Module) -> List[Tuple[nn.Module, str, nn.Module]]:
