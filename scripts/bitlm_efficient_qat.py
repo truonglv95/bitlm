@@ -513,14 +513,14 @@ def build_pruned_bpe_bundle(
 
 @torch.no_grad()
 def apply_vocab_pruning_to_model(model: nn.Module, bundle: PrunedVocabBundle) -> None:
-    """Slices `embed_tokens` (and `lm_head` if untied) down to `len(bundle.keep_old_ids)`."""
-    idx = torch.tensor(bundle.keep_old_ids, dtype=torch.long)
+    """Slices `embed_tokens` (and `lm_head` if untied) down to `len(bundle.keep_old_ids)` cleanly on CPU/GPU."""
+    idx_cpu = torch.tensor(bundle.keep_old_ids, dtype=torch.long)
     new_v = len(bundle.keep_old_ids)
     tied = bool(getattr(model.config, "tie_word_embeddings", True))
 
-    old_emb = model.model.embed_tokens.weight.detach()
+    old_emb = model.model.embed_tokens.weight.detach().cpu()
     new_emb = nn.Embedding(new_v, old_emb.shape[1], dtype=old_emb.dtype)
-    new_emb.weight.data.copy_(old_emb[idx])
+    new_emb.weight.data.copy_(old_emb[idx_cpu])
     model.model.embed_tokens = new_emb
 
     if hasattr(model, "lm_head") and model.lm_head is not None:
@@ -529,9 +529,9 @@ def apply_vocab_pruning_to_model(model: nn.Module, bundle: PrunedVocabBundle) ->
             new_head.weight = model.model.embed_tokens.weight
             model.lm_head = new_head
         else:
-            old_h = model.lm_head.weight.detach()
+            old_h = model.lm_head.weight.detach().cpu()
             new_head = nn.Linear(old_h.shape[1], new_v, bias=False, dtype=old_h.dtype)
-            new_head.weight.data.copy_(old_h[idx])
+            new_head.weight.data.copy_(old_h[idx_cpu])
             model.lm_head = new_head
 
     model.config.vocab_size = new_v
