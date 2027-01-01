@@ -1,6 +1,8 @@
 //! BitLM v5 — Bitwise Local-learning Language Model (Unified Byte-Level & BPE-4K Edition).
 
 pub mod bitnet;
+pub mod bitnet_cuda;
+pub mod bitnet_gpu;
 pub mod bitvec;
 pub mod bpe;
 pub mod checkpoint;

@@ -3,6 +3,7 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=cuda/bitlm_unified.cu");
+    println!("cargo:rerun-if-changed=cuda/bitnet_v7_cuda.cu");
     println!("cargo:rerun-if-env-changed=BITLM_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
 
@@ -14,7 +15,8 @@ fn main() {
     use std::process::Command;
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR not set"));
-    let obj_path = out_dir.join("bitlm_unified_cuda.o");
+    let obj_unified = out_dir.join("bitlm_unified_cuda.o");
+    let obj_v7 = out_dir.join("bitnet_v7_cuda.o");
     let lib_path = out_dir.join("libbitlm_cuda.a");
 
     let cuda_home = std::env::var("CUDA_HOME").unwrap_or_else(|_| "/usr/local/cuda".to_string());
@@ -28,48 +30,55 @@ fn main() {
     };
 
     let arch_override = std::env::var("BITLM_CUDA_ARCH").ok();
-    let run_nvcc = |arch_flags: &[&str]| -> Result<(), String> {
+    let run_nvcc = |src: &str, obj: &PathBuf, arch_flags: &[&str]| -> Result<(), String> {
         let mut cmd = Command::new(&nvcc);
         cmd.args(["-O3", "--use_fast_math", "-std=c++17", "-Xcompiler", "-fPIC"]);
         for f in arch_flags {
             cmd.arg(f);
         }
-        cmd.args(["-c", "cuda/bitlm_unified.cu", "-o"])
-            .arg(&obj_path);
+        cmd.args(["-c", src, "-o"]).arg(obj);
         let status = cmd
             .status()
-            .map_err(|e| format!("Failed to invoke `{nvcc}`: {e}"))?;
+            .map_err(|e| format!("Failed to invoke `{nvcc}` on {src}: {e}"))?;
         if status.success() {
             Ok(())
         } else {
-            Err(format!("`{nvcc}` exited with status {status}"))
+            Err(format!("`{nvcc}` exited with status {status} on {src}"))
         }
     };
 
-    let compiled = if let Some(ref arch) = arch_override {
-        let flag = format!("-arch={arch}");
-        run_nvcc(&[flag.as_str()])
-    } else {
-        // Prefer `-arch=native` (compiles directly for RTX 4090 sm_89 / RTX 5080-5090 sm_120 / H100 sm_90!)
-        // Fallback to multi-arch fatbin if CUDA toolkit < 11.6 or container hides GPU at build time.
-        run_nvcc(&["-arch=native"]).or_else(|_| {
-            run_nvcc(&[
-                "-gencode", "arch=compute_80,code=sm_80",
-                "-gencode", "arch=compute_86,code=sm_86",
-                "-gencode", "arch=compute_89,code=sm_89",
-                "-gencode", "arch=compute_90,code=sm_90",
-            ])
-        })
+    let compile_cu = |src: &str, obj: &PathBuf| -> Result<(), String> {
+        if let Some(ref arch) = arch_override {
+            let flag = format!("-arch={arch}");
+            run_nvcc(src, obj, &[flag.as_str()])
+        } else {
+            run_nvcc(src, obj, &["-arch=native"]).or_else(|_| {
+                run_nvcc(
+                    src,
+                    obj,
+                    &[
+                        "-gencode", "arch=compute_80,code=sm_80",
+                        "-gencode", "arch=compute_86,code=sm_86",
+                        "-gencode", "arch=compute_89,code=sm_89",
+                        "-gencode", "arch=compute_90,code=sm_90",
+                    ],
+                )
+            })
+        }
     };
 
-    if let Err(e) = compiled {
+    if let Err(e) = compile_cu("cuda/bitlm_unified.cu", &obj_unified) {
         panic!("Failed to compile `cuda/bitlm_unified.cu` with nvcc: {e}");
+    }
+    if let Err(e) = compile_cu("cuda/bitnet_v7_cuda.cu", &obj_v7) {
+        panic!("Failed to compile `cuda/bitnet_v7_cuda.cu` with nvcc: {e}");
     }
 
     let ar_status = Command::new("ar")
         .args(["rcs"])
         .arg(&lib_path)
-        .arg(&obj_path)
+        .arg(&obj_unified)
+        .arg(&obj_v7)
         .status()
         .expect("Failed to run `ar` to archive libbitlm_cuda.a");
     assert!(ar_status.success(), "`ar` failed to create libbitlm_cuda.a");

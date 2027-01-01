@@ -38,10 +38,12 @@ USAGE:
                  [--heads 6] [--kv-heads 6] [--ffn 512] [--experts 1] [--top-k 1] [--seq-len 128]
                  [--steps 1200] [--batch 8] [--lr 0.004] [--save <FILE.bitnet>]
   bitlm v7-chat  --load <FILE.bitnet> [--len 80] [--temp 0.3] [--top-k 20] [--top-p 0.9]
-                 [--rep-penalty 1.05] [--threads 0] [--qa | --chatml [--no-think] [--system <STR>]] [--prompt <STR>]
+                 [--rep-penalty 1.05] [--threads 0] [--device cpu|gpu|metal|cuda|auto]
+                 [--qa | --chatml [--no-think] [--system <STR>]] [--prompt <STR>]
   bitlm v7-eval  --load <FILE.bitnet> [--val data/vi_wiki/val.txt] [--max-bytes 200000] [--threads 0]
   bitlm v7-bench [--load <FILE.bitnet>] [--d-model 2048] [--layers 16] [--heads 16] [--kv-heads 4]
                  [--ffn 1024] [--experts 16] [--top-k 2] [--vocab 4096] [--tokens 128] [--threads 0]
+                 [--device cpu|gpu|metal|cuda|auto]
   bitlm zero-bench     [--data data/vi_qa_v7/train.txt] [--val data/vi_qa_v7/val.txt] [--v7 data/vi_qa_v7.bitnet]
   bitlm zero-scale     [--sft data/vi_sft/train.txt] [--wiki data/vi_wiki/train.txt] [--v7 data/vi_qa_v7.bitnet]
   bitlm zero-chat      --data <QA_TXT> [--epochs 3]
@@ -1108,9 +1110,13 @@ fn cmd_v7_train(args: &[String]) {
 }
 
 fn cmd_v7_chat(args: &[String]) {
+    use bitlm::bitnet_gpu::BitNetV7Accel;
+    use bitlm::zero_wht_gpu::ComputeDevice;
+
     let mut load_path = String::new();
     let mut max_len: usize = 80;
     let mut threads: usize = 0;
+    let mut req_device = ComputeDevice::Cpu;
     let mut qa_mode = false;
     let mut chatml_mode = false;
     let mut no_think = false;
@@ -1135,6 +1141,13 @@ fn cmd_v7_chat(args: &[String]) {
             "--rep-penalty" => scfg.rep_penalty = next_arg(args, &mut i, "--rep-penalty").parse().unwrap(),
             "--seed" => scfg.seed = next_arg(args, &mut i, "--seed").parse().unwrap(),
             "--threads" => threads = parse_threads(next_arg(args, &mut i, "--threads").parse().unwrap()),
+            "--device" => {
+                let s = next_arg(args, &mut i, "--device");
+                req_device = ComputeDevice::parse(&s).unwrap_or_else(|e| {
+                    eprintln!("Error: {e}");
+                    process::exit(1);
+                });
+            }
             "--qa" => qa_mode = true,
             "--chatml" => chatml_mode = true,
             "--no-think" => no_think = true,
@@ -1163,8 +1176,18 @@ fn cmd_v7_chat(args: &[String]) {
         process::exit(1);
     });
     let load_s = t0.elapsed().as_secs_f64();
+    let mut gpu_accel = BitNetV7Accel::try_new(&model, req_device).unwrap_or_else(|e| {
+        eprintln!("Failed to initialize GPU backend ({}): {e}", req_device.label());
+        process::exit(1);
+    });
+    let backend_str = if let Some(ref g) = gpu_accel {
+        g.label()
+    } else {
+        format!("CPU W1.58A8 NEON ({threads}T)")
+    };
     println!(
-        "=== BitLM v7 Pure 1.58-bit Neural Chat (W1.58A8 NEON | loaded {} in {:.3}s) ===",
+        "=== BitLM v7 Pure 1.58-bit Neural Chat ({} | loaded {} in {:.3}s) ===",
+        backend_str,
         load_path,
         load_s
     );
@@ -1209,38 +1232,36 @@ fn cmd_v7_chat(args: &[String]) {
         let _ = stdout.flush();
         let tg = Instant::now();
         let mut utf8_pending: Vec<u8> = Vec::new();
-        let (ntok, nbytes) = model.generate_stream(
-            formatted.as_bytes(),
-            max_len,
-            &scfg,
-            &mut rng,
-            threads,
-            |chunk| {
-                utf8_pending.extend_from_slice(chunk);
-                match std::str::from_utf8(&utf8_pending) {
-                    Ok(valid) => {
-                        print!("{valid}");
+        let mut on_chunk = |chunk: &[u8]| {
+            utf8_pending.extend_from_slice(chunk);
+            match std::str::from_utf8(&utf8_pending) {
+                Ok(valid) => {
+                    print!("{valid}");
+                    let _ = stdout.flush();
+                    utf8_pending.clear();
+                }
+                Err(e) => {
+                    let valid_up_to = e.valid_up_to();
+                    if valid_up_to > 0 {
+                        if let Ok(valid) = std::str::from_utf8(&utf8_pending[..valid_up_to]) {
+                            print!("{valid}");
+                            let _ = stdout.flush();
+                        }
+                        utf8_pending.drain(..valid_up_to);
+                    }
+                    if e.error_len().is_some() {
+                        print!("{}", String::from_utf8_lossy(&utf8_pending));
                         let _ = stdout.flush();
                         utf8_pending.clear();
                     }
-                    Err(e) => {
-                        let valid_up_to = e.valid_up_to();
-                        if valid_up_to > 0 {
-                            if let Ok(valid) = std::str::from_utf8(&utf8_pending[..valid_up_to]) {
-                                print!("{valid}");
-                                let _ = stdout.flush();
-                            }
-                            utf8_pending.drain(..valid_up_to);
-                        }
-                        if e.error_len().is_some() {
-                            print!("{}", String::from_utf8_lossy(&utf8_pending));
-                            let _ = stdout.flush();
-                            utf8_pending.clear();
-                        }
-                    }
                 }
-            },
-        );
+            }
+        };
+        let (ntok, nbytes) = if let Some(ref mut g) = gpu_accel {
+            g.generate_stream(&model, formatted.as_bytes(), max_len, &scfg, &mut rng, &mut on_chunk)
+        } else {
+            model.generate_stream(formatted.as_bytes(), max_len, &scfg, &mut rng, threads, &mut on_chunk)
+        };
         if !utf8_pending.is_empty() {
             print!("{}", String::from_utf8_lossy(&utf8_pending));
         }
@@ -1299,38 +1320,36 @@ fn cmd_v7_chat(args: &[String]) {
         let _ = stdout.flush();
         let tg = Instant::now();
         let mut utf8_pending: Vec<u8> = Vec::new();
-        let (ntok, nbytes) = model.generate_stream(
-            formatted.as_bytes(),
-            max_len,
-            &scfg,
-            &mut rng,
-            threads,
-            |chunk| {
-                utf8_pending.extend_from_slice(chunk);
-                match std::str::from_utf8(&utf8_pending) {
-                    Ok(valid) => {
-                        print!("{valid}");
+        let mut on_chunk = |chunk: &[u8]| {
+            utf8_pending.extend_from_slice(chunk);
+            match std::str::from_utf8(&utf8_pending) {
+                Ok(valid) => {
+                    print!("{valid}");
+                    let _ = stdout.flush();
+                    utf8_pending.clear();
+                }
+                Err(e) => {
+                    let valid_up_to = e.valid_up_to();
+                    if valid_up_to > 0 {
+                        if let Ok(valid) = std::str::from_utf8(&utf8_pending[..valid_up_to]) {
+                            print!("{valid}");
+                            let _ = stdout.flush();
+                        }
+                        utf8_pending.drain(..valid_up_to);
+                    }
+                    if e.error_len().is_some() {
+                        print!("{}", String::from_utf8_lossy(&utf8_pending));
                         let _ = stdout.flush();
                         utf8_pending.clear();
                     }
-                    Err(e) => {
-                        let valid_up_to = e.valid_up_to();
-                        if valid_up_to > 0 {
-                            if let Ok(valid) = std::str::from_utf8(&utf8_pending[..valid_up_to]) {
-                                print!("{valid}");
-                                let _ = stdout.flush();
-                            }
-                            utf8_pending.drain(..valid_up_to);
-                        }
-                        if e.error_len().is_some() {
-                            print!("{}", String::from_utf8_lossy(&utf8_pending));
-                            let _ = stdout.flush();
-                            utf8_pending.clear();
-                        }
-                    }
                 }
-            },
-        );
+            }
+        };
+        let (ntok, nbytes) = if let Some(ref mut g) = gpu_accel {
+            g.generate_stream(&model, formatted.as_bytes(), max_len, &scfg, &mut rng, &mut on_chunk)
+        } else {
+            model.generate_stream(formatted.as_bytes(), max_len, &scfg, &mut rng, threads, &mut on_chunk)
+        };
         if !utf8_pending.is_empty() {
             print!("{}", String::from_utf8_lossy(&utf8_pending));
         }
@@ -1552,10 +1571,13 @@ fn cmd_v7_eval(args: &[String]) {
 
 fn cmd_v7_bench(args: &[String]) {
     use bitlm::bitnet::{KvCache, V7Scratch};
+    use bitlm::bitnet_gpu::BitNetV7Accel;
+    use bitlm::zero_wht_gpu::ComputeDevice;
 
     let mut load_path: Option<String> = None;
     let mut tokens_to_gen: usize = 128;
     let mut threads: usize = 0;
+    let mut req_device = ComputeDevice::Cpu;
     let mut cfg = BitNetConfig {
         vocab_size: 4096,
         d_model: 2048,
@@ -1585,6 +1607,13 @@ fn cmd_v7_bench(args: &[String]) {
             "--seq-len" => cfg.max_seq_len = next_arg(args, &mut i, "--seq-len").parse().unwrap(),
             "--tokens" => tokens_to_gen = next_arg(args, &mut i, "--tokens").parse().unwrap(),
             "--threads" => threads = parse_threads(next_arg(args, &mut i, "--threads").parse().unwrap()),
+            "--device" => {
+                let s = next_arg(args, &mut i, "--device");
+                req_device = ComputeDevice::parse(&s).unwrap_or_else(|e| {
+                    eprintln!("Error: {e}");
+                    process::exit(1);
+                });
+            }
             other => {
                 eprintln!("Unknown flag: {other}");
                 process::exit(1);
@@ -1644,6 +1673,63 @@ fn cmd_v7_bench(args: &[String]) {
         fp16_mb,
         fp16_mb / ram_mb.max(1e-6)
     );
+
+    if let Some(mut gpu) = BitNetV7Accel::try_new(&model, req_device).unwrap_or_else(|e| {
+        eprintln!("Failed to initialize GPU backend ({}): {e}", req_device.label());
+        process::exit(1);
+    }) {
+        println!("GPU    : {}", gpu.label());
+
+        // Exact numerical parity check (CPU vs GPU on 3 consecutive tokens, verifying KV-cache + RoPE + QK-Norm!)
+        let mut cache_cpu = KvCache::new(&model.cfg);
+        let mut sc_cpu = V7Scratch::new(&model.cfg);
+        let mut cpu_logits = vec![0.0f32; model.cfg.vocab_size];
+        let mut gpu_logits = vec![0.0f32; model.cfg.vocab_size];
+        gpu.clear_kv();
+        let mut max_diff = 0.0f32;
+        let mut all_top1_match = true;
+        for &tok in &[1u32, 42u32.min((model.cfg.vocab_size - 1) as u32), 7u32.min((model.cfg.vocab_size - 1) as u32)] {
+            model.forward_one_token_fast_u32(tok, &mut cache_cpu, &mut sc_cpu, &mut cpu_logits, threads);
+            gpu.step_logits(tok, &mut gpu_logits);
+            let mut c_best = (0usize, f32::NEG_INFINITY);
+            let mut g_best = (0usize, f32::NEG_INFINITY);
+            for (idx, (&cv, &gv)) in cpu_logits.iter().zip(gpu_logits.iter()).enumerate() {
+                max_diff = max_diff.max((cv - gv).abs());
+                if cv > c_best.1 { c_best = (idx, cv); }
+                if gv > g_best.1 { g_best = (idx, gv); }
+            }
+            if c_best.0 != g_best.0 {
+                all_top1_match = false;
+            }
+        }
+        println!(
+            "Parity : CPU vs GPU (3-step KV+RoPE) max_abs_diff={:.5} | top1_exact={}",
+            max_diff, all_top1_match
+        );
+
+        // Warmup 4 tokens on GPU
+        gpu.clear_kv();
+        for t in 0..4u32 {
+            let _ = gpu.step_greedy((t * 17 + 1) % model.cfg.vocab_size as u32);
+        }
+
+        // Measure GPU greedy decode throughput (4-byte readback per token)
+        gpu.clear_kv();
+        let mut next_tok: u32 = 1;
+        let t0 = Instant::now();
+        for _ in 0..tokens_to_gen {
+            next_tok = gpu.step_greedy(next_tok);
+        }
+        let dt = t0.elapsed().as_secs_f64().max(1e-9);
+        let tok_s = tokens_to_gen as f64 / dt;
+        let ms_tok = 1000.0 / tok_s;
+        let active_gops = (active_p as f64 * 2.0 * tok_s) / 1e9;
+        println!(
+            "Run GPU: {:>4} tok in {:.3}s -> {:>8.1} tok/s ({:>6.2} ms/tok | {:>6.2} eff. GOPS | last_tok={})",
+            tokens_to_gen, dt, tok_s, ms_tok, active_gops, next_tok
+        );
+        return;
+    }
 
     let mut cache = KvCache::new(&model.cfg);
     let mut sc = V7Scratch::new(&model.cfg);

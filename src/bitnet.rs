@@ -3180,7 +3180,7 @@ impl BitNetV7 {
 }
 
 /// Top-K / Top-P / Greedy sampler for `u32` vocabularies (up to 152K+ tokens).
-fn sample_token_u32(logits: &[f32], history: &[u32], cfg: &SamplingConfig, rng: &mut XorShift64) -> u32 {
+pub fn sample_token_u32(logits: &[f32], history: &[u32], cfg: &SamplingConfig, rng: &mut XorShift64) -> u32 {
     if cfg.temperature <= 1e-4 || cfg.top_k == 1 {
         let mut best_i = 0usize;
         let mut best_v = f32::NEG_INFINITY;
