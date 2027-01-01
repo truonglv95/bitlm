@@ -1,31 +1,29 @@
 // __SUBGROUP_HEADER__
-// BitLM v7 Pure 1.58-bit W1.58A8 GPU Compute Shaders (Metal / Vulkan / DX12 via wgpu WGSL).
+// BitLM v7 Pure 2-Bit W2A8/W1.58A8 GPU Compute Shaders (Metal / Vulkan / DX12 via wgpu WGSL).
 //
-// Ultra-fast full-layer GPU-resident token decoding (ZERO CPU<->GPU sync across all layers):
-//   - Byte-striped 2-bit ternary weights (`code = w + 1 in {0, 1, 2}`) with 32 lanes x 1 u32 =
-//     128 bytes = EXACTLY 1 Apple Metal L1/DRAM cache line per coalesced burst!
-//   - Compact INT8 activations (`4 x i8 / u32`, 4x smaller -> 100% L1-resident!) unpacked once
-//     via 1-cycle hardware `unpack4x8snorm` and reused across 4 output rows per thread (~20 live regs!).
-//   - Hardware 1-cycle `unpack4x8unorm` + precomputed `q_sum` -> exact unbiased ternary dot product!
-//   - Exact FP32 KV-cache + IEEE `1.0 / sqrt(...)` RMSNorm for tight CPU parity across 36+ layers!
+// Full-layer GPU-resident token decoding (ZERO CPU<->GPU sync across all layers):
+//   - Supports 1.58-bit Ternary (`{-1,0,+1}`), ParetoQ 2.0-bit (`{-3,-1,+1,+3}`), AND
+//     Combo Vang (`Block-128 FWHT` + `Group-128 FP16 Scale` + `Non-Uniform 4-Level LUT`)!
+//   - Fused Block-128 FWHT inside quantizers (0 extra kernel launches, 0 mutation of MoE router input!)
+//   - 32 lanes x 1 u32 = 128-byte coalesced cache-line bursts, 4 rows/thread, 1-cycle `subgroupAdd`!
 
 struct DispatchParams {
     // 16 x u32 = 64 bytes (padded to 256-byte dynamic uniform slot on host)
     out_dim: u32,       // e.g. output rows, d_model, vocab_size, or n_heads
     in_dim: u32,        // e.g. input cols, ffn_dim, or head_dim
     w_off: u32,         // u32 word offset into `w_packed`
-    gamma_off: u32,     // f32 offset into `w_meta` (or norm_w offset)
+    gamma_off: u32,     // f32 offset into `w_meta` (or norm_w / group_scales_f16 packed offset)
     bias_off: u32,      // f32 offset into `w_meta` (0xFFFFFFFFu = no bias)
     in_off: u32,        // f32 offset into `act_buf` (source vector / gate)
     in2_off: u32,       // f32 offset into `act_buf` (up / k / xscale_slot)
     out_off: u32,       // f32 offset into `act_buf` (destination vector)
-    aux0: u32,          // n_kv_heads
-    aux1: u32,          // top_k / expert_slot / max_seq_len
-    aux2: u32,          // q_norm_off (0xFFFFFFFFu = none) / expert_w_stride_u32
-    aux3: u32,          // k_norm_off (0xFFFFFFFFu = none) / expert_meta_stride
+    aux0: u32,          // n_kv_heads / lut_off (for Group-128) / rot_off (for FWHT quantizers)
+    aux1: u32,          // top_k / expert_slot / max_seq_len / row_gs_words (for Group-128)
+    aux2: u32,          // q_norm_off / expert_w_stride_u32
+    aux3: u32,          // k_norm_off / expert_meta_stride (or expert_lut_stride in low16 + expert_gs_stride)
     f0: f32,            // eps / inv_sqrt_hd / scalar_gamma
     f1: f32,            // reserved
-    flags: u32,         // bit0=add_residual, bit1=per_row_gamma, bit2=use_swiglu, bit3=moe, bit4=f32_emb, bit5=use_aux, bit6=expert_scale
+    flags: u32,         // bit0=res, bit1=per_row_g, bit2=swiglu, bit3=moe, bit4=f32_emb, bit5=use_aux, bit6=exp_scale, bit7=symm2, bit8=fwht128
     row_words: u32,     // u32 words per row of `w_packed` (ceil(in_dim / 16) for 2-bit, ceil(in_dim / 4) for i8)
 };
 
@@ -48,6 +46,8 @@ var<workgroup> sh_f32: array<f32, 256>;
 var<workgroup> sh_u32: array<u32, 256>;
 var<workgroup> sh_vec4: array<vec4<f32>, 128>; // 4 SIMD-groups x 32 lanes x 4 rows = 2 KB
 
+const INV_SQRT_128: f32 = 0.08838834764831845;
+
 // Matches Rust `f32::round()` (round-half-away-from-zero) bit-for-bit!
 fn round_half_away(v: f32) -> f32 {
     return select(ceil(v - 0.5), floor(v + 0.5), v >= 0.0);
@@ -60,6 +60,12 @@ fn pack_4xi8(q0: f32, q1: f32, q2: f32, q3: f32) -> u32 {
     let b2 = (bitcast<u32>(i32(q2)) & 0xFFu) << 16u;
     let b3 = (bitcast<u32>(i32(q3)) & 0xFFu) << 24u;
     return b0 | b1 | b2 | b3;
+}
+
+// Decode FP16 group scale at `(row_gs_base, g)` stored as 2 x f16 packed in `w_meta`.
+fn load_group_scale_f16(row_gs_base: u32, g: u32) -> f32 {
+    let pair = unpack2x16float(bitcast<u32>(w_meta[row_gs_base + (g >> 1u)]));
+    return select(pair.x, pair.y, (g & 1u) != 0u);
 }
 
 // ------------------------------------------------------------------------------
@@ -85,15 +91,16 @@ fn embed_lookup(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ------------------------------------------------------------------------------
-// 2. Fused RMSNorm + Per-Token Absmax INT8 Quantize (`16 x i8 / vec4<u32>` + `q_sum`)
-//    - Stores `x_scale` at `act_buf[in2_off]` and `q_sum` at `act_buf[in2_off + 1u]`
-//    - Zero-pads `xq_buf` up to `ceil(d / 16)` vec4<u32>s so GEMV needs 0 bounds checks!
+// 2. Fused RMSNorm + Optional Block-128 FWHT + Per-Token Absmax INT8 Quantize
+//    - Keeps `act_buf[out_off..]` UNROTATED (safe for MoE router!)
+//    - When `flags & 256 != 0`, writes rotated vector to `act_buf[aux0..]` and quantizes that!
 // ------------------------------------------------------------------------------
 @compute @workgroup_size(256)
 fn rms_norm_quant_i8(@builtin(local_invocation_id) lid_v: vec3<u32>) {
     let lid = lid_v.x;
     let d = p.in_dim;
     let use_aux = (p.flags & 32u) != 0u;
+    let use_fwht = (p.flags & 256u) != 0u;
 
     var ss: f32 = 0.0;
     for (var i = lid; i < d; i += 256u) {
@@ -115,8 +122,50 @@ fn rms_norm_quant_i8(@builtin(local_invocation_id) lid_v: vec3<u32>) {
         let sc = select(w_meta[p.gamma_off + i], aux_buf[p.gamma_off + i], use_aux);
         let nv = act_buf[p.in_off + i] * inv_rms * sc;
         act_buf[p.out_off + i] = nv;
-        amax = max(amax, abs(nv));
+        if (!use_fwht) {
+            amax = max(amax, abs(nv));
+        }
     }
+    storageBarrier();
+
+    var q_src = p.out_off;
+    if (use_fwht) {
+        q_src = p.aux0;
+        let full_blks = d >> 7u;
+        let half_id = lid >> 7u;
+        let loc = lid & 127u;
+        for (var blk = 0u; blk < full_blks; blk += 2u) {
+            let b_id = blk + half_id;
+            if (b_id < full_blks) {
+                sh_f32[lid] = act_buf[p.out_off + b_id * 128u + loc];
+            } else {
+                sh_f32[lid] = 0.0;
+            }
+            // __SG_FWHT_128__
+            workgroupBarrier();
+            for (var h = 1u; h < 128u; h <<= 1u) {
+                let a = sh_f32[lid];
+                let b = sh_f32[lid ^ h];
+                workgroupBarrier();
+                sh_f32[lid] = select(a + b, b - a, (lid & h) != 0u);
+                workgroupBarrier();
+            }
+            // __SG_FWHT_END__
+            if (b_id < full_blks) {
+                let rv = sh_f32[lid] * INV_SQRT_128;
+                act_buf[q_src + b_id * 128u + loc] = rv;
+                amax = max(amax, abs(rv));
+            }
+        }
+        let tail_start = full_blks * 128u;
+        for (var i = tail_start + lid; i < d; i += 256u) {
+            let tv = act_buf[p.out_off + i];
+            act_buf[q_src + i] = tv;
+            amax = max(amax, abs(tv));
+        }
+        storageBarrier();
+    }
+
     sh_f32[lid] = amax;
     workgroupBarrier();
     for (var s = 128u; s > 0u; s >>= 1u) {
@@ -128,7 +177,6 @@ fn rms_norm_quant_i8(@builtin(local_invocation_id) lid_v: vec3<u32>) {
     let max_abs = sh_f32[0];
     let scale = select(0.0, max_abs / 127.0, max_abs >= 1e-12);
     let inv_scale = select(0.0, 127.0 / max_abs, max_abs >= 1e-12);
-    storageBarrier();
 
     let n_vec4 = (d + 15u) >> 4u;
     var qsum: f32 = 0.0;
@@ -137,10 +185,10 @@ fn rms_norm_quant_i8(@builtin(local_invocation_id) lid_v: vec3<u32>) {
         var words = vec4<u32>(0u, 0u, 0u, 0u);
         for (var k = 0u; k < 4u; k += 1u) {
             let base = b0 + k * 4u;
-            let q0 = select(0.0, clamp(round_half_away(act_buf[p.out_off + base] * inv_scale), -127.0, 127.0), base < d);
-            let q1 = select(0.0, clamp(round_half_away(act_buf[p.out_off + base + 1u] * inv_scale), -127.0, 127.0), base + 1u < d);
-            let q2 = select(0.0, clamp(round_half_away(act_buf[p.out_off + base + 2u] * inv_scale), -127.0, 127.0), base + 2u < d);
-            let q3 = select(0.0, clamp(round_half_away(act_buf[p.out_off + base + 3u] * inv_scale), -127.0, 127.0), base + 3u < d);
+            let q0 = select(0.0, clamp(round_half_away(act_buf[q_src + base] * inv_scale), -127.0, 127.0), base < d);
+            let q1 = select(0.0, clamp(round_half_away(act_buf[q_src + base + 1u] * inv_scale), -127.0, 127.0), base + 1u < d);
+            let q2 = select(0.0, clamp(round_half_away(act_buf[q_src + base + 2u] * inv_scale), -127.0, 127.0), base + 2u < d);
+            let q3 = select(0.0, clamp(round_half_away(act_buf[q_src + base + 3u] * inv_scale), -127.0, 127.0), base + 3u < d);
             qsum += q0 + q1 + q2 + q3;
             words[k] = pack_4xi8(q0, q1, q2, q3);
         }
@@ -161,17 +209,57 @@ fn rms_norm_quant_i8(@builtin(local_invocation_id) lid_v: vec3<u32>) {
 }
 
 // ------------------------------------------------------------------------------
-// 3. Standalone Absmax INT8 Quantizer (`act_buf[in_off..+n]` -> `xq_buf` + `[scale, q_sum]`)
+// 3. Standalone Absmax INT8 Quantizer (+ Optional Block-128 FWHT into `act_buf[aux0..]`)
 // ------------------------------------------------------------------------------
 @compute @workgroup_size(256)
 fn quant_i8_vec(@builtin(local_invocation_id) lid_v: vec3<u32>) {
     let lid = lid_v.x;
     let n = p.in_dim;
+    let use_fwht = (p.flags & 256u) != 0u;
 
     var amax: f32 = 0.0;
-    for (var i = lid; i < n; i += 256u) {
-        amax = max(amax, abs(act_buf[p.in_off + i]));
+    var q_src = p.in_off;
+    if (use_fwht) {
+        q_src = p.aux0;
+        let full_blks = n >> 7u;
+        let half_id = lid >> 7u;
+        let loc = lid & 127u;
+        for (var blk = 0u; blk < full_blks; blk += 2u) {
+            let b_id = blk + half_id;
+            if (b_id < full_blks) {
+                sh_f32[lid] = act_buf[p.in_off + b_id * 128u + loc];
+            } else {
+                sh_f32[lid] = 0.0;
+            }
+            // __SG_FWHT_128__
+            workgroupBarrier();
+            for (var h = 1u; h < 128u; h <<= 1u) {
+                let a = sh_f32[lid];
+                let b = sh_f32[lid ^ h];
+                workgroupBarrier();
+                sh_f32[lid] = select(a + b, b - a, (lid & h) != 0u);
+                workgroupBarrier();
+            }
+            // __SG_FWHT_END__
+            if (b_id < full_blks) {
+                let rv = sh_f32[lid] * INV_SQRT_128;
+                act_buf[q_src + b_id * 128u + loc] = rv;
+                amax = max(amax, abs(rv));
+            }
+        }
+        let tail_start = full_blks * 128u;
+        for (var i = tail_start + lid; i < n; i += 256u) {
+            let tv = act_buf[p.in_off + i];
+            act_buf[q_src + i] = tv;
+            amax = max(amax, abs(tv));
+        }
+        storageBarrier();
+    } else {
+        for (var i = lid; i < n; i += 256u) {
+            amax = max(amax, abs(act_buf[p.in_off + i]));
+        }
     }
+
     sh_f32[lid] = amax;
     workgroupBarrier();
     for (var s = 128u; s > 0u; s >>= 1u) {
@@ -191,10 +279,10 @@ fn quant_i8_vec(@builtin(local_invocation_id) lid_v: vec3<u32>) {
         var words = vec4<u32>(0u, 0u, 0u, 0u);
         for (var k = 0u; k < 4u; k += 1u) {
             let base = b0 + k * 4u;
-            let q0 = select(0.0, clamp(round_half_away(act_buf[p.in_off + base] * inv_scale), -127.0, 127.0), base < n);
-            let q1 = select(0.0, clamp(round_half_away(act_buf[p.in_off + base + 1u] * inv_scale), -127.0, 127.0), base + 1u < n);
-            let q2 = select(0.0, clamp(round_half_away(act_buf[p.in_off + base + 2u] * inv_scale), -127.0, 127.0), base + 2u < n);
-            let q3 = select(0.0, clamp(round_half_away(act_buf[p.in_off + base + 3u] * inv_scale), -127.0, 127.0), base + 3u < n);
+            let q0 = select(0.0, clamp(round_half_away(act_buf[q_src + base] * inv_scale), -127.0, 127.0), base < n);
+            let q1 = select(0.0, clamp(round_half_away(act_buf[q_src + base + 1u] * inv_scale), -127.0, 127.0), base + 1u < n);
+            let q2 = select(0.0, clamp(round_half_away(act_buf[q_src + base + 2u] * inv_scale), -127.0, 127.0), base + 2u < n);
+            let q3 = select(0.0, clamp(round_half_away(act_buf[q_src + base + 3u] * inv_scale), -127.0, 127.0), base + 3u < n);
             qsum += q0 + q1 + q2 + q3;
             words[k] = pack_4xi8(q0, q1, q2, q3);
         }
@@ -215,11 +303,7 @@ fn quant_i8_vec(@builtin(local_invocation_id) lid_v: vec3<u32>) {
 }
 
 // ------------------------------------------------------------------------------
-// 4. Coalesced 128-Byte Cache-Line 2-Bit Ternary x INT8 GEMV (`W1.58A8`)
-//    - `@workgroup_size(128)`: 4 SIMD-groups x 32 lanes (exact Apple Metal SIMD width!)
-//    - Each 32-lane SIMD-group computes 4 consecutive rows -> 16 rows/WG!
-//    - All 32 lanes read 32 consecutive `u32`s = 128 bytes = 1 EXACT cache line per row!
-//    - Reuses 1 `vec4<u32>` (=16 i8) load across 4 rows with ONLY ~20 live registers!
+// 4a. Coalesced 128-Byte Cache-Line 2-Bit Ternary & ParetoQ 2.0-bit GEMV (`W1.58A8` / `W2A8`)
 // ------------------------------------------------------------------------------
 @compute @workgroup_size(128)
 fn ternary_gemv_w158a8(
@@ -314,8 +398,6 @@ fn ternary_gemv_w158a8(
         for (var k = 0u; k < 4u; k += 1u) {
             let r = row0 + k;
             if (r < out_dim) {
-                // 1.58-bit: w = code - 1 -> 255*127 = 32385.0
-                // 2.0-bit ParetoQ: w = 2*code - 3 -> 2*255*127 = 64770.0
                 let raw_dot = select(
                     total[k] * 32385.0 - q_sum,
                     total[k] * 64770.0 - 3.0 * q_sum,
@@ -323,6 +405,161 @@ fn ternary_gemv_w158a8(
                 );
                 let g = select(p.f0, w_meta[g_base + r], per_row);
                 var val = raw_dot * (g * x_scale);
+                if (has_bias) {
+                    val += w_meta[p.bias_off + r];
+                }
+                val *= expert_scale;
+                if (add_res) {
+                    act_buf[p.out_off + r] += val;
+                } else {
+                    act_buf[p.out_off + r] = val;
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------
+// 4b. Combo Vang: Group-128 FP16 Scale + Symmetric Non-Uniform 4-Level LUT GEMV (`W2g128A8`)
+//     Exact bilinear-free identity for ANY symmetric LUT `[-c_hi, -c_lo, +c_lo, +c_hi]`:
+//       `w(b1, b0) = (c_hi - c_lo) * b0 + (c_hi + c_lo) * b1 - c_hi`!
+//     - `@workgroup_size(128)`: 4 SIMD-groups x 32 lanes x 4 rows = 16 rows/WG
+//     - 128-byte coalesced reads + 1-cycle `unpack4x8unorm` + 1-cycle `subgroupAdd`!
+//     - `p.gamma_off` = packed FP16 group scales base (`p.aux1` words/row), `p.aux0` = per-row `(c_lo | c_hi<<8)` base!
+// ------------------------------------------------------------------------------
+@compute @workgroup_size(128)
+fn group128_lut_gemv(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
+    let lid = lid_v.x;
+    let sg = lid >> 5u;
+    let lane = lid & 31u;
+    let row0 = wgid.x * 16u + sg * 4u;
+    let out_dim = p.out_dim;
+
+    var w_base = p.w_off;
+    var g_base = p.gamma_off;
+    var lut_base = p.aux0;
+    let row_gs_w = p.aux1 & 0xFFFFu;
+    var expert_scale: f32 = 1.0;
+
+    if ((p.flags & 8u) != 0u) {
+        let k_slot = p.aux1 >> 16u;
+        let e_idx = top_idx_buf[k_slot];
+        w_base += e_idx * p.aux2;
+        g_base += e_idx * p.aux3;
+        lut_base += e_idx * out_dim;
+        if ((p.flags & 64u) != 0u) {
+            expert_scale = act_buf[p.in_off + k_slot];
+        }
+    }
+
+    let r0 = min(row0, out_dim - 1u);
+    let r1 = min(row0 + 1u, out_dim - 1u);
+    let r2 = min(row0 + 2u, out_dim - 1u);
+    let r3 = min(row0 + 3u, out_dim - 1u);
+
+    // Load symmetric non-uniform LUT `(c_lo, c_hi)` ONCE outside the hot loop!
+    // Since every projection (Q, K, V, O, Gate, Up, Down) has `out_dim % 4 == 0` and `row0` is
+    // 4-aligned, all 4 rows `r0..r3` share identical `(c_lo, c_hi)`!
+    // 4-way SWAR integer LUT decode (ZERO carries since `2 * c_hi <= 60 < 255`):
+    //   `byte(b1, b0) = b0 * (c_hi - c_lo) + b1 * (c_hi + c_lo) = w_lut + c_hi`
+    // Cuts `unpack4x8unorm` + `dot` in HALF (32 -> 16) and eliminates all register spilling!
+    let lp0 = bitcast<u32>(w_meta[lut_base + r0]);
+    let clo_u = lp0 & 0xFFu;
+    let chi_u = (lp0 >> 8u) & 0xFFu;
+    let d0_u = chi_u - clo_u;
+    let d1_u = chi_u + clo_u;
+    let chi_255 = f32(chi_u) * (1.0 / 255.0);
+
+    let row_w = p.row_words; // ceil(in_dim / 16)
+    let rb0 = w_base + r0 * row_w;
+    let rb1 = w_base + r1 * row_w;
+    let rb2 = w_base + r2 * row_w;
+    let rb3 = w_base + r3 * row_w;
+
+    let gb0 = g_base + r0 * row_gs_w;
+    let gb1 = g_base + r1 * row_gs_w;
+    let gb2 = g_base + r2 * row_gs_w;
+    let gb3 = g_base + r3 * row_gs_w;
+
+    var acc = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    let m1 = 0x01010101u;
+
+    if (row0 < out_dim) {
+        for (var wi = lane; wi < row_w; wi += 32u) {
+            let g_idx = wi >> 3u; // 8 u32 words = 128 weights = 1 Group-128!
+            let xq = xq_buf[wi];
+            let w0 = w_packed[rb0 + wi];
+            let w1 = w_packed[rb1 + wi];
+            let w2 = w_packed[rb2 + wi];
+            let w3 = w_packed[rb3 + wi];
+
+            var gd = vec4<f32>(0.0);
+            var xsum4 = vec4<f32>(0.0);
+
+            // Sub-chunk 0
+            var xv = unpack4x8snorm(xq.x);
+            xsum4 += xv;
+            gd.x += dot(unpack4x8unorm((w0 & m1) * d0_u + ((w0 >> 1u) & m1) * d1_u), xv);
+            gd.y += dot(unpack4x8unorm((w1 & m1) * d0_u + ((w1 >> 1u) & m1) * d1_u), xv);
+            gd.z += dot(unpack4x8unorm((w2 & m1) * d0_u + ((w2 >> 1u) & m1) * d1_u), xv);
+            gd.w += dot(unpack4x8unorm((w3 & m1) * d0_u + ((w3 >> 1u) & m1) * d1_u), xv);
+
+            // Sub-chunk 1
+            xv = unpack4x8snorm(xq.y);
+            xsum4 += xv;
+            gd.x += dot(unpack4x8unorm(((w0 >> 2u) & m1) * d0_u + ((w0 >> 3u) & m1) * d1_u), xv);
+            gd.y += dot(unpack4x8unorm(((w1 >> 2u) & m1) * d0_u + ((w1 >> 3u) & m1) * d1_u), xv);
+            gd.z += dot(unpack4x8unorm(((w2 >> 2u) & m1) * d0_u + ((w2 >> 3u) & m1) * d1_u), xv);
+            gd.w += dot(unpack4x8unorm(((w3 >> 2u) & m1) * d0_u + ((w3 >> 3u) & m1) * d1_u), xv);
+
+            // Sub-chunk 2
+            xv = unpack4x8snorm(xq.z);
+            xsum4 += xv;
+            gd.x += dot(unpack4x8unorm(((w0 >> 4u) & m1) * d0_u + ((w0 >> 5u) & m1) * d1_u), xv);
+            gd.y += dot(unpack4x8unorm(((w1 >> 4u) & m1) * d0_u + ((w1 >> 5u) & m1) * d1_u), xv);
+            gd.z += dot(unpack4x8unorm(((w2 >> 4u) & m1) * d0_u + ((w2 >> 5u) & m1) * d1_u), xv);
+            gd.w += dot(unpack4x8unorm(((w3 >> 4u) & m1) * d0_u + ((w3 >> 5u) & m1) * d1_u), xv);
+
+            // Sub-chunk 3
+            xv = unpack4x8snorm(xq.w);
+            xsum4 += xv;
+            gd.x += dot(unpack4x8unorm(((w0 >> 6u) & m1) * d0_u + ((w0 >> 7u) & m1) * d1_u), xv);
+            gd.y += dot(unpack4x8unorm(((w1 >> 6u) & m1) * d0_u + ((w1 >> 7u) & m1) * d1_u), xv);
+            gd.z += dot(unpack4x8unorm(((w2 >> 6u) & m1) * d0_u + ((w2 >> 7u) & m1) * d1_u), xv);
+            gd.w += dot(unpack4x8unorm(((w3 >> 6u) & m1) * d0_u + ((w3 >> 7u) & m1) * d1_u), xv);
+
+            let bias_c = chi_255 * (xsum4.x + xsum4.y + xsum4.z + xsum4.w);
+            let gs = vec4<f32>(
+                load_group_scale_f16(gb0, g_idx),
+                load_group_scale_f16(gb1, g_idx),
+                load_group_scale_f16(gb2, g_idx),
+                load_group_scale_f16(gb3, g_idx),
+            );
+            acc += gs * (gd - vec4<f32>(bias_c));
+        }
+    }
+
+    // __SG_REDUCE_1__
+    sh_vec4[lid] = acc;
+    workgroupBarrier();
+    if (lane < 16u) { sh_vec4[lid] += sh_vec4[lid + 16u]; } workgroupBarrier();
+    if (lane < 8u)  { sh_vec4[lid] += sh_vec4[lid + 8u];  } workgroupBarrier();
+    if (lane < 4u)  { sh_vec4[lid] += sh_vec4[lid + 4u];  } workgroupBarrier();
+    if (lane < 2u)  { sh_vec4[lid] += sh_vec4[lid + 2u];  } workgroupBarrier();
+    let total = sh_vec4[lid] + sh_vec4[lid + 1u];
+    // __SG_REDUCE_END__
+
+    if (lane == 0u && row0 < out_dim) {
+        let x_scale = act_buf[p.in2_off] * 32385.0;
+        let has_bias = p.bias_off != 0xFFFFFFFFu;
+        let add_res = (p.flags & 1u) != 0u;
+        for (var k = 0u; k < 4u; k += 1u) {
+            let r = row0 + k;
+            if (r < out_dim) {
+                var val = total[k] * x_scale;
                 if (has_bias) {
                     val += w_meta[p.bias_off + r];
                 }
@@ -479,13 +716,14 @@ fn gqa_attn(
 }
 
 // ------------------------------------------------------------------------------
-// 7. Fused FFN Activation (SwiGLU or ReLU²) + Per-Token Absmax INT8 Quantize + `q_sum`
+// 7. Fused FFN Activation (SwiGLU or ReLU²) + Optional Block-128 FWHT + INT8 Quantize
 // ------------------------------------------------------------------------------
 @compute @workgroup_size(256)
 fn ffn_act_quant_i8(@builtin(local_invocation_id) lid_v: vec3<u32>) {
     let lid = lid_v.x;
     let f = p.in_dim;
     let use_swiglu = (p.flags & 4u) != 0u;
+    let use_fwht = (p.flags & 256u) != 0u;
 
     var amax: f32 = 0.0;
     for (var i = lid; i < f; i += 256u) {
@@ -499,8 +737,50 @@ fn ffn_act_quant_i8(@builtin(local_invocation_id) lid_v: vec3<u32>) {
             u = r * r;
         }
         act_buf[p.in2_off + i] = u;
-        amax = max(amax, abs(u));
+        if (!use_fwht) {
+            amax = max(amax, abs(u));
+        }
     }
+    storageBarrier();
+
+    var q_src = p.in2_off;
+    if (use_fwht) {
+        q_src = p.aux0;
+        let full_blks = f >> 7u;
+        let half_id = lid >> 7u;
+        let loc = lid & 127u;
+        for (var blk = 0u; blk < full_blks; blk += 2u) {
+            let b_id = blk + half_id;
+            if (b_id < full_blks) {
+                sh_f32[lid] = act_buf[p.in2_off + b_id * 128u + loc];
+            } else {
+                sh_f32[lid] = 0.0;
+            }
+            // __SG_FWHT_128__
+            workgroupBarrier();
+            for (var h = 1u; h < 128u; h <<= 1u) {
+                let a = sh_f32[lid];
+                let b = sh_f32[lid ^ h];
+                workgroupBarrier();
+                sh_f32[lid] = select(a + b, b - a, (lid & h) != 0u);
+                workgroupBarrier();
+            }
+            // __SG_FWHT_END__
+            if (b_id < full_blks) {
+                let rv = sh_f32[lid] * INV_SQRT_128;
+                act_buf[q_src + b_id * 128u + loc] = rv;
+                amax = max(amax, abs(rv));
+            }
+        }
+        let tail_start = full_blks * 128u;
+        for (var i = tail_start + lid; i < f; i += 256u) {
+            let tv = act_buf[p.in2_off + i];
+            act_buf[q_src + i] = tv;
+            amax = max(amax, abs(tv));
+        }
+        storageBarrier();
+    }
+
     sh_f32[lid] = amax;
     workgroupBarrier();
     for (var s = 128u; s > 0u; s >>= 1u) {
@@ -512,7 +792,6 @@ fn ffn_act_quant_i8(@builtin(local_invocation_id) lid_v: vec3<u32>) {
     let max_abs = sh_f32[0];
     let scale = select(0.0, max_abs / 127.0, max_abs >= 1e-12);
     let inv_scale = select(0.0, 127.0 / max_abs, max_abs >= 1e-12);
-    storageBarrier();
 
     let n_vec4 = (f + 15u) >> 4u;
     var qsum: f32 = 0.0;
@@ -521,10 +800,10 @@ fn ffn_act_quant_i8(@builtin(local_invocation_id) lid_v: vec3<u32>) {
         var words = vec4<u32>(0u, 0u, 0u, 0u);
         for (var k = 0u; k < 4u; k += 1u) {
             let base = b0 + k * 4u;
-            let q0 = select(0.0, clamp(round_half_away(act_buf[p.in2_off + base] * inv_scale), -127.0, 127.0), base < f);
-            let q1 = select(0.0, clamp(round_half_away(act_buf[p.in2_off + base + 1u] * inv_scale), -127.0, 127.0), base + 1u < f);
-            let q2 = select(0.0, clamp(round_half_away(act_buf[p.in2_off + base + 2u] * inv_scale), -127.0, 127.0), base + 2u < f);
-            let q3 = select(0.0, clamp(round_half_away(act_buf[p.in2_off + base + 3u] * inv_scale), -127.0, 127.0), base + 3u < f);
+            let q0 = select(0.0, clamp(round_half_away(act_buf[q_src + base] * inv_scale), -127.0, 127.0), base < f);
+            let q1 = select(0.0, clamp(round_half_away(act_buf[q_src + base + 1u] * inv_scale), -127.0, 127.0), base + 1u < f);
+            let q2 = select(0.0, clamp(round_half_away(act_buf[q_src + base + 2u] * inv_scale), -127.0, 127.0), base + 2u < f);
+            let q3 = select(0.0, clamp(round_half_away(act_buf[q_src + base + 3u] * inv_scale), -127.0, 127.0), base + 3u < f);
             qsum += q0 + q1 + q2 + q3;
             words[k] = pack_4xi8(q0, q1, q2, q3);
         }
@@ -598,8 +877,6 @@ fn moe_router_topk(@builtin(local_invocation_id) lid_v: vec3<u32>) {
 
 // ------------------------------------------------------------------------------
 // 9. Coalesced 128-Byte Cache-Line 4-Row/Thread LM Head (`INT8 per-row` or `F32`)
-//    - `@workgroup_size(128)`: 4 SIMD-groups x 32 lanes x 4 rows = 16 vocab rows/WG!
-//    - ~16 live registers, 128-byte coalesced reads, hardware `unpack4x8snorm`!
 // ------------------------------------------------------------------------------
 @compute @workgroup_size(128)
 fn lm_head_proj(

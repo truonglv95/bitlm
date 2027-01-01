@@ -71,27 +71,59 @@ pub mod gpu_impl {
         unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) }
     }
 
-    /// Packs a `BitLinear`'s 2-bit bytes into byte-striped `u32` words (`16` weights/`u32`,
-    /// `code = w + 1 in {0, 1, 2}` -> 1-cycle `unpack4x8unorm` on GPU!) with `row_words = ceil(in_dim / 16)`.
-    /// Returns `(w_off_u32, gamma_off, bias_off, row_words, per_row_gamma)`.
+    #[derive(Clone, Copy, Default)]
+    struct PackedLin {
+        w_off: u32,
+        gamma_off: u32, // per-row gamma OR packed FP16 group scales base
+        bias_off: u32,
+        lut_off: u32,   // per-row packed (c_lo | c_hi<<8) for Group-128 LUT
+        row_words: u32, // ceil(in_dim / 16)
+        row_gs_words: u32, // ceil(n_groups / 2) for Group-128 LUT (0 otherwise)
+        out_dim: u32,
+        per_row_gamma: bool,
+        is_group128: bool,
+        scalar_gamma: f32,
+        exp_w_stride: u32,
+        exp_g_stride: u32,
+    }
+
+    fn append_group128_meta(bl: &BitLinear, w_meta_f32: &mut Vec<f32>) -> (u32, u32, u32) {
+        let n_groups = bl.in_dim.div_ceil(128);
+        let row_gs_words = n_groups.div_ceil(2);
+        let gs_off = w_meta_f32.len() as u32;
+        w_meta_f32.reserve(bl.out_dim * row_gs_words + bl.out_dim);
+        for r in 0..bl.out_dim {
+            let row = &bl.group_scales_f16[r * n_groups..(r + 1) * n_groups];
+            for wi in 0..row_gs_words {
+                let lo = row[wi * 2] as u32;
+                let hi = row.get(wi * 2 + 1).copied().unwrap_or(0) as u32;
+                w_meta_f32.push(f32::from_bits(lo | (hi << 16)));
+            }
+        }
+        let lut_off = w_meta_f32.len() as u32;
+        let lut_word = f32::from_bits((bl.lut_pair[0] as u32) | ((bl.lut_pair[1] as u32) << 8));
+        for _ in 0..bl.out_dim {
+            w_meta_f32.push(lut_word);
+        }
+        (gs_off, lut_off, row_gs_words as u32)
+    }
+
+    /// Packs a single `BitLinear` (1.58-bit, ParetoQ 2.0-bit, OR Combo Vang Group-128 + Non-Uniform LUT).
     fn append_bitlinear_packed(
         bl: &BitLinear,
         w_packed_u32: &mut Vec<u32>,
         w_meta_f32: &mut Vec<f32>,
-    ) -> (u32, u32, u32, u32, bool) {
+    ) -> PackedLin {
         let w_off = w_packed_u32.len() as u32;
         let row_u32 = bl.in_dim.div_ceil(16);
         w_packed_u32.reserve(bl.out_dim * row_u32);
 
-        // 1.58-bit: map 2-bit stored code (`00=0, 01=+1, 10=-1, 11=0`) -> biased `w + 1` (`1, 2, 0, 1`)
-        // 2.0-bit ParetoQ (`symm_2bit=true`): keep identity (`00->0=-3, 01->1=-1, 10->2=+1, 11->3=+3`)!
-        let lut: [u32; 4] = if bl.symm_2bit { [0, 1, 2, 3] } else { [1, 2, 0, 1] };
+        let is_group128 = !bl.group_scales_f16.is_empty();
+        let lut: [u32; 4] = if bl.symm_2bit || is_group128 { [0, 1, 2, 3] } else { [1, 2, 0, 1] };
 
         for r in 0..bl.out_dim {
             let src = &bl.packed[r * bl.row_stride_bytes..(r + 1) * bl.row_stride_bytes];
             for wi in 0..row_u32 {
-                // Pack 16 weights `wi*16 .. wi*16+16` into byte-striped `u32`:
-                //   weight `k` (0..16) -> byte `(k & 3)`, bit offset `(k >> 2) * 2`!
                 let mut word = 0u32;
                 let base_b = wi * 4;
                 for grp in 0..4usize {
@@ -107,13 +139,15 @@ pub mod gpu_impl {
             }
         }
 
-        let per_row_gamma = !bl.gamma_per_row.is_empty();
-        let gamma_off = if per_row_gamma {
+        let (gamma_off, lut_off, row_gs_words, per_row_gamma) = if is_group128 {
+            let (go, lo, rgw) = append_group128_meta(bl, w_meta_f32);
+            (go, lo, rgw, true)
+        } else if !bl.gamma_per_row.is_empty() {
             let off = w_meta_f32.len() as u32;
             w_meta_f32.extend_from_slice(&bl.gamma_per_row);
-            off
+            (off, 0, 0, true)
         } else {
-            0
+            (0, 0, 0, false)
         };
         let bias_off = if !bl.bias.is_empty() {
             let off = w_meta_f32.len() as u32;
@@ -123,26 +157,39 @@ pub mod gpu_impl {
             0xFFFF_FFFFu32
         };
 
-        (w_off, gamma_off, bias_off, row_u32 as u32, per_row_gamma)
+        PackedLin {
+            w_off,
+            gamma_off,
+            bias_off,
+            lut_off,
+            row_words: row_u32 as u32,
+            row_gs_words,
+            out_dim: bl.out_dim as u32,
+            per_row_gamma,
+            is_group128,
+            scalar_gamma: bl.gamma,
+            exp_w_stride: 0,
+            exp_g_stride: 0,
+        }
     }
 
     /// Packs a contiguous group of `BitLinear` projections sharing the same `in_dim` (e.g. `Q+K+V`
-    /// or Dense SwiGLU `Gate+Up`) into ONE fused matrix so the GPU computes all of them in a single
-    /// dispatch with zero inter-dispatch pipeline barriers!
+    /// or Dense SwiGLU `Gate+Up`) into ONE fused matrix (works for 1.58-bit, 2.0-bit, AND Group-128 LUT!).
     fn append_bitlinear_group_packed(
         group: &[&BitLinear],
         w_packed_u32: &mut Vec<u32>,
         w_meta_f32: &mut Vec<f32>,
-    ) -> (u32, u32, u32, u32, u32) {
+    ) -> PackedLin {
         let w_off = w_packed_u32.len() as u32;
         let in_dim = group[0].in_dim;
         let row_u32 = in_dim.div_ceil(16);
         let total_out: usize = group.iter().map(|b| b.out_dim).sum();
+        let is_group128 = !group[0].group_scales_f16.is_empty();
         w_packed_u32.reserve(total_out * row_u32);
 
         for bl in group {
             debug_assert_eq!(bl.in_dim, in_dim);
-            let lut: [u32; 4] = if bl.symm_2bit { [0, 1, 2, 3] } else { [1, 2, 0, 1] };
+            let lut: [u32; 4] = if bl.symm_2bit || is_group128 { [0, 1, 2, 3] } else { [1, 2, 0, 1] };
             for r in 0..bl.out_dim {
                 let src = &bl.packed[r * bl.row_stride_bytes..(r + 1) * bl.row_stride_bytes];
                 for wi in 0..row_u32 {
@@ -162,20 +209,44 @@ pub mod gpu_impl {
             }
         }
 
-        // Always store contiguous per-row gamma across the fused group
-        let gamma_off = w_meta_f32.len() as u32;
-        w_meta_f32.reserve(total_out);
-        for bl in group {
-            if !bl.gamma_per_row.is_empty() {
-                w_meta_f32.extend_from_slice(&bl.gamma_per_row);
-            } else {
-                for _ in 0..bl.out_dim {
-                    w_meta_f32.push(bl.gamma);
+        let (gamma_off, lut_off, row_gs_words) = if is_group128 {
+            let n_groups = in_dim.div_ceil(128);
+            let rgw = n_groups.div_ceil(2);
+            let gs_off = w_meta_f32.len() as u32;
+            w_meta_f32.reserve(total_out * rgw + total_out);
+            for bl in group {
+                for r in 0..bl.out_dim {
+                    let row = &bl.group_scales_f16[r * n_groups..(r + 1) * n_groups];
+                    for wi in 0..rgw {
+                        let lo = row[wi * 2] as u32;
+                        let hi = row.get(wi * 2 + 1).copied().unwrap_or(0) as u32;
+                        w_meta_f32.push(f32::from_bits(lo | (hi << 16)));
+                    }
                 }
             }
-        }
+            let loff = w_meta_f32.len() as u32;
+            for bl in group {
+                let lw = f32::from_bits((bl.lut_pair[0] as u32) | ((bl.lut_pair[1] as u32) << 8));
+                for _ in 0..bl.out_dim {
+                    w_meta_f32.push(lw);
+                }
+            }
+            (gs_off, loff, rgw as u32)
+        } else {
+            let goff = w_meta_f32.len() as u32;
+            w_meta_f32.reserve(total_out);
+            for bl in group {
+                if !bl.gamma_per_row.is_empty() {
+                    w_meta_f32.extend_from_slice(&bl.gamma_per_row);
+                } else {
+                    for _ in 0..bl.out_dim {
+                        w_meta_f32.push(bl.gamma);
+                    }
+                }
+            }
+            (goff, 0, 0)
+        };
 
-        // Store contiguous bias if ANY projection in the group has bias
         let any_bias = group.iter().any(|b| !b.bias.is_empty());
         let bias_off = if any_bias {
             let off = w_meta_f32.len() as u32;
@@ -194,7 +265,105 @@ pub mod gpu_impl {
             0xFFFF_FFFFu32
         };
 
-        (w_off, gamma_off, bias_off, row_u32 as u32, total_out as u32)
+        PackedLin {
+            w_off,
+            gamma_off,
+            bias_off,
+            lut_off,
+            row_words: row_u32 as u32,
+            row_gs_words,
+            out_dim: total_out as u32,
+            per_row_gamma: true,
+            is_group128,
+            scalar_gamma: 1.0,
+            exp_w_stride: 0,
+            exp_g_stride: 0,
+        }
+    }
+
+    /// Packs a slice of Sparse MoE experts contiguously so dynamic expert index `e` uses simple stride!
+    fn append_moe_experts_packed<'a>(
+        experts: impl Iterator<Item = &'a BitLinear>,
+        w_packed_u32: &mut Vec<u32>,
+        w_meta_f32: &mut Vec<f32>,
+    ) -> PackedLin {
+        let list: Vec<&BitLinear> = experts.collect();
+        let first = list[0];
+        let is_group128 = !first.group_scales_f16.is_empty();
+        let in_dim = first.in_dim;
+        let out_dim = first.out_dim;
+        let row_u32 = in_dim.div_ceil(16);
+        let w_off = w_packed_u32.len() as u32;
+        let exp_w_stride = (out_dim * row_u32) as u32;
+        w_packed_u32.reserve(list.len() * out_dim * row_u32);
+
+        for bl in &list {
+            let lut: [u32; 4] = if bl.symm_2bit || is_group128 { [0, 1, 2, 3] } else { [1, 2, 0, 1] };
+            for r in 0..bl.out_dim {
+                let src = &bl.packed[r * bl.row_stride_bytes..(r + 1) * bl.row_stride_bytes];
+                for wi in 0..row_u32 {
+                    let mut word = 0u32;
+                    let base_b = wi * 4;
+                    for grp in 0..4usize {
+                        let byte = src.get(base_b + grp).copied().unwrap_or(0);
+                        let c0 = lut[(byte & 3) as usize];
+                        let c1 = lut[((byte >> 2) & 3) as usize];
+                        let c2 = lut[((byte >> 4) & 3) as usize];
+                        let c3 = lut[((byte >> 6) & 3) as usize];
+                        let sh = (grp * 2) as u32;
+                        word |= (c0 << sh) | (c1 << (8 + sh)) | (c2 << (16 + sh)) | (c3 << (24 + sh));
+                    }
+                    w_packed_u32.push(word);
+                }
+            }
+        }
+
+        let (gamma_off, lut_off, row_gs_words, exp_g_stride, per_row_gamma) = if is_group128 {
+            let n_groups = in_dim.div_ceil(128);
+            let rgw = n_groups.div_ceil(2);
+            let gs_off = w_meta_f32.len() as u32;
+            for bl in &list {
+                for r in 0..bl.out_dim {
+                    let row = &bl.group_scales_f16[r * n_groups..(r + 1) * n_groups];
+                    for wi in 0..rgw {
+                        let lo = row[wi * 2] as u32;
+                        let hi = row.get(wi * 2 + 1).copied().unwrap_or(0) as u32;
+                        w_meta_f32.push(f32::from_bits(lo | (hi << 16)));
+                    }
+                }
+            }
+            let loff = w_meta_f32.len() as u32;
+            for bl in &list {
+                let lw = f32::from_bits((bl.lut_pair[0] as u32) | ((bl.lut_pair[1] as u32) << 8));
+                for _ in 0..bl.out_dim {
+                    w_meta_f32.push(lw);
+                }
+            }
+            (gs_off, loff, rgw as u32, (out_dim * rgw) as u32, true)
+        } else if !first.gamma_per_row.is_empty() {
+            let goff = w_meta_f32.len() as u32;
+            for bl in &list {
+                w_meta_f32.extend_from_slice(&bl.gamma_per_row);
+            }
+            (goff, 0, 0, out_dim as u32, true)
+        } else {
+            (0, 0, 0, 0, false)
+        };
+
+        PackedLin {
+            w_off,
+            gamma_off,
+            bias_off: 0xFFFF_FFFF,
+            lut_off,
+            row_words: row_u32 as u32,
+            row_gs_words,
+            out_dim: out_dim as u32,
+            per_row_gamma,
+            is_group128,
+            scalar_gamma: first.gamma,
+            exp_w_stride,
+            exp_g_stride,
+        }
     }
 
     /// Packs an INT8 `[rows, cols]` table into `u32` words (`4 i8 / u32`, `row_words = ceil(cols / 4)`).
@@ -220,6 +389,7 @@ pub mod gpu_impl {
         RmsNormQuant,
         QuantI8,
         TernaryGemv,
+        Group128LutGemv,
         QkNormRopeKv,
         GqaAttn,
         FfnActQuant,
@@ -250,6 +420,7 @@ pub mod gpu_impl {
         pipe_rms_quant: wgpu::ComputePipeline,
         pipe_quant_i8: wgpu::ComputePipeline,
         pipe_gemv: wgpu::ComputePipeline,
+        pipe_group128_gemv: wgpu::ComputePipeline,
         pipe_qk_rope: wgpu::ComputePipeline,
         pipe_gqa: wgpu::ComputePipeline,
         pipe_ffn_act: wgpu::ComputePipeline,
@@ -344,6 +515,29 @@ pub mod gpu_impl {
                         + "// __SG_REDUCE_END__".len();
                     out.replace_range(s..e, "let total = subgroupAdd(acc);");
                 }
+                // Replace inner 5 butterfly stages (h=1,2,4,8,16) of Block-128 FWHT with
+                // register-only `subgroupShuffleXor` (cuts workgroupBarriers by 3x!).
+                let sg_fwht_body = "\
+            var fw = sh_f32[lid];\n\
+            for (var h = 1u; h < 32u; h <<= 1u) {\n\
+                let o = subgroupShuffleXor(fw, h);\n\
+                fw = select(fw + o, o - fw, (lid & h) != 0u);\n\
+            }\n\
+            sh_f32[lid] = fw;\n\
+            workgroupBarrier();\n\
+            for (var h = 32u; h < 128u; h <<= 1u) {\n\
+                let a = sh_f32[lid];\n\
+                let b = sh_f32[lid ^ h];\n\
+                workgroupBarrier();\n\
+                sh_f32[lid] = select(a + b, b - a, (lid & h) != 0u);\n\
+                workgroupBarrier();\n\
+            }";
+                while let Some(s) = out.find("// __SG_FWHT_128__") {
+                    let e = out[s..].find("// __SG_FWHT_END__").expect("matching SG_FWHT_END")
+                        + s
+                        + "// __SG_FWHT_END__".len();
+                    out.replace_range(s..e, sg_fwht_body);
+                }
                 out
             } else {
                 raw_wgsl.to_string()
@@ -419,6 +613,7 @@ pub mod gpu_impl {
             let pipe_rms_quant = mk_pipe("rms_norm_quant_i8");
             let pipe_quant_i8 = mk_pipe("quant_i8_vec");
             let pipe_gemv = mk_pipe("ternary_gemv_w158a8");
+            let pipe_group128_gemv = mk_pipe("group128_lut_gemv");
             let pipe_qk_rope = mk_pipe("qk_norm_rope_kv_write");
             let pipe_gqa = mk_pipe("gqa_attn");
             let pipe_ffn_act = mk_pipe("ffn_act_quant_i8");
@@ -438,7 +633,9 @@ pub mod gpu_impl {
             let off_hfinal: u32 = off_up + f as u32;
             let off_xscale: u32 = off_hfinal + d as u32;
             let off_topw: u32 = off_xscale + 4;
-            let act_total_f32 = (off_topw as usize + top_k.max(4) + 16).max(64);
+            let off_rot: u32 = off_topw + top_k.max(4) as u32 + 4;
+            let max_rot_dim = d.max(q_d).max(f);
+            let act_total_f32 = (off_rot as usize + max_rot_dim + 16).max(64);
 
             let xq_vec4s = d.max(q_d).max(f).div_ceil(64) * 4 + 4;
 
@@ -571,16 +768,16 @@ pub mod gpu_impl {
             // Layer weight buffers (indices 0..n_layers)
             struct LayerOffsets {
                 n1_off: u32,
-                wqkv: (u32, u32, u32, u32, u32), // fused Q+K+V: (w_off, g_off, b_off, row_words, total_out)
-                wo: (u32, u32, u32, u32, bool, f32),
+                wqkv: PackedLin,
+                wo: PackedLin,
                 q_norm_off: u32,
                 k_norm_off: u32,
                 n2_off: u32,
                 router_off: u32,
-                fused_gate_up: Option<(u32, u32, u32, u32, u32)>, // Dense SwiGLU fused Gate+Up!
-                gate_base: Option<(u32, u32, u32, bool, f32, u32, u32)>,
-                up_base: (u32, u32, u32, bool, f32, u32, u32),
-                down_base: (u32, u32, u32, bool, f32, u32, u32),
+                fused_gate_up: Option<PackedLin>,
+                gate_base: Option<PackedLin>,
+                up_base: PackedLin,
+                down_base: PackedLin,
             }
             let mut layer_offs: Vec<LayerOffsets> = Vec::with_capacity(n_layers);
 
@@ -593,7 +790,7 @@ pub mod gpu_impl {
 
                 // Fuse Q + K + V into ONE contiguous projection (eliminates 2 full GPU pipeline drains/layer!)
                 let wqkv = append_bitlinear_group_packed(&[&blk.w_q, &blk.w_k, &blk.w_v], &mut wp, &mut wm);
-                let (wo_w, wo_g, wo_b, wo_rw, wo_pr) = append_bitlinear_packed(&blk.w_o, &mut wp, &mut wm);
+                let wo = append_bitlinear_packed(&blk.w_o, &mut wp, &mut wm);
 
                 let q_norm_off = if let Some(ref qn) = blk.q_norm {
                     let off = wm.len() as u32;
@@ -621,7 +818,6 @@ pub mod gpu_impl {
                     0xFFFF_FFFFu32
                 };
 
-                // Dense SwiGLU: fuse Gate + Up into ONE contiguous 2*ffn projection!
                 let use_swiglu = cfg.use_swiglu && !blk.gate_experts.is_empty();
                 let (fused_gate_up, gate_base, up_base) = if n_exp == 1 && use_swiglu {
                     let fgu = append_bitlinear_group_packed(
@@ -629,68 +825,17 @@ pub mod gpu_impl {
                         &mut wp,
                         &mut wm,
                     );
-                    (Some(fgu), None, (0, 0, 0, false, 1.0, 0, 0))
+                    (Some(fgu), None, PackedLin::default())
                 } else {
                     let gb = if use_swiglu {
-                        let w0 = wp.len() as u32;
-                        let g0 = wm.len() as u32;
-                        let mut w_stride = 0u32;
-                        let mut g_stride = 0u32;
-                        let mut rw_g = 0u32;
-                        let mut pr_g = false;
-                        for (ei, ge) in blk.gate_experts.iter().enumerate() {
-                            let sw = wp.len() as u32;
-                            let sg = wm.len() as u32;
-                            let (_, _, _, rw, pr) = append_bitlinear_packed(ge, &mut wp, &mut wm);
-                            if ei == 0 {
-                                w_stride = wp.len() as u32 - sw;
-                                g_stride = wm.len() as u32 - sg;
-                                rw_g = rw;
-                                pr_g = pr;
-                            }
-                        }
-                        Some((w0, g0, rw_g, pr_g, blk.gate_experts[0].gamma, w_stride, g_stride))
+                        Some(append_moe_experts_packed(blk.gate_experts.iter(), &mut wp, &mut wm))
                     } else {
                         None
                     };
-
-                    let up_w0 = wp.len() as u32;
-                    let up_g0 = wm.len() as u32;
-                    let mut up_ws = 0u32;
-                    let mut up_gs = 0u32;
-                    let mut up_rw = 0u32;
-                    let mut up_pr = false;
-                    for (ei, (wu, _)) in blk.experts.iter().enumerate() {
-                        let sw = wp.len() as u32;
-                        let sg = wm.len() as u32;
-                        let (_, _, _, rw, pr) = append_bitlinear_packed(wu, &mut wp, &mut wm);
-                        if ei == 0 {
-                            up_ws = wp.len() as u32 - sw;
-                            up_gs = wm.len() as u32 - sg;
-                            up_rw = rw;
-                            up_pr = pr;
-                        }
-                    }
-                    (None, gb, (up_w0, up_g0, up_rw, up_pr, blk.experts[0].0.gamma, up_ws, up_gs))
+                    let ub = append_moe_experts_packed(blk.experts.iter().map(|(u, _)| u), &mut wp, &mut wm);
+                    (None, gb, ub)
                 };
-
-                let dn_w0 = wp.len() as u32;
-                let dn_g0 = wm.len() as u32;
-                let mut dn_ws = 0u32;
-                let mut dn_gs = 0u32;
-                let mut dn_rw = 0u32;
-                let mut dn_pr = false;
-                for (ei, (_, wd)) in blk.experts.iter().enumerate() {
-                    let sw = wp.len() as u32;
-                    let sg = wm.len() as u32;
-                    let (_, _, _, rw, pr) = append_bitlinear_packed(wd, &mut wp, &mut wm);
-                    if ei == 0 {
-                        dn_ws = wp.len() as u32 - sw;
-                        dn_gs = wm.len() as u32 - sg;
-                        dn_rw = rw;
-                        dn_pr = pr;
-                    }
-                }
+                let down_base = append_moe_experts_packed(blk.experts.iter().map(|(_, d)| d), &mut wp, &mut wm);
 
                 let wp_buf = mk_buf_init(
                     &format!("L{l_idx}_w_packed"),
@@ -717,7 +862,7 @@ pub mod gpu_impl {
                 layer_offs.push(LayerOffsets {
                     n1_off,
                     wqkv,
-                    wo: (wo_w, wo_g, wo_b, wo_rw, wo_pr, blk.w_o.gamma),
+                    wo,
                     q_norm_off,
                     k_norm_off,
                     n2_off,
@@ -725,7 +870,7 @@ pub mod gpu_impl {
                     fused_gate_up,
                     gate_base,
                     up_base,
-                    down_base: (dn_w0, dn_g0, dn_rw, dn_pr, blk.experts[0].1.gamma, dn_ws, dn_gs),
+                    down_base,
                 });
             }
 
@@ -798,9 +943,75 @@ pub mod gpu_impl {
             let inv_sqrt_hd = 1.0f32 / (hd as f32).sqrt();
             let use_swiglu_flag = if cfg.use_swiglu { 4u32 } else { 0u32 };
             let symm2_flag = if cfg.use_symm_2bit { 128u32 } else { 0u32 };
+            let fwht_flag = if cfg.use_hadamard_128 { 256u32 } else { 0u32 };
+
+            let build_gemv = |pl: PackedLin, in_d: usize, out_off: u32, in_off: u32, add_res: bool, moe_slot: Option<(u32, bool)>| -> (OpKind, DispatchParams, u32) {
+                let mut fl = if add_res { 1u32 } else { 0u32 };
+                let mut aux1 = pl.row_gs_words;
+                if let Some((k_slot, use_scale)) = moe_slot {
+                    fl |= 8;
+                    if use_scale {
+                        fl |= 64;
+                    }
+                    aux1 = if pl.is_group128 {
+                        pl.row_gs_words | (k_slot << 16)
+                    } else {
+                        k_slot
+                    };
+                }
+                if pl.is_group128 {
+                    (
+                        OpKind::Group128LutGemv,
+                        DispatchParams {
+                            out_dim: pl.out_dim,
+                            in_dim: in_d as u32,
+                            w_off: pl.w_off,
+                            gamma_off: pl.gamma_off,
+                            bias_off: pl.bias_off,
+                            in_off,
+                            in2_off: off_xscale,
+                            out_off,
+                            aux0: pl.lut_off,
+                            aux1,
+                            aux2: pl.exp_w_stride,
+                            aux3: pl.exp_g_stride,
+                            flags: fl,
+                            row_words: pl.row_words,
+                            ..Default::default()
+                        },
+                        pl.out_dim.div_ceil(16),
+                    )
+                } else {
+                    if pl.per_row_gamma {
+                        fl |= 2;
+                    }
+                    fl |= symm2_flag;
+                    (
+                        OpKind::TernaryGemv,
+                        DispatchParams {
+                            out_dim: pl.out_dim,
+                            in_dim: in_d as u32,
+                            w_off: pl.w_off,
+                            gamma_off: pl.gamma_off,
+                            bias_off: pl.bias_off,
+                            in_off,
+                            in2_off: off_xscale,
+                            out_off,
+                            aux1,
+                            aux2: pl.exp_w_stride,
+                            aux3: pl.exp_g_stride,
+                            f0: pl.scalar_gamma,
+                            flags: fl,
+                            row_words: pl.row_words,
+                            ..Default::default()
+                        },
+                        pl.out_dim.div_ceil(16),
+                    )
+                }
+            };
 
             for (l_idx, lo) in layer_offs.iter().enumerate() {
-                // 1. Pre-Attn RMSNorm + Quant INT8
+                // 1. Pre-Attn RMSNorm + optional Block-128 FWHT + Quant INT8
                 push_op(
                     OpKind::RmsNormQuant,
                     l_idx,
@@ -810,34 +1021,19 @@ pub mod gpu_impl {
                         in_off: off_x,
                         in2_off: off_xscale,
                         out_off: off_n1,
+                        aux0: off_rot,
                         f0: cfg.rms_norm_eps,
+                        flags: fwht_flag,
                         ..Default::default()
                     },
                     1,
                 );
 
                 // 2. Fused Q + K + V 2-bit GEMV (1 single dispatch into contiguous [off_q, off_k, off_v]!)
-                let (qkv_w, qkv_g, qkv_b, qkv_rw, qkv_out) = lo.wqkv;
-                push_op(
-                    OpKind::TernaryGemv,
-                    l_idx,
-                    DispatchParams {
-                        out_dim: qkv_out,
-                        in_dim: d as u32,
-                        w_off: qkv_w,
-                        gamma_off: qkv_g,
-                        bias_off: qkv_b,
-                        in2_off: off_xscale,
-                        out_off: off_q,
-                        f0: 1.0,
-                        flags: 2 | symm2_flag, // always per-row gamma (+ optional 2.0-bit ParetoQ)
-                        row_words: qkv_rw,
-                        ..Default::default()
-                    },
-                    qkv_out.div_ceil(16),
-                );
+                let (k, dp, wg) = build_gemv(lo.wqkv, d, off_q, 0, false, None);
+                push_op(k, l_idx, dp, wg);
 
-                // 3. Fused QK-RMSNorm + Interleaved RoPE + FP16 KV-Cache Write
+                // 3. Fused QK-RMSNorm + Interleaved RoPE + FP32 KV-Cache Write
                 push_op(
                     OpKind::QkNormRopeKv,
                     l_idx,
@@ -878,7 +1074,7 @@ pub mod gpu_impl {
                     nh as u32,
                 );
 
-                // 5. Quantize attn_out -> xq_buf + O-proj (+ residual into x!)
+                // 5. Quantize attn_out (+ optional Block-128 FWHT) -> xq_buf + O-proj (+ residual into x!)
                 push_op(
                     OpKind::QuantI8,
                     l_idx,
@@ -886,31 +1082,16 @@ pub mod gpu_impl {
                         in_dim: q_d as u32,
                         in_off: off_attn,
                         in2_off: off_xscale,
+                        aux0: off_rot,
+                        flags: fwht_flag,
                         ..Default::default()
                     },
                     1,
                 );
-                let (ow, og, ob, orw, opr, osg) = lo.wo;
-                push_op(
-                    OpKind::TernaryGemv,
-                    l_idx,
-                    DispatchParams {
-                        out_dim: d as u32,
-                        in_dim: q_d as u32,
-                        w_off: ow,
-                        gamma_off: og,
-                        bias_off: ob,
-                        in2_off: off_xscale,
-                        out_off: off_x,
-                        f0: osg,
-                        flags: 1 | symm2_flag | if opr { 2 } else { 0 }, // add_residual = 1!
-                        row_words: orw,
-                        ..Default::default()
-                    },
-                    (d as u32).div_ceil(16),
-                );
+                let (k, dp, wg) = build_gemv(lo.wo, q_d, off_x, 0, true, None);
+                push_op(k, l_idx, dp, wg);
 
-                // 6. Pre-FFN RMSNorm + Quant INT8 (normalized `n2` stored in `off_n1`)
+                // 6. Pre-FFN RMSNorm + optional Block-128 FWHT + Quant INT8 (unrotated `n2` stays in `off_n1`!)
                 push_op(
                     OpKind::RmsNormQuant,
                     l_idx,
@@ -920,7 +1101,9 @@ pub mod gpu_impl {
                         in_off: off_x,
                         in2_off: off_xscale,
                         out_off: off_n1,
+                        aux0: off_rot,
                         f0: cfg.rms_norm_eps,
+                        flags: fwht_flag,
                         ..Default::default()
                     },
                     1,
@@ -928,46 +1111,12 @@ pub mod gpu_impl {
 
                 // 7. Dense or Sparse MoE FFN
                 if n_exp == 1 {
-                    if let Some((fgu_w, fgu_g, fgu_b, fgu_rw, fgu_out)) = lo.fused_gate_up {
-                        // Fused Gate + Up in ONE single dispatch into contiguous [off_gate, off_up]!
-                        push_op(
-                            OpKind::TernaryGemv,
-                            l_idx,
-                            DispatchParams {
-                                out_dim: fgu_out,
-                                in_dim: d as u32,
-                                w_off: fgu_w,
-                                gamma_off: fgu_g,
-                                bias_off: fgu_b,
-                                in2_off: off_xscale,
-                                out_off: off_gate,
-                                f0: 1.0,
-                                flags: 2 | symm2_flag,
-                                row_words: fgu_rw,
-                                ..Default::default()
-                            },
-                            fgu_out.div_ceil(16),
-                        );
+                    if let Some(fgu) = lo.fused_gate_up {
+                        let (k, dp, wg) = build_gemv(fgu, d, off_gate, 0, false, None);
+                        push_op(k, l_idx, dp, wg);
                     } else {
-                        let (uw, ug, urw, upr, usg, _, _) = lo.up_base;
-                        push_op(
-                            OpKind::TernaryGemv,
-                            l_idx,
-                            DispatchParams {
-                                out_dim: f as u32,
-                                in_dim: d as u32,
-                                w_off: uw,
-                                gamma_off: ug,
-                                bias_off: 0xFFFF_FFFF,
-                                in2_off: off_xscale,
-                                out_off: off_up,
-                                f0: usg,
-                                flags: symm2_flag | if upr { 2 } else { 0 },
-                                row_words: urw,
-                                ..Default::default()
-                            },
-                            (f as u32).div_ceil(16),
-                        );
+                        let (k, dp, wg) = build_gemv(lo.up_base, d, off_up, 0, false, None);
+                        push_op(k, l_idx, dp, wg);
                     }
                     push_op(
                         OpKind::FfnActQuant,
@@ -977,32 +1126,16 @@ pub mod gpu_impl {
                             in_off: off_gate,
                             in2_off: off_up,
                             out_off: off_xscale,
-                            flags: use_swiglu_flag,
+                            aux0: off_rot,
+                            flags: use_swiglu_flag | fwht_flag,
                             ..Default::default()
                         },
                         1,
                     );
-                    let (dw, dg, drw, dpr, dsg, _, _) = lo.down_base;
-                    push_op(
-                        OpKind::TernaryGemv,
-                        l_idx,
-                        DispatchParams {
-                            out_dim: d as u32,
-                            in_dim: f as u32,
-                            w_off: dw,
-                            gamma_off: dg,
-                            bias_off: 0xFFFF_FFFF,
-                            in2_off: off_xscale,
-                            out_off: off_x,
-                            f0: dsg,
-                            flags: 1 | symm2_flag | if dpr { 2 } else { 0 }, // add_residual = 1!
-                            row_words: drw,
-                            ..Default::default()
-                        },
-                        (d as u32).div_ceil(16),
-                    );
+                    let (k, dp, wg) = build_gemv(lo.down_base, f, off_x, 0, true, None);
+                    push_op(k, l_idx, dp, wg);
                 } else {
-                    // Sparse MoE Router Top-K
+                    // Sparse MoE Router Top-K reads unrotated `off_n1`!
                     push_op(
                         OpKind::MoeRouter,
                         l_idx,
@@ -1019,7 +1152,6 @@ pub mod gpu_impl {
                     );
                     for k_i in 0..top_k {
                         if k_i > 0 {
-                            // Re-quantize `n2` into `xq_buf` because previous expert's FfnActQuant overwrote it
                             push_op(
                                 OpKind::QuantI8,
                                 l_idx,
@@ -1027,56 +1159,19 @@ pub mod gpu_impl {
                                     in_dim: d as u32,
                                     in_off: off_n1,
                                     in2_off: off_xscale,
+                                    aux0: off_rot,
+                                    flags: fwht_flag,
                                     ..Default::default()
                                 },
                                 1,
                             );
                         }
-                        if let Some((gw, gg, grw, gpr, gsg, gws, ggs)) = lo.gate_base {
-                            push_op(
-                                OpKind::TernaryGemv,
-                                l_idx,
-                                DispatchParams {
-                                    out_dim: f as u32,
-                                    in_dim: d as u32,
-                                    w_off: gw,
-                                    gamma_off: gg,
-                                    bias_off: 0xFFFF_FFFF,
-                                    in2_off: off_xscale,
-                                    out_off: off_gate,
-                                    aux1: k_i as u32,
-                                    aux2: gws,
-                                    aux3: ggs,
-                                    f0: gsg,
-                                    flags: 8 | symm2_flag | if gpr { 2 } else { 0 },
-                                    row_words: grw,
-                                    ..Default::default()
-                                },
-                                (f as u32).div_ceil(16),
-                            );
+                        if let Some(gb) = lo.gate_base {
+                            let (k, dp, wg) = build_gemv(gb, d, off_gate, 0, false, Some((k_i as u32, false)));
+                            push_op(k, l_idx, dp, wg);
                         }
-                        let (uw, ug, urw, upr, usg, uws, ugs) = lo.up_base;
-                        push_op(
-                            OpKind::TernaryGemv,
-                            l_idx,
-                            DispatchParams {
-                                out_dim: f as u32,
-                                in_dim: d as u32,
-                                w_off: uw,
-                                gamma_off: ug,
-                                bias_off: 0xFFFF_FFFF,
-                                in2_off: off_xscale,
-                                out_off: off_up,
-                                aux1: k_i as u32,
-                                aux2: uws,
-                                aux3: ugs,
-                                f0: usg,
-                                flags: 8 | symm2_flag | if upr { 2 } else { 0 },
-                                row_words: urw,
-                                ..Default::default()
-                            },
-                            (f as u32).div_ceil(16),
-                        );
+                        let (k, dp, wg) = build_gemv(lo.up_base, d, off_up, 0, false, Some((k_i as u32, false)));
+                        push_op(k, l_idx, dp, wg);
                         push_op(
                             OpKind::FfnActQuant,
                             l_idx,
@@ -1085,34 +1180,14 @@ pub mod gpu_impl {
                                 in_off: off_gate,
                                 in2_off: off_up,
                                 out_off: off_xscale,
-                                flags: use_swiglu_flag,
+                                aux0: off_rot,
+                                flags: use_swiglu_flag | fwht_flag,
                                 ..Default::default()
                             },
                             1,
                         );
-                        let (dw, dg, drw, dpr, dsg, dws, dgs) = lo.down_base;
-                        push_op(
-                            OpKind::TernaryGemv,
-                            l_idx,
-                            DispatchParams {
-                                out_dim: d as u32,
-                                in_dim: f as u32,
-                                w_off: dw,
-                                gamma_off: dg,
-                                bias_off: 0xFFFF_FFFF,
-                                in_off: off_topw,
-                                in2_off: off_xscale,
-                                out_off: off_x,
-                                aux1: k_i as u32,
-                                aux2: dws,
-                                aux3: dgs,
-                                f0: dsg,
-                                flags: 1 | 8 | 64 | symm2_flag | if dpr { 2 } else { 0 }, // residual + moe + expert_scale!
-                                row_words: drw,
-                                ..Default::default()
-                            },
-                            (d as u32).div_ceil(16),
-                        );
+                        let (k, dp, wg) = build_gemv(lo.down_base, f, off_x, off_topw, true, Some((k_i as u32, true)));
+                        push_op(k, l_idx, dp, wg);
                     }
                 }
             }
@@ -1208,6 +1283,7 @@ pub mod gpu_impl {
                 pipe_rms_quant,
                 pipe_quant_i8,
                 pipe_gemv,
+                pipe_group128_gemv,
                 pipe_qk_rope,
                 pipe_gqa,
                 pipe_ffn_act,
@@ -1242,6 +1318,7 @@ pub mod gpu_impl {
                         OpKind::RmsNormQuant => &self.pipe_rms_quant,
                         OpKind::QuantI8 => &self.pipe_quant_i8,
                         OpKind::TernaryGemv => &self.pipe_gemv,
+                        OpKind::Group128LutGemv => &self.pipe_group128_gemv,
                         OpKind::QkNormRopeKv => &self.pipe_qk_rope,
                         OpKind::GqaAttn => &self.pipe_gqa,
                         OpKind::FfnActQuant => &self.pipe_ffn_act,
@@ -1708,6 +1785,29 @@ mod tests {
         };
         let m_paretoq2 = BitNetV7::new_inference_random(cfg_paretoq2, BpeTokenizer::byte_level());
         assert_cpu_gpu_parity(&m_paretoq2, "Qwen3-ParetoQ-2bit", 3e-2);
+
+        // 5. Combo Vang: Block-128 FWHT + Group-128 FP16 Scale + Non-Uniform 4-Level LUT `[-30, -9, +9, +30]`
+        let cfg_combo = BitNetConfig {
+            vocab_size: 257,
+            d_model: 256,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim_override: 64,
+            ffn_dim: 384, // 3 * 128 -> multi-block FWHT + multi-group-128!
+            num_experts: 1,
+            top_k: 1,
+            max_seq_len: 64,
+            use_swiglu: true,
+            has_qk_norm: true,
+            use_symm_2bit: true,
+            use_group128_lut: true,
+            use_hadamard_128: true,
+            seed: 2028,
+            ..Default::default()
+        };
+        let m_combo = BitNetV7::new_inference_random(cfg_combo, BpeTokenizer::byte_level());
+        assert_cpu_gpu_parity(&m_combo, "Qwen3-ComboVang-FWHT128-Group128-LUT", 3e-2);
     }
 }
 

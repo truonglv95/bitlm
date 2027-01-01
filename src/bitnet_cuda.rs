@@ -28,6 +28,8 @@ pub mod cuda_v7_impl {
             emb_is_f32: i32,
             untied_head: i32,
             symm_2bit: i32,
+            group128_lut: i32,
+            hadamard_128: i32,
             emb_q: *const i8,
             emb_scale_or_f32: *const f32,
             head_q_packed: *const i32,
@@ -57,6 +59,19 @@ pub mod cuda_v7_impl {
             out_vram_bytes: *mut u64,
         ) -> i32;
 
+        fn bitnet_v7_cuda_upload_layer_group128(
+            handle: *mut c_void,
+            l_idx: u32,
+            wq_gs: *const u16, wq_lut: u32, wq_ng: u32,
+            wk_gs: *const u16, wk_lut: u32, wk_ng: u32,
+            wv_gs: *const u16, wv_lut: u32, wv_ng: u32,
+            wo_gs: *const u16, wo_lut: u32, wo_ng: u32,
+            gate_gs: *const u16, gate_luts: *const u32, gate_ng: u32, gate_gs_stride: usize,
+            up_gs: *const u16, up_luts: *const u32, up_ng: u32, up_gs_stride: usize,
+            dn_gs: *const u16, dn_luts: *const u32, dn_ng: u32, dn_gs_stride: usize,
+            out_vram_bytes: *mut u64,
+        ) -> i32;
+
         fn bitnet_v7_cuda_clear_kv(handle: *mut c_void);
         fn bitnet_v7_cuda_prefill_prefix(handle: *mut c_void, tokens: *const u32, n_tokens: u32);
         fn bitnet_v7_cuda_step_greedy(handle: *mut c_void, token_id: u32) -> u32;
@@ -64,10 +79,10 @@ pub mod cuda_v7_impl {
         fn bitnet_v7_cuda_destroy(handle: *mut c_void);
     }
 
-    /// Packs a `BitLinear` into `u32` words with row stride aligned to 4 `u32`s (`16 bytes = 64 weights`)
-    /// so CUDA kernels can issue 128-bit `uint4` vectorized loads (`LDG.128`) without bounds checks!
+    /// Packs a `BitLinear` into `u32` words aligned to 8 `u32`s (`32 bytes = 128 weights = 2 uint4`)
+    /// so CUDA kernels can issue 128-bit `uint4` loads for both 64-weight and Group-128 kernels!
     fn pack_bitlinear_cuda_u32(bl: &BitLinear) -> (Vec<u32>, u32) {
-        let row_u32 = bl.in_dim.div_ceil(64) * 4;
+        let row_u32 = bl.in_dim.div_ceil(128) * 8;
         let mut out = vec![0u32; bl.out_dim * row_u32];
         for r in 0..bl.out_dim {
             let src = &bl.packed[r * bl.row_stride_bytes..(r + 1) * bl.row_stride_bytes];
@@ -144,6 +159,8 @@ pub mod cuda_v7_impl {
                     if emb_is_f32 { 1 } else { 0 },
                     if untied_head { 1 } else { 0 },
                     if cfg.use_symm_2bit { 1 } else { 0 },
+                    if cfg.use_group128_lut { 1 } else { 0 },
+                    if cfg.use_hadamard_128 { 1 } else { 0 },
                     if emb_is_f32 { ptr::null() } else { model.emb_q.as_ptr() },
                     if emb_is_f32 { model.emb.as_ptr() } else { model.emb_scale.as_ptr() },
                     if head_q_packed.is_empty() { ptr::null() } else { head_q_packed.as_ptr() },
@@ -230,6 +247,61 @@ pub mod cuda_v7_impl {
                 if rc != 0 {
                     unsafe { bitnet_v7_cuda_destroy(handle); }
                     return Err(format!("CUDA upload failed at layer {l_idx} (rc={rc})"));
+                }
+
+                if cfg.use_group128_lut {
+                    let pack_lut = |bl: &BitLinear| -> u32 {
+                        let l = bl.lut_i8();
+                        (l[0] as u8 as u32)
+                            | ((l[1] as u8 as u32) << 8)
+                            | ((l[2] as u8 as u32) << 16)
+                            | ((l[3] as u8 as u32) << 24)
+                    };
+                    let mut g_gs: Vec<u16> = Vec::new();
+                    let mut g_luts: Vec<u32> = Vec::new();
+                    let (mut g_ng, mut g_stride) = (0u32, 0usize);
+                    if cfg.use_swiglu && !blk.gate_experts.is_empty() {
+                        g_ng = blk.gate_experts[0].in_dim.div_ceil(128) as u32;
+                        g_stride = blk.gate_experts[0].group_scales_f16.len();
+                        for ge in &blk.gate_experts {
+                            g_gs.extend_from_slice(&ge.group_scales_f16);
+                            g_luts.push(pack_lut(ge));
+                        }
+                    }
+                    let u_ng = blk.experts[0].0.in_dim.div_ceil(128) as u32;
+                    let u_stride = blk.experts[0].0.group_scales_f16.len();
+                    let d_ng = blk.experts[0].1.in_dim.div_ceil(128) as u32;
+                    let d_stride = blk.experts[0].1.group_scales_f16.len();
+                    let mut u_gs: Vec<u16> = Vec::new();
+                    let mut u_luts: Vec<u32> = Vec::new();
+                    let mut d_gs: Vec<u16> = Vec::new();
+                    let mut d_luts: Vec<u32> = Vec::new();
+                    for (wu, wd) in &blk.experts {
+                        u_gs.extend_from_slice(&wu.group_scales_f16);
+                        u_luts.push(pack_lut(wu));
+                        d_gs.extend_from_slice(&wd.group_scales_f16);
+                        d_luts.push(pack_lut(wd));
+                    }
+                    let rc2 = unsafe {
+                        bitnet_v7_cuda_upload_layer_group128(
+                            handle,
+                            l_idx as u32,
+                            blk.w_q.group_scales_f16.as_ptr(), pack_lut(&blk.w_q), blk.w_q.in_dim.div_ceil(128) as u32,
+                            blk.w_k.group_scales_f16.as_ptr(), pack_lut(&blk.w_k), blk.w_k.in_dim.div_ceil(128) as u32,
+                            blk.w_v.group_scales_f16.as_ptr(), pack_lut(&blk.w_v), blk.w_v.in_dim.div_ceil(128) as u32,
+                            blk.w_o.group_scales_f16.as_ptr(), pack_lut(&blk.w_o), blk.w_o.in_dim.div_ceil(128) as u32,
+                            if g_gs.is_empty() { ptr::null() } else { g_gs.as_ptr() },
+                            if g_luts.is_empty() { ptr::null() } else { g_luts.as_ptr() },
+                            g_ng, g_stride,
+                            u_gs.as_ptr(), u_luts.as_ptr(), u_ng, u_stride,
+                            d_gs.as_ptr(), d_luts.as_ptr(), d_ng, d_stride,
+                            &mut vram_bytes,
+                        )
+                    };
+                    if rc2 != 0 {
+                        unsafe { bitnet_v7_cuda_destroy(handle); }
+                        return Err(format!("CUDA group128 upload failed at layer {l_idx} (rc={rc2})"));
+                    }
                 }
             }
 

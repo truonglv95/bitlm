@@ -51,6 +51,15 @@ __device__ __forceinline__ int32_t decode_4x2bit_to_4xi8_symm2(uint32_t b) {
     return (w0 & 0xFF) | ((w1 & 0xFF) << 8) | ((w2 & 0xFF) << 16) | ((w3 & 0xFF) << 24);
 }
 
+// Branchless unpack of 1 byte (4 x 2-bit codes) via arbitrary 4-entry `int8_t` LUT packed in `lut_packed`.
+__device__ __forceinline__ int32_t decode_4x2bit_lut(uint32_t b, uint32_t lut_packed) {
+    uint32_t b0 = (lut_packed >> ((b & 3u) << 3u)) & 0xFFu;
+    uint32_t b1 = (lut_packed >> (((b >> 2u) & 3u) << 3u)) & 0xFFu;
+    uint32_t b2 = (lut_packed >> (((b >> 4u) & 3u) << 3u)) & 0xFFu;
+    uint32_t b3 = (lut_packed >> (((b >> 6u) & 3u) << 3u)) & 0xFFu;
+    return (int32_t)(b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u));
+}
+
 __device__ __forceinline__ int32_t warp_reduce_sum_i32(int32_t v) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -73,6 +82,175 @@ __device__ __forceinline__ float warp_reduce_max_f32(float v) {
         v = fmaxf(v, __shfl_down_sync(0xFFFFFFFFu, v, offset));
     }
     return v;
+}
+
+// Block-128 normalized FWHT (`H_128 / sqrt(128)`) on `src[0..n]` -> `dst[0..n]` + INT8 quantize!
+// Uses 256 threads processing 2 x 128-blocks per iteration in `__shared__ float sh_fwht[256]`.
+__global__ void k_fwht_block128_quant_i8(
+    const float* __restrict__ src,
+    float* __restrict__ dst_rot,
+    int32_t* __restrict__ out_xq_packed,
+    float* __restrict__ out_xscale,
+    uint32_t n
+) {
+    __shared__ float sh_fwht[256];
+    __shared__ float sh_max[8];
+    uint32_t tid = threadIdx.x;
+    uint32_t warp = tid >> 5;
+    uint32_t lane = tid & 31u;
+    const float inv_sqrt128 = 0.08838834764831845f;
+
+    uint32_t full_blks = n >> 7u;
+    uint32_t half_id = tid >> 7u;
+    uint32_t loc = tid & 127u;
+    float amax = 0.0f;
+
+    for (uint32_t blk = 0u; blk < full_blks; blk += 2u) {
+        uint32_t b_id = blk + half_id;
+        sh_fwht[tid] = (b_id < full_blks) ? src[b_id * 128u + loc] : 0.0f;
+        __syncthreads();
+        #pragma unroll
+        for (uint32_t h = 1u; h < 128u; h <<= 1u) {
+            float a = sh_fwht[tid];
+            float b = sh_fwht[tid ^ h];
+            __syncthreads();
+            sh_fwht[tid] = ((tid & h) != 0u) ? (b - a) : (a + b);
+            __syncthreads();
+        }
+        if (b_id < full_blks) {
+            float rv = sh_fwht[tid] * inv_sqrt128;
+            dst_rot[b_id * 128u + loc] = rv;
+            amax = fmaxf(amax, fabsf(rv));
+        }
+    }
+    uint32_t tail_start = full_blks * 128u;
+    for (uint32_t i = tail_start + tid; i < n; i += 256u) {
+        float tv = src[i];
+        dst_rot[i] = tv;
+        amax = fmaxf(amax, fabsf(tv));
+    }
+
+    amax = warp_reduce_max_f32(amax);
+    if (lane == 0) sh_max[warp] = amax;
+    __syncthreads();
+    if (warp == 0) {
+        float m = (lane < 8u) ? sh_max[lane] : 0.0f;
+        m = warp_reduce_max_f32(m);
+        if (lane == 0) {
+            *out_xscale = (m < 1e-12f) ? 0.0f : (m / 127.0f);
+            sh_max[0] = (m < 1e-12f) ? 0.0f : (127.0f / m);
+        }
+    }
+    __syncthreads();
+    float inv_sc = sh_max[0];
+
+    uint32_t n_words = ((n + 127u) >> 7u) * 32u;
+    for (uint32_t w = tid; w < n_words; w += 256u) {
+        uint32_t base = w * 4u;
+        uint32_t p = 0u;
+        #pragma unroll
+        for (uint32_t k = 0; k < 4u; ++k) {
+            uint32_t idx = base + k;
+            int32_t qi = 0;
+            if (idx < n) {
+                float qf = rintf(dst_rot[idx] * inv_sc);
+                qf = fminf(127.0f, fmaxf(-127.0f, qf));
+                qi = (int32_t)qf;
+            }
+            p |= ((uint32_t)(qi & 0xFF)) << (k * 8u);
+        }
+        out_xq_packed[w] = (int32_t)p;
+    }
+}
+
+// Combo Vang: Group-128 FP16 Scale + Non-Uniform 4-Level LUT `__dp4a` GEMV (`2 x uint4` = 128 weights/group!)
+__global__ void k_group128_lut_gemv_dp4a(
+    const uint32_t* __restrict__ w_packed, // row_stride_u32 = ceil(in_dim / 128) * 8 (32-byte / 2-uint4 aligned!)
+    const uint16_t* __restrict__ g_scales_f16,
+    const uint32_t* __restrict__ lut_packed_per_exp, // 1 uint32_t per expert (or single entry for dense)
+    const int32_t* __restrict__ xq_packed,
+    const float* __restrict__ x_scale_ptr,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    uint32_t out_dim,
+    uint32_t row_stride_u32,
+    uint32_t n_groups,
+    int add_residual,
+    const uint32_t* __restrict__ top_idx_ptr,
+    const float* __restrict__ top_w_ptr,
+    uint32_t k_slot,
+    size_t expert_w_stride_u32,
+    size_t expert_g_stride
+) {
+    uint32_t warp = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t row = blockIdx.x * 4u + warp;
+    if (row >= out_dim) return;
+
+    size_t w_base = 0;
+    size_t g_base = 0;
+    uint32_t lut_packed = lut_packed_per_exp[0];
+    float exp_scale = 1.0f;
+    if (top_idx_ptr != nullptr) {
+        uint32_t e_idx = top_idx_ptr[k_slot];
+        w_base = (size_t)e_idx * expert_w_stride_u32;
+        g_base = (size_t)e_idx * expert_g_stride;
+        lut_packed = lut_packed_per_exp[e_idx];
+        if (top_w_ptr != nullptr) {
+            exp_scale = top_w_ptr[k_slot];
+        }
+    }
+
+    const uint4* w_row4 = reinterpret_cast<const uint4*>(w_packed + w_base + (size_t)row * row_stride_u32);
+    const int4* x_vec4 = reinterpret_cast<const int4*>(xq_packed);
+    const __half* gs_row = reinterpret_cast<const __half*>(g_scales_f16 + g_base + (size_t)row * n_groups);
+
+    float acc = 0.0f;
+    for (uint32_t g = lane; g < n_groups; g += 32u) {
+        int32_t g_acc = 0;
+        #pragma unroll
+        for (uint32_t sub = 0u; sub < 2u; ++sub) {
+            uint32_t vi = g * 2u + sub;
+            uint4 wv = w_row4[vi];
+            uint32_t xb = vi * 4u;
+            int4 x0 = x_vec4[xb + 0u];
+            g_acc = dp4a_i8(decode_4x2bit_lut(wv.x & 0xFFu, lut_packed), x0.x, g_acc);
+            g_acc = dp4a_i8(decode_4x2bit_lut((wv.x >> 8u) & 0xFFu, lut_packed), x0.y, g_acc);
+            g_acc = dp4a_i8(decode_4x2bit_lut((wv.x >> 16u) & 0xFFu, lut_packed), x0.z, g_acc);
+            g_acc = dp4a_i8(decode_4x2bit_lut((wv.x >> 24u) & 0xFFu, lut_packed), x0.w, g_acc);
+
+            int4 x1 = x_vec4[xb + 1u];
+            g_acc = dp4a_i8(decode_4x2bit_lut(wv.y & 0xFFu, lut_packed), x1.x, g_acc);
+            g_acc = dp4a_i8(decode_4x2bit_lut((wv.y >> 8u) & 0xFFu, lut_packed), x1.y, g_acc);
+            g_acc = dp4a_i8(decode_4x2bit_lut((wv.y >> 16u) & 0xFFu, lut_packed), x1.z, g_acc);
+            g_acc = dp4a_i8(decode_4x2bit_lut((wv.y >> 24u) & 0xFFu, lut_packed), x1.w, g_acc);
+
+            int4 x2 = x_vec4[xb + 2u];
+            g_acc = dp4a_i8(decode_4x2bit_lut(wv.z & 0xFFu, lut_packed), x2.x, g_acc);
+            g_acc = dp4a_i8(decode_4x2bit_lut((wv.z >> 8u) & 0xFFu, lut_packed), x2.y, g_acc);
+            g_acc = dp4a_i8(decode_4x2bit_lut((wv.z >> 16u) & 0xFFu, lut_packed), x2.z, g_acc);
+            g_acc = dp4a_i8(decode_4x2bit_lut((wv.z >> 24u) & 0xFFu, lut_packed), x2.w, g_acc);
+
+            int4 x3 = x_vec4[xb + 3u];
+            g_acc = dp4a_i8(decode_4x2bit_lut(wv.w & 0xFFu, lut_packed), x3.x, g_acc);
+            g_acc = dp4a_i8(decode_4x2bit_lut((wv.w >> 8u) & 0xFFu, lut_packed), x3.y, g_acc);
+            g_acc = dp4a_i8(decode_4x2bit_lut((wv.w >> 16u) & 0xFFu, lut_packed), x3.z, g_acc);
+            g_acc = dp4a_i8(decode_4x2bit_lut((wv.w >> 24u) & 0xFFu, lut_packed), x3.w, g_acc);
+        }
+        acc += (float)g_acc * __half2float(gs_row[g]);
+    }
+
+    acc = warp_reduce_sum_f32(acc);
+    if (lane == 0) {
+        float val = acc * (*x_scale_ptr);
+        if (bias != nullptr) val += bias[row];
+        val *= exp_scale;
+        if (add_residual) {
+            out[row] += val;
+        } else {
+            out[row] = val;
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------
@@ -152,7 +330,7 @@ __global__ void k_rms_norm_quant_i8(
     __syncthreads();
     float inv_sc = sh[0];
 
-    uint32_t n_words = (d + 3u) >> 2u;
+    uint32_t n_words = ((d + 127u) >> 7u) * 32u;
     for (uint32_t w = tid; w < n_words; w += 256u) {
         uint32_t base = w * 4u;
         uint32_t p = 0u;
@@ -203,7 +381,7 @@ __global__ void k_quant_i8_vec(
     __syncthreads();
     float inv_sc = sh[0];
 
-    uint32_t n_words = (n + 3u) >> 2u;
+    uint32_t n_words = ((n + 127u) >> 7u) * 32u;
     for (uint32_t w = tid; w < n_words; w += 256u) {
         uint32_t base = w * 4u;
         uint32_t p = 0u;
@@ -499,7 +677,7 @@ __global__ void k_ffn_act_quant_i8(
     __syncthreads();
     float inv_sc = sh[0];
 
-    uint32_t n_words = (ffn_dim + 3u) >> 2u;
+    uint32_t n_words = ((ffn_dim + 127u) >> 7u) * 32u;
     for (uint32_t w = tid; w < n_words; w += 256u) {
         uint32_t base = w * 4u;
         uint32_t p = 0u;
@@ -689,6 +867,15 @@ struct LayerGpu {
 
     uint32_t* dn_p = nullptr; float* dn_g = nullptr; float dn_sg = 1.0f; uint32_t dn_rs = 0;
     size_t dn_w_stride = 0; size_t dn_g_stride = 0;
+
+    // Optional Combo Vang Group-128 FP16 scales + packed `int8[4]` LUT per projection/expert
+    uint16_t* wq_gs = nullptr; uint32_t* wq_lut = nullptr; uint32_t wq_ng = 0;
+    uint16_t* wk_gs = nullptr; uint32_t* wk_lut = nullptr; uint32_t wk_ng = 0;
+    uint16_t* wv_gs = nullptr; uint32_t* wv_lut = nullptr; uint32_t wv_ng = 0;
+    uint16_t* wo_gs = nullptr; uint32_t* wo_lut = nullptr; uint32_t wo_ng = 0;
+    uint16_t* gate_gs = nullptr; uint32_t* gate_lut = nullptr; uint32_t gate_ng = 0; size_t gate_gs_stride = 0;
+    uint16_t* up_gs = nullptr; uint32_t* up_lut = nullptr; uint32_t up_ng = 0; size_t up_gs_stride = 0;
+    uint16_t* dn_gs = nullptr; uint32_t* dn_lut = nullptr; uint32_t dn_ng = 0; size_t dn_gs_stride = 0;
 };
 
 struct BitNetV7CudaCtx {
@@ -710,6 +897,8 @@ struct BitNetV7CudaCtx {
     int emb_is_f32 = 0;
     int untied_head = 0;
     int symm_2bit = 0;
+    int group128_lut = 0;
+    int hadamard_128 = 0;
     uint32_t head_rs_i32 = 0;
     uint32_t pos = 0;
     uint64_t vram_bytes = 0;
@@ -735,6 +924,7 @@ struct BitNetV7CudaCtx {
     float* d_gate = nullptr;
     float* d_up = nullptr;
     float* d_hfinal = nullptr;
+    float* d_rot = nullptr;
     float* d_xscale = nullptr;
     int32_t* d_xq = nullptr;
     __half* d_kv_k = nullptr;
@@ -792,10 +982,20 @@ inline void launch_gemv_dp4a(
     const float* top_w_ptr,
     uint32_t k_slot,
     size_t expert_w_stride_u32,
-    size_t expert_g_stride
+    size_t expert_g_stride,
+    const uint16_t* g_scales_f16 = nullptr,
+    const uint32_t* lut_per_exp = nullptr,
+    uint32_t n_groups = 0,
+    size_t expert_gs_stride = 0
 ) {
     uint32_t blocks = (out_dim + 3u) / 4u;
-    if (symm_2bit) {
+    if (g_scales_f16 != nullptr) {
+        k_group128_lut_gemv_dp4a<<<blocks, 128u, 0, st>>>(
+            w_packed, g_scales_f16, lut_per_exp, xq_packed, x_scale_ptr, bias, out,
+            out_dim, row_stride_u32, n_groups, add_residual, top_idx_ptr, top_w_ptr, k_slot,
+            expert_w_stride_u32, expert_gs_stride
+        );
+    } else if (symm_2bit) {
         k_ternary_gemv_dp4a<true><<<blocks, 128u, 0, st>>>(
             w_packed, xq_packed, x_scale_ptr, gamma_row, scalar_gamma, bias, out,
             out_dim, row_stride_u32, add_residual, top_idx_ptr, top_w_ptr, k_slot,
@@ -823,21 +1023,24 @@ void run_body_layers(BitNetV7CudaCtx* c, uint32_t token_id, uint32_t cur_pos) {
     for (uint32_t l = 0; l < c->n_layers; ++l) {
         const LayerGpu& L = c->layers[l];
 
-        // 1. Pre-Attn RMSNorm + Quant INT8
+        // 1. Pre-Attn RMSNorm + optional Block-128 FWHT + Quant INT8
         k_rms_norm_quant_i8<<<1, 256, 0, st>>>(c->d_x, L.norm1, c->d_n1, c->d_xq, c->d_xscale, c->d_model, c->rms_eps);
+        if (c->hadamard_128) {
+            k_fwht_block128_quant_i8<<<1, 256, 0, st>>>(c->d_n1, c->d_rot, c->d_xq, c->d_xscale, c->d_model);
+        }
 
         // 2. Q / K / V 2-bit __dp4a GEMVs
         launch_gemv_dp4a(
             c->symm_2bit, st, L.wq_p, c->d_xq, c->d_xscale, L.wq_g, L.wq_sg, L.wq_b,
-            c->d_q, c->q_dim, L.wq_rs, 0, nullptr, nullptr, 0, 0, 0
+            c->d_q, c->q_dim, L.wq_rs, 0, nullptr, nullptr, 0, 0, 0, L.wq_gs, L.wq_lut, L.wq_ng, 0
         );
         launch_gemv_dp4a(
             c->symm_2bit, st, L.wk_p, c->d_xq, c->d_xscale, L.wk_g, L.wk_sg, L.wk_b,
-            c->d_k, c->kv_dim, L.wk_rs, 0, nullptr, nullptr, 0, 0, 0
+            c->d_k, c->kv_dim, L.wk_rs, 0, nullptr, nullptr, 0, 0, 0, L.wk_gs, L.wk_lut, L.wk_ng, 0
         );
         launch_gemv_dp4a(
             c->symm_2bit, st, L.wv_p, c->d_xq, c->d_xscale, L.wv_g, L.wv_sg, L.wv_b,
-            c->d_v, c->kv_dim, L.wv_rs, 0, nullptr, nullptr, 0, 0, 0
+            c->d_v, c->kv_dim, L.wv_rs, 0, nullptr, nullptr, 0, 0, 0, L.wv_gs, L.wv_lut, L.wv_ng, 0
         );
 
         // 3. Fused QK-RMSNorm + Interleaved RoPE + FP16 KV-Cache Write
@@ -853,32 +1056,42 @@ void run_body_layers(BitNetV7CudaCtx* c, uint32_t token_id, uint32_t cur_pos) {
             c->d_q, kv_k_l, kv_v_l, c->d_attn_out, c->n_heads, c->n_kv_heads, c->head_dim, cur_pos, inv_sqrt_hd
         );
 
-        // 5. Quantize attn_out -> O-proj (+ residual into d_x)
-        k_quant_i8_vec<<<1, 256, 0, st>>>(c->d_attn_out, c->d_xq, c->d_xscale, c->q_dim);
+        // 5. Quantize attn_out (+ optional Block-128 FWHT) -> O-proj (+ residual into d_x)
+        if (c->hadamard_128) {
+            k_fwht_block128_quant_i8<<<1, 256, 0, st>>>(c->d_attn_out, c->d_rot, c->d_xq, c->d_xscale, c->q_dim);
+        } else {
+            k_quant_i8_vec<<<1, 256, 0, st>>>(c->d_attn_out, c->d_xq, c->d_xscale, c->q_dim);
+        }
         launch_gemv_dp4a(
             c->symm_2bit, st, L.wo_p, c->d_xq, c->d_xscale, L.wo_g, L.wo_sg, nullptr,
-            c->d_x, c->d_model, L.wo_rs, 1, nullptr, nullptr, 0, 0, 0
+            c->d_x, c->d_model, L.wo_rs, 1, nullptr, nullptr, 0, 0, 0, L.wo_gs, L.wo_lut, L.wo_ng, 0
         );
 
-        // 6. Pre-FFN RMSNorm + Quant INT8
+        // 6. Pre-FFN RMSNorm + optional Block-128 FWHT (leaves d_n1 unrotated for MoE router!)
         k_rms_norm_quant_i8<<<1, 256, 0, st>>>(c->d_x, L.norm2, c->d_n1, c->d_xq, c->d_xscale, c->d_model, c->rms_eps);
+        if (c->hadamard_128) {
+            k_fwht_block128_quant_i8<<<1, 256, 0, st>>>(c->d_n1, c->d_rot, c->d_xq, c->d_xscale, c->d_model);
+        }
 
         // 7. Dense or Sparse MoE FFN
         if (c->num_experts == 1u) {
             if (c->use_swiglu && L.gate_p != nullptr) {
                 launch_gemv_dp4a(
                     c->symm_2bit, st, L.gate_p, c->d_xq, c->d_xscale, L.gate_g, L.gate_sg, nullptr,
-                    c->d_gate, c->ffn_dim, L.gate_rs, 0, nullptr, nullptr, 0, 0, 0
+                    c->d_gate, c->ffn_dim, L.gate_rs, 0, nullptr, nullptr, 0, 0, 0, L.gate_gs, L.gate_lut, L.gate_ng, 0
                 );
             }
             launch_gemv_dp4a(
                 c->symm_2bit, st, L.up_p, c->d_xq, c->d_xscale, L.up_g, L.up_sg, nullptr,
-                c->d_up, c->ffn_dim, L.up_rs, 0, nullptr, nullptr, 0, 0, 0
+                c->d_up, c->ffn_dim, L.up_rs, 0, nullptr, nullptr, 0, 0, 0, L.up_gs, L.up_lut, L.up_ng, 0
             );
             k_ffn_act_quant_i8<<<1, 256, 0, st>>>(c->d_gate, c->d_up, c->d_xq, c->d_xscale, c->ffn_dim, c->use_swiglu);
+            if (c->hadamard_128) {
+                k_fwht_block128_quant_i8<<<1, 256, 0, st>>>(c->d_up, c->d_rot, c->d_xq, c->d_xscale, c->ffn_dim);
+            }
             launch_gemv_dp4a(
                 c->symm_2bit, st, L.dn_p, c->d_xq, c->d_xscale, L.dn_g, L.dn_sg, nullptr,
-                c->d_x, c->d_model, L.dn_rs, 1, nullptr, nullptr, 0, 0, 0
+                c->d_x, c->d_model, L.dn_rs, 1, nullptr, nullptr, 0, 0, 0, L.dn_gs, L.dn_lut, L.dn_ng, 0
             );
         } else {
             k_moe_router_topk<<<1, 256, 0, st>>>(
@@ -886,22 +1099,32 @@ void run_body_layers(BitNetV7CudaCtx* c, uint32_t token_id, uint32_t cur_pos) {
             );
             for (uint32_t ki = 0; ki < c->top_k; ++ki) {
                 if (ki > 0) {
-                    k_quant_i8_vec<<<1, 256, 0, st>>>(c->d_n1, c->d_xq, c->d_xscale, c->d_model);
+                    if (c->hadamard_128) {
+                        k_fwht_block128_quant_i8<<<1, 256, 0, st>>>(c->d_n1, c->d_rot, c->d_xq, c->d_xscale, c->d_model);
+                    } else {
+                        k_quant_i8_vec<<<1, 256, 0, st>>>(c->d_n1, c->d_xq, c->d_xscale, c->d_model);
+                    }
                 }
                 if (c->use_swiglu && L.gate_p != nullptr) {
                     launch_gemv_dp4a(
                         c->symm_2bit, st, L.gate_p, c->d_xq, c->d_xscale, L.gate_g, L.gate_sg, nullptr,
-                        c->d_gate, c->ffn_dim, L.gate_rs, 0, c->d_top_idx, nullptr, ki, L.gate_w_stride, L.gate_g_stride
+                        c->d_gate, c->ffn_dim, L.gate_rs, 0, c->d_top_idx, nullptr, ki, L.gate_w_stride, L.gate_g_stride,
+                        L.gate_gs, L.gate_lut, L.gate_ng, L.gate_gs_stride
                     );
                 }
                 launch_gemv_dp4a(
                     c->symm_2bit, st, L.up_p, c->d_xq, c->d_xscale, L.up_g, L.up_sg, nullptr,
-                    c->d_up, c->ffn_dim, L.up_rs, 0, c->d_top_idx, nullptr, ki, L.up_w_stride, L.up_g_stride
+                    c->d_up, c->ffn_dim, L.up_rs, 0, c->d_top_idx, nullptr, ki, L.up_w_stride, L.up_g_stride,
+                    L.up_gs, L.up_lut, L.up_ng, L.up_gs_stride
                 );
                 k_ffn_act_quant_i8<<<1, 256, 0, st>>>(c->d_gate, c->d_up, c->d_xq, c->d_xscale, c->ffn_dim, c->use_swiglu);
+                if (c->hadamard_128) {
+                    k_fwht_block128_quant_i8<<<1, 256, 0, st>>>(c->d_up, c->d_rot, c->d_xq, c->d_xscale, c->ffn_dim);
+                }
                 launch_gemv_dp4a(
                     c->symm_2bit, st, L.dn_p, c->d_xq, c->d_xscale, L.dn_g, L.dn_sg, nullptr,
-                    c->d_x, c->d_model, L.dn_rs, 1, c->d_top_idx, c->d_top_w, ki, L.dn_w_stride, L.dn_g_stride
+                    c->d_x, c->d_model, L.dn_rs, 1, c->d_top_idx, c->d_top_w, ki, L.dn_w_stride, L.dn_g_stride,
+                    L.dn_gs, L.dn_lut, L.dn_ng, L.dn_gs_stride
                 );
             }
         }
@@ -946,6 +1169,8 @@ void* bitnet_v7_cuda_create(
     int emb_is_f32,
     int untied_head,
     int symm_2bit,
+    int group128_lut,
+    int hadamard_128,
     const int8_t* emb_q,
     const float* emb_scale_or_f32,
     const int32_t* head_q_packed,
@@ -981,6 +1206,8 @@ void* bitnet_v7_cuda_create(
     c->emb_is_f32 = emb_is_f32;
     c->untied_head = untied_head;
     c->symm_2bit = symm_2bit;
+    c->group128_lut = group128_lut;
+    c->hadamard_128 = hadamard_128;
     c->head_rs_i32 = head_rs_i32;
     c->layers.resize(n_layers);
 
@@ -1005,7 +1232,7 @@ void* bitnet_v7_cuda_create(
     uint32_t max_dim = d_model;
     if (c->q_dim > max_dim) max_dim = c->q_dim;
     if (ffn_dim > max_dim) max_dim = ffn_dim;
-    uint32_t xq_i32_words = ((max_dim + 63u) / 64u) * 16u + 16u;
+    uint32_t xq_i32_words = ((max_dim + 127u) / 128u) * 32u + 16u;
 
     c->d_x = c->gpu_alloc<float>(d_model);
     c->d_n1 = c->gpu_alloc<float>(d_model);
@@ -1016,6 +1243,7 @@ void* bitnet_v7_cuda_create(
     c->d_gate = c->gpu_alloc<float>(ffn_dim);
     c->d_up = c->gpu_alloc<float>(ffn_dim);
     c->d_hfinal = c->gpu_alloc<float>(d_model);
+    c->d_rot = c->gpu_alloc<float>(max_dim);
     c->d_xscale = c->gpu_alloc<float>(4);
     c->d_xq = c->gpu_alloc<int32_t>(xq_i32_words);
     cudaMemset(c->d_xq, 0, xq_i32_words * sizeof(int32_t));
@@ -1096,6 +1324,51 @@ int bitnet_v7_cuda_upload_layer(
     L.dn_g = c->gpu_upload(dn_g, dn_g ? (size_t)c->num_experts * dn_gs : 0);
     L.dn_sg = dn_sg; L.dn_rs = dn_rs;
     L.dn_w_stride = dn_ws; L.dn_g_stride = dn_gs;
+
+    if (out_vram_bytes) *out_vram_bytes = c->vram_bytes;
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
+}
+
+int bitnet_v7_cuda_upload_layer_group128(
+    void* handle,
+    uint32_t l_idx,
+    const uint16_t* wq_gs, uint32_t wq_lut, uint32_t wq_ng,
+    const uint16_t* wk_gs, uint32_t wk_lut, uint32_t wk_ng,
+    const uint16_t* wv_gs, uint32_t wv_lut, uint32_t wv_ng,
+    const uint16_t* wo_gs, uint32_t wo_lut, uint32_t wo_ng,
+    const uint16_t* gate_gs, const uint32_t* gate_luts, uint32_t gate_ng, size_t gate_gs_stride,
+    const uint16_t* up_gs, const uint32_t* up_luts, uint32_t up_ng, size_t up_gs_stride,
+    const uint16_t* dn_gs, const uint32_t* dn_luts, uint32_t dn_ng, size_t dn_gs_stride,
+    uint64_t* out_vram_bytes
+) {
+    auto* c = reinterpret_cast<BitNetV7CudaCtx*>(handle);
+    if (!c || l_idx >= c->n_layers) return -1;
+    LayerGpu& L = c->layers[l_idx];
+
+    L.wq_gs = c->gpu_upload(wq_gs, (size_t)c->q_dim * wq_ng);
+    L.wq_lut = c->gpu_upload(&wq_lut, 1); L.wq_ng = wq_ng;
+
+    L.wk_gs = c->gpu_upload(wk_gs, (size_t)c->kv_dim * wk_ng);
+    L.wk_lut = c->gpu_upload(&wk_lut, 1); L.wk_ng = wk_ng;
+
+    L.wv_gs = c->gpu_upload(wv_gs, (size_t)c->kv_dim * wv_ng);
+    L.wv_lut = c->gpu_upload(&wv_lut, 1); L.wv_ng = wv_ng;
+
+    L.wo_gs = c->gpu_upload(wo_gs, (size_t)c->d_model * wo_ng);
+    L.wo_lut = c->gpu_upload(&wo_lut, 1); L.wo_ng = wo_ng;
+
+    if (gate_gs) {
+        L.gate_gs = c->gpu_upload(gate_gs, (size_t)c->num_experts * gate_gs_stride);
+        L.gate_lut = c->gpu_upload(gate_luts, c->num_experts);
+        L.gate_ng = gate_ng; L.gate_gs_stride = gate_gs_stride;
+    }
+    L.up_gs = c->gpu_upload(up_gs, (size_t)c->num_experts * up_gs_stride);
+    L.up_lut = c->gpu_upload(up_luts, c->num_experts);
+    L.up_ng = up_ng; L.up_gs_stride = up_gs_stride;
+
+    L.dn_gs = c->gpu_upload(dn_gs, (size_t)c->num_experts * dn_gs_stride);
+    L.dn_lut = c->gpu_upload(dn_luts, c->num_experts);
+    L.dn_ng = dn_ng; L.dn_gs_stride = dn_gs_stride;
 
     if (out_vram_bytes) *out_vram_bytes = c->vram_bytes;
     return (cudaGetLastError() == cudaSuccess) ? 0 : -2;

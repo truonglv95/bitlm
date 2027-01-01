@@ -84,43 +84,90 @@ from bitlm_efficient_qat import (
     write_blmbpe02_from_bundle,
 )
 
-FLAG_SYMM_2BIT = 1 << 6  # Matches `FLAG_SYMM_2BIT` in `src/bitnet.rs`!
+FLAG_SYMM_2BIT = 1 << 6     # Matches `FLAG_SYMM_2BIT` in `src/bitnet.rs`!
+FLAG_GROUP128_LUT = 1 << 7  # Combo Vang: Group-128 FP16 scales + per-matrix symmetric non-uniform 4-level LUT!
+FLAG_HADAMARD_128 = 1 << 8  # Combo Vang: Block-128 normalized FWHT (`H_128 / sqrt(128)`) before every BitLinear!
+
+_H128_CACHE: Dict[Tuple[str, torch.dtype], torch.Tensor] = {}
+
+
+def get_hadamard_128(device: torch.device, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    key = (str(device), dtype)
+    if key not in _H128_CACHE:
+        h = torch.tensor([[1.0]], dtype=torch.float32)
+        for _ in range(7):  # 2^7 = 128
+            h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+        h = (h / math.sqrt(128.0)).to(device=device, dtype=dtype).contiguous()
+        _H128_CACHE[key] = h
+    return _H128_CACHE[key]
+
+
+def fwht_block128_lastdim(x: torch.Tensor) -> torch.Tensor:
+    """Exact normalized Block-128 FWHT (`H_128 / sqrt(128)`) along the last dim (bit-exact with Rust/Metal/CUDA!)."""
+    d = x.shape[-1]
+    full = (d // 128) * 128
+    if full == 0:
+        return x
+    h = get_hadamard_128(x.device, torch.float32)
+    orig_dtype = x.dtype
+    xf = x.float()
+    if full == d:
+        y = (xf.reshape(*xf.shape[:-1], d // 128, 128) @ h).reshape_as(xf)
+    else:
+        y_head = (xf[..., :full].reshape(*xf.shape[:-1], full // 128, 128) @ h).reshape(*xf.shape[:-1], full)
+        y = torch.cat([y_head, xf[..., full:]], dim=-1)
+    return y.to(orig_dtype)
 
 
 # ==============================================================================
-# 1. ParetoQ 2.0-bit (`{-3,-1,+1,+3}`) & 1.58-bit (`{-1,0,+1}`) Full-STE LSQ Layer
+# 1. Combo Vang (`2g`), ParetoQ (`2`), & Ternary (`1.58`) Full-STE LSQ Layer
 # ==============================================================================
 
 class SmoothBitLinear(nn.Module):
     """
-    BF16-friendly Full-STE 2.0-bit ParetoQ or 1.58-bit W2A8/W1.58A8 linear layer with:
-      - Learnable FP32 per-row step size `alpha` (`[out_dim, 1]`, trained via LSQ gradients!)
-      - Global smooth quantization warmup `quant_lambda` (`0.0 -> 1.0`)
-      - Exact per-token absmax INT8 activation STE matching `src/bitnet.rs` 1-to-1!
+    BF16-friendly Full-STE 2-bit linear layer supporting all 3 BitLM quantization modes:
+      - `mode="2g"` (Combo Vang, default): Block-128 FWHT + Group-128 FP16 scales + Learnable
+        Symmetric Non-Uniform 4-level LUT `[-30, -c_lo, +c_lo, +30]` (Lloyd-Max init `[-30, -9, +9, +30]`)!
+      - `mode="2"` (ParetoQ 2.0-bit): Per-row learnable LSQ `alpha` + symmetric 4-level `{-3, -1, +1, +3}`.
+      - `mode="1.58"` (BitNet b1.58): Per-row learnable LSQ `alpha` + ternary `{-1, 0, +1}`.
     """
 
     quant_lambda: float = 1.0
 
-    def __init__(self, orig: nn.Module, symm_2bit: bool = True):
+    def __init__(self, orig: nn.Module, symm_2bit: bool = True, group128_lut: bool = False, hadamard_128: bool = False):
         super().__init__()
         wf = dequantize_linear_weight(orig)
+        if hadamard_128:
+            # Exact orthogonal weight pre-rotation: `(W H) (x H)^T == W x^T`!
+            wf = fwht_block128_lastdim(wf)
         self.out_dim, self.in_dim = wf.shape
         self.out_features, self.in_features = self.out_dim, self.in_dim
-        self.symm_2bit = bool(symm_2bit)
+        self.symm_2bit = bool(symm_2bit or group128_lut)
+        self.group128_lut = bool(group128_lut)
+        self.hadamard_128 = bool(hadamard_128)
+        self.c_hi_int = 30  # Guarantees zero ARM64 NEON int16 overflow (`8 * 30 * 127 = 30480 < 32767`)!
 
         tgt_dtype = orig.weight.dtype if orig.weight.dtype in (torch.bfloat16, torch.float32) else torch.bfloat16
         self.weight = nn.Parameter(wf.to(tgt_dtype).contiguous())
 
-        # Optimal MSE step-size initialization per row:
-        #   - 2.0-bit symmetric 4-level `{-3a, -a, +a, +3a}`: Gaussian Lloyd-Max optimal `a = 0.4978 * std(w)`
-        #   - 1.58-bit ternary `{-a, 0, +a}`: BitNet absmean `a = mean(|w|)`
         with torch.no_grad():
-            if self.symm_2bit:
+            if self.group128_lut:
+                n_groups = (self.in_dim + 127) // 128
+                pad_in = n_groups * 128 - self.in_dim
+                w_pad = F.pad(wf.float(), (0, pad_in)) if pad_in > 0 else wf.float()
+                g_std = w_pad.view(self.out_dim, n_groups, 128).std(dim=-1, unbiased=False)
+                init_alpha = (1.5104 * g_std / float(self.c_hi_int)).clamp(min=1e-5, max=65000.0)
+                self.alpha = nn.Parameter(init_alpha.to(torch.float32).contiguous())
+                self.lut_ratio = nn.Parameter(torch.tensor(0.30, dtype=torch.float32))
+            elif self.symm_2bit:
                 row_std = wf.float().std(dim=-1, keepdim=True, unbiased=False)
                 init_alpha = (0.4978 * row_std).clamp(min=1e-5)
+                self.alpha = nn.Parameter(init_alpha.to(torch.float32).contiguous())
+                self.register_parameter("lut_ratio", None)
             else:
                 init_alpha = wf.float().abs().mean(dim=-1, keepdim=True).clamp(min=1e-5)
-        self.alpha = nn.Parameter(init_alpha.to(torch.float32).contiguous())
+                self.alpha = nn.Parameter(init_alpha.to(torch.float32).contiguous())
+                self.register_parameter("lut_ratio", None)
 
         b = getattr(orig, "bias", None)
         if b is not None:
@@ -128,15 +175,36 @@ class SmoothBitLinear(nn.Module):
         else:
             self.register_parameter("bias", None)
 
+    def current_lut_pair(self) -> Tuple[int, int]:
+        if not self.group128_lut or self.lut_ratio is None:
+            return (1, 3)
+        c_lo = int(round(float(self.lut_ratio.detach().item()) * self.c_hi_int))
+        c_lo = max(3, min(20, c_lo))
+        return (c_lo, self.c_hi_int)
+
+    def export_group128_and_codes(self) -> Tuple[Tuple[int, int], np.ndarray, np.ndarray]:
+        """Returns `((c_lo, c_hi), group_scales_f16_u16 [out, n_groups], codes_u8 [out, in])`."""
+        c_lo, c_hi = self.current_lut_pair()
+        wf = self.weight.detach().float().cpu().numpy()
+        gs_f16 = np.clip(np.abs(self.alpha.detach().float().cpu().numpy()), 1e-6, 65000.0).astype("<f2")
+        gs_f32 = gs_f16.astype(np.float32)
+        gs_exp = np.repeat(gs_f32, 128, axis=1)[:, : self.in_dim]
+        u = wf / np.maximum(gs_exp, 1e-12)
+        mid = 0.5 * (c_lo + c_hi)
+        codes = np.empty(wf.shape, dtype=np.uint8)
+        codes[u < -mid] = 0
+        codes[(u >= -mid) & (u < 0.0)] = 1
+        codes[(u >= 0.0) & (u < mid)] = 2
+        codes[u >= mid] = 3
+        return (c_lo, c_hi), gs_f16.view(np.uint16), codes
+
     def export_gamma_and_codes(self) -> Tuple[np.ndarray, np.ndarray]:
         """Returns `(alpha_row_f32 [out_dim], codes_u8 [out_dim, in_dim] in {0,1,2,3})`."""
         wf = self.weight.detach().float().cpu().numpy()
         g = np.maximum(np.abs(self.alpha.detach().float().squeeze(-1).cpu().numpy()), 1e-5).astype("<f4")
         if self.symm_2bit:
-            # 0 -> -3, 1 -> -1, 2 -> +1, 3 -> +3 (matches `2*code - 3` in Rust/Metal/CUDA!)
             codes = np.clip(np.floor(wf / (2.0 * g[:, None]) + 2.0), 0.0, 3.0).astype(np.uint8)
         else:
-            # 0 -> 0, 1 -> +1, 2 -> -1 (legacy 1.58-bit ternary encoding)
             q = np.clip(np.round(wf / g[:, None]), -1.0, 1.0).astype(np.int8)
             codes = np.zeros(q.shape, dtype=np.uint8)
             codes[q > 0] = 1
@@ -144,23 +212,57 @@ class SmoothBitLinear(nn.Module):
         return g, codes
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.hadamard_128:
+            x = fwht_block128_lastdim(x)
+
         lam = SmoothBitLinear.quant_lambda
         w = self.weight
         if lam <= 1e-6:
             return F.linear(x, w.to(x.dtype), self.bias.to(x.dtype) if self.bias is not None else None)
 
         wf = w.float()
-        alpha = self.alpha.abs().clamp(min=1e-5)
 
-        if self.symm_2bit:
-            # ParetoQ 2.0-bit symmetric 4-level: `w_int in {-3, -1, +1, +3}` with LSQ gradient to BOTH w & alpha!
+        if self.group128_lut:
+            n_groups = (self.in_dim + 127) // 128
+            c_hi = float(self.c_hi_int)
+            c_lo_cont = torch.clamp(self.lut_ratio * c_hi, 3.0, 20.0)
+            c_lo_int = torch.round(c_lo_cont)
+            c_lo = c_lo_cont + (c_lo_int - c_lo_cont).detach()
+            mid = 0.5 * (c_lo_int + c_hi)
+
+            a_raw = self.alpha.abs().clamp(min=1e-6, max=65000.0)
+            a_f16 = a_raw.to(torch.float16).float()
+            a_ste = a_raw + (a_f16 - a_raw).detach()
+
+            pad_in = n_groups * 128 - self.in_dim
+            w_pad = F.pad(wf, (0, pad_in)) if pad_in > 0 else wf
+            w_g = w_pad.view(self.out_dim, n_groups, 128)
+            a_g = a_ste.unsqueeze(-1)
+            u = w_g / a_g
+
+            m_neg_hi = u < -mid
+            m_neg_lo = (u >= -mid) & (u < 0.0)
+            m_pos_lo = (u >= 0.0) & (u < mid)
+            m_pos_hi = u >= mid
+            w_int_val = (
+                m_neg_hi.float() * (-c_hi)
+                + m_neg_lo.float() * (-c_lo)
+                + m_pos_lo.float() * c_lo
+                + m_pos_hi.float() * c_hi
+            )
+            u_clip = torch.clamp(u, -c_hi * 1.15, c_hi * 1.15)
+            w_ste_g = (u_clip + (w_int_val - u_clip).detach() + (w_int_val - w_int_val.detach())) * a_g
+            w_q_full = w_ste_g.view(self.out_dim, n_groups * 128)
+            w_q = (w_q_full[:, : self.in_dim] if pad_in > 0 else w_q_full).to(w.dtype)
+        elif self.symm_2bit:
+            alpha = self.alpha.abs().clamp(min=1e-5)
             w_norm = wf / alpha
             q_idx = torch.clamp(torch.floor(0.5 * w_norm + 2.0), 0.0, 3.0)
             w_int = 2.0 * q_idx - 3.0
-            # Clip STE gradient outside [-3.5, +3.5] to prevent outlier explosion while allowing smooth flips
             w_clipped = torch.clamp(w_norm, -3.5, 3.5)
             w_q = ((w_clipped + (w_int - w_clipped).detach()) * alpha).to(w.dtype)
         else:
+            alpha = self.alpha.abs().clamp(min=1e-5)
             w_norm = wf / alpha
             w_int = torch.clamp(torch.round(w_norm), -1.0, 1.0)
             w_clipped = torch.clamp(w_norm, -1.5, 1.5)
@@ -168,7 +270,6 @@ class SmoothBitLinear(nn.Module):
 
         w_eff = w_q if lam >= 0.999 else (w * (1.0 - lam) + w_q * lam)
 
-        # Exact per-token absmax INT8 activation STE matching `quantize_activations_i8` in `src/bitnet.rs`
         xf = x.float()
         x_scale = xf.detach().abs().amax(dim=-1, keepdim=True).clamp(min=1e-12) / 127.0
         x_q = (torch.clamp(torch.round(xf / x_scale), -127.0, 127.0) * x_scale).to(x.dtype)
@@ -179,12 +280,26 @@ class SmoothBitLinear(nn.Module):
         return F.linear(x_eff, w_eff.to(x.dtype), b)
 
 
-def wrap_model_smooth_bitlinear(model: nn.Module, symm_2bit: bool = True) -> int:
+def wrap_model_smooth_bitlinear(
+    model: nn.Module,
+    symm_2bit: bool = True,
+    group128_lut: bool = False,
+    hadamard_128: bool = False,
+) -> int:
     count = 0
     for layer in model.model.layers:
         for parent, attr, mod in iter_layer_linears(layer):
             if not isinstance(mod, SmoothBitLinear):
-                setattr(parent, attr, SmoothBitLinear(mod, symm_2bit=symm_2bit))
+                setattr(
+                    parent,
+                    attr,
+                    SmoothBitLinear(
+                        mod,
+                        symm_2bit=symm_2bit,
+                        group128_lut=group128_lut,
+                        hadamard_128=hadamard_128,
+                    ),
+                )
                 count += 1
     return count
 
@@ -688,11 +803,34 @@ def write_packed_codes_bitlinear(
         f.write(np.ascontiguousarray(bias, dtype="<f4").tobytes())
 
 
+def write_packed_group128_bitlinear(
+    f,
+    lut_pair: Tuple[int, int],
+    gs_f16_u16: np.ndarray,
+    codes_u8: np.ndarray,
+    bias: Optional[np.ndarray],
+) -> None:
+    """Writes `[c_lo: u8, c_hi: u8, 0u16]` + Group-128 FP16 scales + 2-bit codes + optional bias."""
+    f.write(struct.pack("<BBH", int(lut_pair[0]), int(lut_pair[1]), 0))
+    f.write(np.ascontiguousarray(gs_f16_u16, dtype="<u2").tobytes())
+    flat = np.ascontiguousarray(codes_u8, dtype=np.uint8).reshape(-1)
+    rem = flat.size % 4
+    if rem != 0:
+        flat = np.pad(flat, (0, 4 - rem), constant_values=0)
+    c4 = flat.reshape(-1, 4)
+    packed = c4[:, 0] | (c4[:, 1] << 2) | (c4[:, 2] << 4) | (c4[:, 3] << 6)
+    f.write(packed.tobytes())
+    if bias is not None:
+        f.write(np.ascontiguousarray(bias, dtype="<f4").tobytes())
+
+
 def export_smooth_bitnv704(
     model: nn.Module,
     bundle: PrunedVocabBundle,
     out_path: str,
     symm_2bit: bool = True,
+    group128_lut: bool = False,
+    hadamard_128: bool = False,
     max_seq_len: int = 2048,
     opt_step: int = 0,
 ) -> int:
@@ -723,7 +861,7 @@ def export_smooth_bitnv704(
     has_qk_norm = hasattr(l0.self_attn, "q_norm") and l0.self_attn.q_norm is not None
     tied = bool(getattr(cfg, "tie_word_embeddings", True))
     has_untied_head = (not tied) and hasattr(model, "lm_head") and (model.lm_head is not None)
-    need_v4 = has_qk_norm or has_untied_head or (head_dim * n_heads != d_model) or symm_2bit
+    need_v4 = has_qk_norm or has_untied_head or (head_dim * n_heads != d_model) or symm_2bit or group128_lut or hadamard_128
 
     flags = FLAG_SWIGLU | FLAG_PER_ROW_GAMMA | FLAG_I8_EMB
     if has_qkv_bias:
@@ -732,26 +870,44 @@ def export_smooth_bitnv704(
         flags |= FLAG_QK_NORM
     if has_untied_head:
         flags |= FLAG_UNTIED_HEAD
-    if symm_2bit:
+    if symm_2bit or group128_lut:
         flags |= FLAG_SYMM_2BIT
+    if group128_lut:
+        flags |= FLAG_GROUP128_LUT
+    if hadamard_128:
+        flags |= FLAG_HADAMARD_128
 
-    def _extract(mod: nn.Module):
-        if isinstance(mod, SmoothBitLinear):
-            g, codes = mod.export_gamma_and_codes()
-            b = mod.bias.detach().float().cpu().numpy() if mod.bias is not None else None
-            return g, codes, b
-        wf = dequantize_linear_weight(mod).cpu().numpy()
-        if symm_2bit:
-            g = np.maximum(0.4978 * np.std(wf, axis=1), 1e-5).astype("<f4")
-            codes = np.clip(np.floor(wf / (2.0 * g[:, None]) + 2.0), 0.0, 3.0).astype(np.uint8)
+    def _export_lin(f, mod: nn.Module, perm_heads: int = 0, write_bias: bool = False):
+        b = mod.bias.detach().float().cpu().numpy() if (write_bias and getattr(mod, "bias", None) is not None) else None
+        if group128_lut:
+            assert isinstance(mod, SmoothBitLinear)
+            lut_pair, gs_u16, codes = mod.export_group128_and_codes()
+            if perm_heads > 0:
+                gs_u16 = permute_halfsplit_to_interleaved_w(gs_u16, perm_heads, head_dim)
+                codes = permute_halfsplit_to_interleaved_w(codes, perm_heads, head_dim)
+                if b is not None:
+                    b = permute_halfsplit_to_interleaved_1d(b, perm_heads, head_dim)
+            write_packed_group128_bitlinear(f, lut_pair, gs_u16, codes, b)
         else:
-            g = np.maximum(np.mean(np.abs(wf), axis=1), 1e-5).astype("<f4")
-            q = np.clip(np.round(wf / g[:, None]), -1.0, 1.0).astype(np.int8)
-            codes = np.zeros(q.shape, dtype=np.uint8)
-            codes[q > 0] = 1
-            codes[q < 0] = 2
-        b = mod.bias.detach().float().cpu().numpy() if getattr(mod, "bias", None) is not None else None
-        return g, codes, b
+            if isinstance(mod, SmoothBitLinear):
+                g, codes = mod.export_gamma_and_codes()
+            else:
+                wf = dequantize_linear_weight(mod).cpu().numpy()
+                if symm_2bit:
+                    g = np.maximum(0.4978 * np.std(wf, axis=1), 1e-5).astype("<f4")
+                    codes = np.clip(np.floor(wf / (2.0 * g[:, None]) + 2.0), 0.0, 3.0).astype(np.uint8)
+                else:
+                    g = np.maximum(np.mean(np.abs(wf), axis=1), 1e-5).astype("<f4")
+                    q = np.clip(np.round(wf / g[:, None]), -1.0, 1.0).astype(np.int8)
+                    codes = np.zeros(q.shape, dtype=np.uint8)
+                    codes[q > 0] = 1
+                    codes[q < 0] = 2
+            if perm_heads > 0:
+                g = permute_halfsplit_to_interleaved_1d(g, perm_heads, head_dim)
+                codes = permute_halfsplit_to_interleaved_w(codes, perm_heads, head_dim)
+                if b is not None:
+                    b = permute_halfsplit_to_interleaved_1d(b, perm_heads, head_dim)
+            write_packed_codes_bitlinear(f, g, codes, b)
 
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     with open(out_path, "wb") as f:
@@ -796,25 +952,10 @@ def export_smooth_bitnv704(
             n1 = np.ascontiguousarray(layer.input_layernorm.weight.detach().float().cpu().numpy(), dtype="<f4")
             f.write(n1.tobytes())
 
-            gq, cq, bq = _extract(layer.self_attn.q_proj)
-            gq = permute_halfsplit_to_interleaved_1d(gq, n_heads, head_dim)
-            cq = permute_halfsplit_to_interleaved_w(cq, n_heads, head_dim)
-            if bq is not None:
-                bq = permute_halfsplit_to_interleaved_1d(bq, n_heads, head_dim)
-            write_packed_codes_bitlinear(f, gq, cq, bq if has_qkv_bias else None)
-
-            gk, ck, bk = _extract(layer.self_attn.k_proj)
-            gk = permute_halfsplit_to_interleaved_1d(gk, n_kv_heads, head_dim)
-            ck = permute_halfsplit_to_interleaved_w(ck, n_kv_heads, head_dim)
-            if bk is not None:
-                bk = permute_halfsplit_to_interleaved_1d(bk, n_kv_heads, head_dim)
-            write_packed_codes_bitlinear(f, gk, ck, bk if has_qkv_bias else None)
-
-            gv, cv, bv = _extract(layer.self_attn.v_proj)
-            write_packed_codes_bitlinear(f, gv, cv, bv if has_qkv_bias else None)
-
-            go, co, _ = _extract(layer.self_attn.o_proj)
-            write_packed_codes_bitlinear(f, go, co, None)
+            _export_lin(f, layer.self_attn.q_proj, perm_heads=n_heads, write_bias=has_qkv_bias)
+            _export_lin(f, layer.self_attn.k_proj, perm_heads=n_kv_heads, write_bias=has_qkv_bias)
+            _export_lin(f, layer.self_attn.v_proj, perm_heads=0, write_bias=has_qkv_bias)
+            _export_lin(f, layer.self_attn.o_proj, perm_heads=0, write_bias=False)
 
             if has_qk_norm:
                 qn = permute_single_head_1d(layer.self_attn.q_norm.weight.detach().float().cpu().numpy())
@@ -830,12 +971,10 @@ def export_smooth_bitnv704(
                 f.write(rw.tobytes())
                 for exp in layer.mlp.experts:
                     for attr in ("gate_proj", "up_proj", "down_proj"):
-                        ge, ce, _ = _extract(getattr(exp, attr))
-                        write_packed_codes_bitlinear(f, ge, ce, None)
+                        _export_lin(f, getattr(exp, attr), perm_heads=0, write_bias=False)
             else:
                 for attr in ("gate_proj", "up_proj", "down_proj"):
-                    ge, ce, _ = _extract(getattr(layer.mlp, attr))
-                    write_packed_codes_bitlinear(f, ge, ce, None)
+                    _export_lin(f, getattr(layer.mlp, attr), perm_heads=0, write_bias=False)
 
     return os.path.getsize(out_path)
 
@@ -901,7 +1040,7 @@ def evaluate_val_ce_chunked(
 # 8. Zero-USD Local End-to-End Parity Verification (`--verify-rust`)
 # ==============================================================================
 
-def run_verify_rust(symm_2bit: bool = True) -> None:
+def run_verify_rust(symm_2bit: bool = True, group128_lut: bool = False, hadamard_128: bool = False) -> None:
     from tokenizers import Tokenizer as HfTok
     from tokenizers.decoders import ByteLevel as ByteLevelDecoder
     from tokenizers.models import BPE
@@ -909,8 +1048,13 @@ def run_verify_rust(symm_2bit: bool = True) -> None:
     from tokenizers.trainers import BpeTrainer
     from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
 
-    mode_str = "ParetoQ 2.0-bit ({-3,-1,+1,+3})" if symm_2bit else "1.58-bit Ternary ({-1,0,+1})"
-    print(f"=== [VERIFY-RUST v3] {mode_str} + Full-SmoothQuant + SR-AdamW8bit -> BITNV704 ===")
+    if group128_lut:
+        mode_str = "Combo Vang (FWHT-128 + Group-128 FP16 + Non-Uniform LUT)"
+    elif symm_2bit:
+        mode_str = "ParetoQ 2.0-bit ({-3,-1,+1,+3})"
+    else:
+        mode_str = "1.58-bit Ternary ({-1,0,+1})"
+    print(f"=== [VERIFY-RUST v4] {mode_str} + Full-SmoothQuant + SR-AdamW8bit -> BITNV704 ===")
     bin_path = "./target/release/bitlm"
     assert os.path.exists(bin_path), "Build Rust release binary first: cargo build --release --features gpu"
 
@@ -937,16 +1081,16 @@ def run_verify_rust(symm_2bit: bool = True) -> None:
         pad_token="<|endoftext|>",
     )
 
-    # 1. Build tiny Qwen3-4B-style model (QK-RMSNorm + explicit head_dim != d_model/H + tied emb)
+    # 1. Build tiny Qwen3-4B-style model (QK-RMSNorm + explicit head_dim != d_model/H + tied emb + multi-128 dims!)
     torch.manual_seed(123)
     cfg = Qwen3Config(
         vocab_size=len(hf_tok),
-        hidden_size=128,
-        intermediate_size=256,
+        hidden_size=256,       # 2 x 128 -> tests multi-block FWHT-128 + multi-group-128!
+        intermediate_size=384, # 3 x 128 -> tests odd-group-count FP16 packing!
         num_hidden_layers=2,
         num_attention_heads=4,
         num_key_value_heads=2,
-        head_dim=64,  # q_dim = 256 != hidden_size = 128 (matches Qwen3-4B!)
+        head_dim=64,           # q_dim = 256
         rms_norm_eps=1e-6,
         rope_theta=1_000_000.0,
         tie_word_embeddings=True,
@@ -974,13 +1118,28 @@ def run_verify_rust(symm_2bit: bool = True) -> None:
     assert sq_diff < 1e-4, f"Full SmoothQuant broke FP32 invariance: max_diff={sq_diff:.6f}"
     print(f"  [PASS] Full SmoothQuant (QKV + GateUp + V->O + Up->Down) exact invariance: max_diff={sq_diff:.2e}")
 
-    # 3. Verify StochasticBF16AdamW8bit learns tiny sub-ULP BF16 updates + LSQ alpha convergence!
+    # 3. Verify FWHT-128 exact invariance (at lam=0) + StochasticBF16AdamW8bit + LSQ alpha/LUT convergence!
+    wrap_model_smooth_bitlinear(student, symm_2bit=symm_2bit, group128_lut=group128_lut, hadamard_128=hadamard_128)
+    if hadamard_128:
+        SmoothBitLinear.quant_lambda = 0.0
+        with torch.no_grad():
+            fwht_logits = student(seqs[0].unsqueeze(0), use_cache=False).logits.float()
+        fwht_diff = float((sq_logits - fwht_logits).abs().max().item())
+        assert fwht_diff < 1e-4, f"Block-128 FWHT broke FP32 invariance: max_diff={fwht_diff:.6f}"
+        print(f"  [PASS] Block-128 FWHT orthogonal rotation exact invariance: max_diff={fwht_diff:.2e}")
+
     student = student.to(torch.bfloat16)
-    wrap_model_smooth_bitlinear(student, symm_2bit=symm_2bit)
+    for m in student.modules():
+        if isinstance(m, SmoothBitLinear):
+            m.alpha.data = m.alpha.data.float()
+            if m.lut_ratio is not None:
+                m.lut_ratio.data = m.lut_ratio.data.float()
+            if m.bias is not None:
+                m.bias.data = m.bias.data.float()
     student.model.embed_tokens.weight.requires_grad = False
 
-    alpha_params = [p for n, p in student.named_parameters() if p.requires_grad and n.endswith(".alpha")]
-    other_params = [p for n, p in student.named_parameters() if p.requires_grad and not n.endswith(".alpha")]
+    alpha_params = [p for n, p in student.named_parameters() if p.requires_grad and (n.endswith(".alpha") or n.endswith(".lut_ratio"))]
+    other_params = [p for n, p in student.named_parameters() if p.requires_grad and not (n.endswith(".alpha") or n.endswith(".lut_ratio"))]
     opt = StochasticBF16AdamW8bit(
         [
             {"params": other_params, "lr": 3e-3, "weight_decay": 0.01},
@@ -1030,7 +1189,11 @@ def run_verify_rust(symm_2bit: bool = True) -> None:
 
     with tempfile.TemporaryDirectory() as td:
         out_p = os.path.join(td, "mini_qwen3_paretoq.bitnet")
-        sz = export_smooth_bitnv704(student, bundle, out_p, symm_2bit=symm_2bit, max_seq_len=128, opt_step=8)
+        sz = export_smooth_bitnv704(
+            student, bundle, out_p,
+            symm_2bit=symm_2bit, group128_lut=group128_lut, hadamard_128=hadamard_128,
+            max_seq_len=128, opt_step=8,
+        )
         prompt = "Việt Nam"
         SmoothBitLinear.quant_lambda = 1.0
         student.eval()
@@ -1072,7 +1235,11 @@ def run_verify_rust(symm_2bit: bool = True) -> None:
 def main():
     ap = argparse.ArgumentParser(description="BitLM v3 — ParetoQ 2.0-bit & 1.58-bit Full-STE Online KL-QAT -> BITNV704")
     ap.add_argument("--verify-rust", action="store_true")
-    ap.add_argument("--bits", type=str, default="2", choices=["2", "1.58"], help="2 = ParetoQ 4-level {-3,-1,+1,+3} (default, same 2-bit size!); 1.58 = ternary {-1,0,+1}")
+    ap.add_argument(
+        "--bits", type=str, default="2g", choices=["2g", "2", "1.58"],
+        help="2g = Combo Vang (FWHT-128 + Group-128 FP16 + Non-Uniform LUT, default!); 2 = ParetoQ 2.0-bit; 1.58 = ternary",
+    )
+    ap.add_argument("--no-hadamard", action="store_true", help="Disable Block-128 FWHT rotation in 2g mode")
     ap.add_argument("--model", type=str, default="Qwen/Qwen3-4B")
     ap.add_argument("--data-dir", type=str, default="data/kl_qat_en_vi_code")
     ap.add_argument("--seq-len", type=int, default=1024)
@@ -1100,16 +1267,19 @@ def main():
     ap.add_argument("--save-every", type=int, default=1000)
     ap.add_argument("--max-seq-export", type=int, default=2048)
     ap.add_argument("--resume", type=str, default="", help="Optional .pt checkpoint to resume Full-STE QAT")
-    ap.add_argument("--out", type=str, default="checkpoints/bitlm2bit_qwen3_4b_paretoq.bitnet")
+    ap.add_argument("--out", type=str, default="checkpoints/bitlm2g_qwen3_4b_combovang.bitnet")
     ap.add_argument("--hf-repo", type=str, default="")
     ap.add_argument("--hf-subdir", type=str, default="")
     args = ap.parse_args()
 
-    symm_2bit = (args.bits == "2")
+    group128_lut = (args.bits == "2g")
+    hadamard_128 = group128_lut and (not args.no_hadamard)
+    symm_2bit = (args.bits in ("2g", "2"))
 
     if args.verify_rust:
-        run_verify_rust(symm_2bit=True)
-        run_verify_rust(symm_2bit=False)
+        run_verify_rust(symm_2bit=True, group128_lut=True, hadamard_128=True)
+        run_verify_rust(symm_2bit=True, group128_lut=False, hadamard_128=False)
+        run_verify_rust(symm_2bit=False, group128_lut=False, hadamard_128=False)
         return
 
     from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedModel
@@ -1127,9 +1297,14 @@ def main():
     t_all = time.time()
 
     toks_per_step = args.batch * args.grad_accum * (args.seq_len - 1)
-    mode_tag = "ParetoQ 2.0-bit ({-3,-1,+1,+3})" if symm_2bit else "1.58-bit Ternary ({-1,0,+1})"
+    if group128_lut:
+        mode_tag = "Combo Vang 2.125-bit (FWHT-128 + Group-128 FP16 + Non-Uniform LUT)" if hadamard_128 else "Group-128 FP16 + Non-Uniform LUT"
+    elif symm_2bit:
+        mode_tag = "ParetoQ 2.0-bit ({-3,-1,+1,+3})"
+    else:
+        mode_tag = "1.58-bit Ternary ({-1,0,+1})"
     print("=" * 100)
-    print(f"  BitLM v3 {mode_tag} | Full-STE + LSQ + SR-AdamW8bit + Full-SmoothQuant | Model={args.model}")
+    print(f"  BitLM v4 {mode_tag} | Full-STE + LSQ + SR-AdamW8bit + Full-SmoothQuant | Model={args.model}")
     print(
         f"  Steps={args.steps} (q_warmup={args.warmup_q_steps}) | seq_len={args.seq_len} | toks/step={toks_per_step:,} "
         f"(total={args.steps*toks_per_step/1e6:.2f}M tok) | KL={args.kl_weight} (top-{args.kl_topk}, T={args.kl_temp}, every={args.kl_every}) + CE={args.ce_weight}"
@@ -1155,10 +1330,12 @@ def main():
     fp16_nll, fp16_ppl = evaluate_val_ce_chunked(student, val_seqs, device, amp_dtype, batch_size=args.batch)
     print(f"[Baseline BF16] Val NLL={fp16_nll:.4f} | Val Token PPL={fp16_ppl:.2f}")
 
-    # 3. Apply Full SmoothQuant (QKV + GateUp + V->O + Up->Down) + wrap in SmoothBitLinear
+    # 3. Apply Full SmoothQuant (QKV + GateUp + V->O + Up->Down) + wrap in SmoothBitLinear (with optional Block-128 FWHT!)
     if args.smooth_alpha > 0.0 and not args.resume:
         apply_full_smoothquant_calibration(student, train_seqs[:32], device, amp_dtype, alpha=args.smooth_alpha, max_batches=16)
-    n_wrapped = wrap_model_smooth_bitlinear(student, symm_2bit=symm_2bit)
+    n_wrapped = wrap_model_smooth_bitlinear(
+        student, symm_2bit=symm_2bit, group128_lut=group128_lut, hadamard_128=hadamard_128
+    )
     student.to(device)
     if not args.no_grad_ckpt and hasattr(student, "gradient_checkpointing_enable"):
         try:
@@ -1210,14 +1387,14 @@ def main():
             teacher = None
 
     # 5. Stochastic-Rounding 8-bit AdamW (zero BF16 underflow freeze, zero CPU paging, fits 24 GB 4090!)
-    alpha_params = [p for n, p in student.named_parameters() if p.requires_grad and n.endswith(".alpha")]
+    alpha_params = [p for n, p in student.named_parameters() if p.requires_grad and (n.endswith(".alpha") or n.endswith(".lut_ratio"))]
     norm_bias_params = [
         p for n, p in student.named_parameters()
-        if p.requires_grad and not n.endswith(".alpha") and p.ndim <= 1
+        if p.requires_grad and not (n.endswith(".alpha") or n.endswith(".lut_ratio")) and p.ndim <= 1
     ]
     weight_params = [
         p for n, p in student.named_parameters()
-        if p.requires_grad and not n.endswith(".alpha") and p.ndim >= 2
+        if p.requires_grad and not (n.endswith(".alpha") or n.endswith(".lut_ratio")) and p.ndim >= 2
     ]
     trainable_params = weight_params + norm_bias_params + alpha_params
     opt = StochasticBF16AdamW8bit(
@@ -1266,7 +1443,9 @@ def main():
             apply_vocab_pruning_to_model(student, bundle)
             out_path = args.out if tag == "final" else args.out.replace(".bitnet", f".{tag}.bitnet")
             sz = export_smooth_bitnv704(
-                student, bundle, out_path, symm_2bit=symm_2bit, max_seq_len=args.max_seq_export, opt_step=cur_step
+                student, bundle, out_path,
+                symm_2bit=symm_2bit, group128_lut=group128_lut, hadamard_128=hadamard_128,
+                max_seq_len=args.max_seq_export, opt_step=cur_step,
             )
             student.model.embed_tokens = orig_emb
             if orig_head is not None:
@@ -1278,7 +1457,9 @@ def main():
             bundle = build_full_vocab_bundle(tok)
             out_path = args.out if tag == "final" else args.out.replace(".bitnet", f".{tag}.bitnet")
             sz = export_smooth_bitnv704(
-                student, bundle, out_path, symm_2bit=symm_2bit, max_seq_len=args.max_seq_export, opt_step=cur_step
+                student, bundle, out_path,
+                symm_2bit=symm_2bit, group128_lut=group128_lut, hadamard_128=hadamard_128,
+                max_seq_len=args.max_seq_export, opt_step=cur_step,
             )
         print(f"  [Export OK] {out_path} ({sz/1e6:.2f} MB 2-bit packed BITNV704 | V={len(bundle.keep_old_ids)})")
 

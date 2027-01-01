@@ -45,6 +45,11 @@ const FLAG_UNTIED_HEAD: u32 = 1 << 5;
 /// When set, 2-bit packed weights use symmetric 4-level ParetoQ encoding (`00=-3, 01=-1, 10=+1, 11=+3`)
 /// instead of 1.58-bit ternary (`00=0, 01=+1, 10=-1`). Exact same 2-bit RAM/VRAM & throughput!
 pub const FLAG_SYMM_2BIT: u32 = 1 << 6;
+/// Combo Vang: Group-128 FP16 scales + per-matrix symmetric non-uniform 4-level `i8` LUT `[-c_hi, -c_lo, +c_lo, +c_hi]`.
+pub const FLAG_GROUP128_LUT: u32 = 1 << 7;
+/// Combo Vang: Block-128 normalized Fast Walsh-Hadamard Transform (`H_128 / sqrt(128)`) on input activations
+/// right before INT8 quantization of every `BitLinear` projection (eliminates weight & activation outliers!).
+pub const FLAG_HADAMARD_128: u32 = 1 << 8;
 
 /// Minimum matrix elements (`out_dim * in_dim`) before dispatching across persistent worker threads.
 const PARALLEL_MATVEC_THRESHOLD: usize = 65_536;
@@ -63,6 +68,19 @@ enum JobKind {
         gamma_row_ptr: *const f32,
         bias_ptr: *const f32,
         symm_2bit: bool,
+    },
+    Group128LutI8 {
+        packed_ptr: *const u8,
+        g_scales_f16_ptr: *const u16,
+        x_q_ptr: *const i8,
+        y_ptr: *mut f32,
+        out_dim: usize,
+        in_dim: usize,
+        row_stride_bytes: usize,
+        n_groups: usize,
+        x_scale: f32,
+        lut_i8: [i8; 4],
+        bias_ptr: *const f32,
     },
     LmHeadF32 {
         emb_ptr: *const f32,
@@ -217,6 +235,46 @@ impl MatvecPool {
                     }
                 }
             }
+            JobKind::Group128LutI8 {
+                packed_ptr,
+                g_scales_f16_ptr,
+                x_q_ptr,
+                y_ptr,
+                out_dim,
+                in_dim,
+                row_stride_bytes,
+                n_groups,
+                x_scale,
+                lut_i8,
+                bias_ptr,
+            } => {
+                let start = (tid * out_dim) / n_threads;
+                let end = ((tid + 1) * out_dim) / n_threads;
+                if start >= end {
+                    return;
+                }
+                unsafe {
+                    let x_q = std::slice::from_raw_parts(x_q_ptr, in_dim);
+                    let y = std::slice::from_raw_parts_mut(y_ptr.add(start), end - start);
+                    let has_bias = !bias_ptr.is_null();
+                    for (local_o, out_val) in y.iter_mut().enumerate() {
+                        let o = start + local_o;
+                        let p_row = std::slice::from_raw_parts(
+                            packed_ptr.add(o * row_stride_bytes),
+                            row_stride_bytes,
+                        );
+                        let gs_row = std::slice::from_raw_parts(
+                            g_scales_f16_ptr.add(o * n_groups),
+                            n_groups,
+                        );
+                        let mut v = dot_packed_group128_lut_i8(p_row, gs_row, lut_i8, x_q, in_dim) * x_scale;
+                        if has_bias {
+                            v += *bias_ptr.add(o);
+                        }
+                        *out_val = v;
+                    }
+                }
+            }
             JobKind::LmHeadF32 {
                 emb_ptr,
                 h_ptr,
@@ -350,6 +408,10 @@ pub struct BitNetConfig {
     pub has_untied_head: bool,
     /// When `true`, 2-bit weights use symmetric 4-level ParetoQ encoding (`{-3, -1, +1, +3}`).
     pub use_symm_2bit: bool,
+    /// Combo Vang: Group-128 FP16 scales + per-matrix symmetric non-uniform 4-level LUT `[-c_hi, -c_lo, +c_lo, +c_hi]`.
+    pub use_group128_lut: bool,
+    /// Combo Vang: Block-128 normalized FWHT (`H_128 / sqrt(128)`) on activations before every `BitLinear`.
+    pub use_hadamard_128: bool,
 }
 
 impl Default for BitNetConfig {
@@ -373,6 +435,8 @@ impl Default for BitNetConfig {
             has_qk_norm: false,
             has_untied_head: false,
             use_symm_2bit: false,
+            use_group128_lut: false,
+            use_hadamard_128: false,
         }
     }
 }
@@ -695,6 +759,225 @@ pub fn dot_packed_symm2_i8(packed_row: &[u8], x_q: &[i8], in_dim: usize) -> i32 
     }
 }
 
+/// Exact zero-dependency IEEE-754 binary16 (`u16`) -> `f32` decoder.
+#[inline]
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits as u32) & 0x8000) << 16;
+    let exp = ((bits as u32) >> 10) & 0x1F;
+    let mant = (bits as u32) & 0x03FF;
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        // Subnormal f16 -> normalized f32
+        let mut m = mant;
+        let mut e: i32 = -14;
+        while (m & 0x0400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x03FF;
+        let f_exp = ((e + 127) as u32) << 23;
+        return f32::from_bits(sign | f_exp | (m << 13));
+    } else if exp == 31 {
+        return f32::from_bits(sign | 0x7F80_0000 | (mant << 13));
+    }
+    let f_exp = (exp + 112) << 23;
+    f32::from_bits(sign | f_exp | (mant << 13))
+}
+
+/// Zero-dependency IEEE-754 `f32` -> binary16 (`u16`) encoder (round-to-nearest-even).
+#[inline]
+pub fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+    if exp == 255 {
+        return sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7C00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = (mant | 0x0080_0000) >> (14 - e);
+        return sign | ((m + 1) >> 1) as u16;
+    }
+    let round = (mant + 0x0000_0FFF + ((mant >> 13) & 1)) >> 13;
+    if round >= 0x0400 {
+        sign | (((e + 1) as u16) << 10)
+    } else {
+        sign | ((e as u16) << 10) | (round as u16)
+    }
+}
+
+/// Exact normalized Block-128 Fast Walsh-Hadamard Transform (`H_128 / sqrt(128)`):
+/// Orthogonal (`H^T H = I`), 0 multiplications in the butterfly, flattens activation outliers
+/// before INT8 `A8` quantization (QuIP# / QuaRot incoherence!). Trailing elements `< 128` unchanged.
+#[inline]
+pub fn fwht_block128_inplace(x: &mut [f32]) {
+    const INV_SQRT_128: f32 = 0.08838834764831845; // 1.0 / sqrt(128.0)
+    let full_blocks = x.len() / 128;
+    for b in 0..full_blocks {
+        let blk = &mut x[b * 128..(b + 1) * 128];
+        let mut h = 1usize;
+        while h < 128 {
+            let step = h << 1;
+            let mut i = 0usize;
+            while i < 128 {
+                for j in i..(i + h) {
+                    let u = blk[j];
+                    let v = blk[j + h];
+                    blk[j] = u + v;
+                    blk[j + h] = u - v;
+                }
+                i += step;
+            }
+            h = step;
+        }
+        for v in blk.iter_mut() {
+            *v *= INV_SQRT_128;
+        }
+    }
+}
+
+/// Bit-exact scalar reference dot product for **Combo Vang Group-128 + Non-Uniform 4-Level LUT**
+/// (`lut_i8 = [-c_hi, -c_lo, +c_lo, +c_hi]`, `|lut| <= 31`, FP16 scale per 128 weights).
+#[inline]
+pub fn dot_packed_group128_lut_i8_scalar(
+    packed_row: &[u8],
+    group_scales_f16: &[u16],
+    lut_i8: [i8; 4],
+    x_q: &[i8],
+    in_dim: usize,
+) -> f32 {
+    let lut = [lut_i8[0] as i32, lut_i8[1] as i32, lut_i8[2] as i32, lut_i8[3] as i32];
+    let n_groups = in_dim.div_ceil(128);
+    let mut total = 0.0f32;
+    for g in 0..n_groups {
+        let g_start = g * 128;
+        let g_end = (g_start + 128).min(in_dim);
+        let g_len = g_end - g_start;
+        let byte_start = g_start / 4;
+        let full_bytes = g_len / 4;
+        let mut g_sum = 0i32;
+        for b in 0..full_bytes {
+            let byte = packed_row[byte_start + b];
+            let base = g_start + b * 4;
+            g_sum += lut[(byte & 3) as usize] * (x_q[base] as i32);
+            g_sum += lut[((byte >> 2) & 3) as usize] * (x_q[base + 1] as i32);
+            g_sum += lut[((byte >> 4) & 3) as usize] * (x_q[base + 2] as i32);
+            g_sum += lut[((byte >> 6) & 3) as usize] * (x_q[base + 3] as i32);
+        }
+        let tail_start = full_bytes * 4;
+        if tail_start < g_len {
+            let byte = packed_row[byte_start + full_bytes];
+            for k in 0..(g_len - tail_start) {
+                let c = ((byte >> (k * 2)) & 3) as usize;
+                g_sum += lut[c] * (x_q[g_start + tail_start + k] as i32);
+            }
+        }
+        total += (g_sum as f32) * f16_to_f32(group_scales_f16[g]);
+    }
+    total
+}
+
+/// ARM64 NEON SIMD **Group-128 + Non-Uniform 4-Level LUT** (`|lut_i8| <= 31`) × INT8 dot product:
+/// Each 128-weight group = 2 × 64-weight NEON chunks (`vqtbl1q_s8(lut)` + `vmlal_s8`).
+/// Max `|acc16|` per group = `8 * 31 * 127 = 31,496 < 32,767` -> ZERO `i16` overflow, ZERO extra flushes!
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub fn dot_packed_group128_lut_i8_neon(
+    packed_row: &[u8],
+    group_scales_f16: &[u16],
+    lut_i8: [i8; 4],
+    x_q: &[i8],
+    in_dim: usize,
+) -> f32 {
+    use std::arch::aarch64::*;
+
+    let full_groups = in_dim / 128;
+    let mut total = 0.0f32;
+
+    if full_groups > 0 {
+        unsafe {
+            let lut_arr: [i8; 16] = [
+                lut_i8[0], lut_i8[1], lut_i8[2], lut_i8[3],
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ];
+            let lut = vld1q_s8(lut_arr.as_ptr());
+            let mask3 = vdupq_n_u8(0b11);
+            let w_ptr = packed_row.as_ptr();
+            let x_ptr = x_q.as_ptr();
+
+            for g in 0..full_groups {
+                let mut acc16_lo = vdupq_n_s16(0);
+                let mut acc16_hi = vdupq_n_s16(0);
+
+                // Two 64-weight chunks = 128 weights = 1 complete Group-128!
+                for sub in 0..2usize {
+                    let c = g * 2 + sub;
+                    let raw = vld1q_u8(w_ptr.add(c * 16));
+                    let xv = vld4q_s8(x_ptr.add(c * 64));
+
+                    let w0 = vqtbl1q_s8(lut, vandq_u8(raw, mask3));
+                    let w1 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<2>(raw), mask3));
+                    let w2 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<4>(raw), mask3));
+                    let w3 = vqtbl1q_s8(lut, vshrq_n_u8::<6>(raw));
+
+                    acc16_lo = vmlal_s8(acc16_lo, vget_low_s8(w0), vget_low_s8(xv.0));
+                    acc16_hi = vmlal_high_s8(acc16_hi, w0, xv.0);
+                    acc16_lo = vmlal_s8(acc16_lo, vget_low_s8(w1), vget_low_s8(xv.1));
+                    acc16_hi = vmlal_high_s8(acc16_hi, w1, xv.1);
+                    acc16_lo = vmlal_s8(acc16_lo, vget_low_s8(w2), vget_low_s8(xv.2));
+                    acc16_hi = vmlal_high_s8(acc16_hi, w2, xv.2);
+                    acc16_lo = vmlal_s8(acc16_lo, vget_low_s8(w3), vget_low_s8(xv.3));
+                    acc16_hi = vmlal_high_s8(acc16_hi, w3, xv.3);
+                }
+
+                let acc32 = vpadalq_s16(vpaddlq_s16(acc16_lo), acc16_hi);
+                let g_sum = vaddvq_s32(acc32);
+                total += (g_sum as f32) * f16_to_f32(group_scales_f16[g]);
+            }
+        }
+    }
+
+    let done = full_groups * 128;
+    if done < in_dim {
+        total += dot_packed_group128_lut_i8_scalar(
+            &packed_row[done / 4..],
+            &group_scales_f16[full_groups..],
+            lut_i8,
+            &x_q[done..],
+            in_dim - done,
+        );
+    }
+    total
+}
+
+/// Dispatched Group-128 Non-Uniform 4-Level LUT × INT8 dot product (NEON on aarch64, scalar elsewhere).
+#[inline]
+pub fn dot_packed_group128_lut_i8(
+    packed_row: &[u8],
+    group_scales_f16: &[u16],
+    lut_i8: [i8; 4],
+    x_q: &[i8],
+    in_dim: usize,
+) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        dot_packed_group128_lut_i8_neon(packed_row, group_scales_f16, lut_i8, x_q, in_dim)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        dot_packed_group128_lut_i8_scalar(packed_row, group_scales_f16, lut_i8, x_q, in_dim)
+    }
+}
+
 /// Exact overflow-free INT8 × INT8 dot product (ARM64 NEON `vmull_s8` + `vpadalq_s16` on aarch64).
 /// Powers 4x faster & 4x smaller INT8 Tied LM Head for 152K-vocab models like Qwen2.5!
 #[inline]
@@ -817,6 +1100,10 @@ pub struct BitLinear {
     pub bias: Vec<f32>,
     /// When `true`, `packed` uses symmetric 4-level ParetoQ 2-bit encoding (`00=-3, 01=-1, 10=+1, 11=+3`).
     pub symm_2bit: bool,
+    /// Combo Vang: `[c_lo, c_hi]` defining symmetric 4-level `i8` LUT `[-c_hi, -c_lo, +c_lo, +c_hi]` (`|c| <= 31`).
+    pub lut_pair: [u8; 2],
+    /// Combo Vang: FP16 (`u16`) group scales `[out_dim * ceil(in_dim / 128)]` (empty when not Group-128).
+    pub group_scales_f16: Vec<u16>,
 }
 
 impl BitLinear {
@@ -842,6 +1129,8 @@ impl BitLinear {
             gamma_per_row: Vec::new(),
             bias: Vec::new(),
             symm_2bit: false,
+            lut_pair: [0, 0],
+            group_scales_f16: Vec::new(),
         };
         layer.quantize();
         layer
@@ -905,7 +1194,36 @@ impl BitLinear {
             gamma_per_row: Vec::new(),
             bias: Vec::new(),
             symm_2bit,
+            lut_pair: [0, 0],
+            group_scales_f16: Vec::new(),
         }
+    }
+
+    pub fn new_inference_random_group128(
+        out_dim: usize,
+        in_dim: usize,
+        rng: &mut XorShift64,
+        c_lo: u8,
+        c_hi: u8,
+    ) -> Self {
+        let mut bl = Self::new_inference_random_mode(out_dim, in_dim, rng, true);
+        let n_groups = in_dim.div_ceil(128);
+        let base_s = (0.04f32 / (in_dim as f32).sqrt()) / (c_hi as f32 / 3.0);
+        let mut gs = Vec::with_capacity(out_dim * n_groups);
+        for _ in 0..(out_dim * n_groups) {
+            let jitter = 0.7 + 0.6 * rng.next_f32();
+            gs.push(f32_to_f16(base_s * jitter));
+        }
+        bl.lut_pair = [c_lo, c_hi];
+        bl.group_scales_f16 = gs;
+        bl
+    }
+
+    #[inline]
+    pub fn lut_i8(&self) -> [i8; 4] {
+        let lo = self.lut_pair[0] as i8;
+        let hi = self.lut_pair[1] as i8;
+        [-hi, -lo, lo, hi]
     }
 
     /// Rebuilds the 2-bit packed row-aligned buffer from `self.q`.
@@ -975,6 +1293,41 @@ impl BitLinear {
         let in_d = self.in_dim;
         let rs = self.row_stride_bytes;
         let work = self.out_dim * in_d;
+
+        // Combo Vang fast path: Group-128 FP16 scales + Non-Uniform 4-Level LUT
+        if !self.group_scales_f16.is_empty() {
+            let n_groups = in_d.div_ceil(128);
+            let lut = self.lut_i8();
+            if let Some(p) = pool {
+                if p.n_threads() > 1 && work >= PARALLEL_MATVEC_THRESHOLD {
+                    p.run_job(JobKind::Group128LutI8 {
+                        packed_ptr: self.packed.as_ptr(),
+                        g_scales_f16_ptr: self.group_scales_f16.as_ptr(),
+                        x_q_ptr: x_q.as_ptr(),
+                        y_ptr: y.as_mut_ptr(),
+                        out_dim: self.out_dim,
+                        in_dim: in_d,
+                        row_stride_bytes: rs,
+                        n_groups,
+                        x_scale,
+                        lut_i8: lut,
+                        bias_ptr: if has_bias { self.bias.as_ptr() } else { std::ptr::null() },
+                    });
+                    return;
+                }
+            }
+            for o in 0..self.out_dim {
+                let p_row = &self.packed[o * rs..(o + 1) * rs];
+                let gs_row = &self.group_scales_f16[o * n_groups..(o + 1) * n_groups];
+                let mut v = dot_packed_group128_lut_i8(p_row, gs_row, lut, x_q, in_d) * x_scale;
+                if has_bias {
+                    v += self.bias[o];
+                }
+                y[o] = v;
+            }
+            return;
+        }
+
         let has_row_g = !self.gamma_per_row.is_empty();
 
         if let Some(p) = pool {
@@ -1180,10 +1533,12 @@ impl BitLinear {
         self.out_dim * self.in_dim
     }
 
-    /// True packed 1.58-bit inference footprint in RAM (2 bits/weight + scale(s) + optional bias).
+    /// True packed 2-bit inference footprint in RAM (2 bits/weight + scale(s) + optional bias).
     pub fn packed_inference_bytes(&self) -> usize {
         self.packed.len()
-            + if self.gamma_per_row.is_empty() {
+            + if !self.group_scales_f16.is_empty() {
+                4 + self.group_scales_f16.len() * 2
+            } else if self.gamma_per_row.is_empty() {
                 4
             } else {
                 self.gamma_per_row.len() * 4
@@ -1217,11 +1572,11 @@ impl BitLinear {
 
     /// Reads tightly packed 2-bit weights (`BITNV701`/`BITNV702` scalar gamma).
     pub fn read_packed<R: Read>(r: &mut R, out_dim: usize, in_dim: usize) -> io::Result<Self> {
-        Self::read_packed_ex(r, out_dim, in_dim, false, false, false)
+        Self::read_packed_ex(r, out_dim, in_dim, false, false, false, false)
     }
 
     /// Reads tightly packed 2-bit weights with optional per-row `gamma`, optional `f32` bias,
-    /// and optional symmetric 4-level ParetoQ 2-bit mode (`BITNV703`/`BITNV704`).
+    /// optional symmetric 4-level ParetoQ 2-bit mode, and optional Combo Vang Group-128 FP16 + Non-Uniform LUT.
     pub fn read_packed_ex<R: Read>(
         r: &mut R,
         out_dim: usize,
@@ -1229,8 +1584,22 @@ impl BitLinear {
         per_row_gamma: bool,
         has_bias: bool,
         symm_2bit: bool,
+        group128_lut: bool,
     ) -> io::Result<Self> {
-        let (gamma, gamma_per_row) = if per_row_gamma {
+        let (gamma, gamma_per_row, lut_pair, group_scales_f16) = if group128_lut {
+            let mut hdr = [0u8; 4];
+            r.read_exact(&mut hdr)?;
+            let lut_pair = [hdr[0], hdr[1]];
+            let n_groups = in_dim.div_ceil(128);
+            let total_gs = out_dim * n_groups;
+            let mut raw = vec![0u8; total_gs * 2];
+            r.read_exact(&mut raw)?;
+            let mut gs = vec![0u16; total_gs];
+            for i in 0..total_gs {
+                gs[i] = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
+            }
+            (1.0f32, Vec::new(), lut_pair, gs)
+        } else if per_row_gamma {
             let mut raw = vec![0u8; out_dim * 4];
             r.read_exact(&mut raw)?;
             let mut gv = vec![0.0f32; out_dim];
@@ -1242,11 +1611,11 @@ impl BitLinear {
                     raw[i * 4 + 3],
                 ]);
             }
-            (1.0f32, gv)
+            (1.0f32, gv, [0, 0], Vec::new())
         } else {
             let mut f_buf = [0u8; 4];
             r.read_exact(&mut f_buf)?;
-            (f32::from_le_bytes(f_buf), Vec::new())
+            (f32::from_le_bytes(f_buf), Vec::new(), [0, 0], Vec::new())
         };
 
         let n = out_dim * in_dim;
@@ -1301,7 +1670,9 @@ impl BitLinear {
             gamma,
             gamma_per_row,
             bias,
-            symm_2bit,
+            symm_2bit: symm_2bit || group128_lut,
+            lut_pair,
+            group_scales_f16,
         })
     }
 }
@@ -1610,15 +1981,20 @@ impl BitNetBlock {
         };
 
         let symm2 = cfg.use_symm_2bit;
+        let grp128 = cfg.use_group128_lut;
+        let mk_lin = |o: usize, i: usize, r: &mut XorShift64| {
+            if grp128 {
+                BitLinear::new_inference_random_group128(o, i, r, 9, 30)
+            } else {
+                BitLinear::new_inference_random_mode(o, i, r, symm2)
+            }
+        };
         let mut experts = Vec::with_capacity(n_exp);
         let mut gate_experts = Vec::new();
         for _ in 0..n_exp {
-            experts.push((
-                BitLinear::new_inference_random_mode(f, d, rng, symm2),
-                BitLinear::new_inference_random_mode(d, f, rng, symm2),
-            ));
+            experts.push((mk_lin(f, d, rng), mk_lin(d, f, rng)));
             if cfg.use_swiglu {
-                gate_experts.push(BitLinear::new_inference_random_mode(f, d, rng, symm2));
+                gate_experts.push(mk_lin(f, d, rng));
             }
         }
 
@@ -1634,10 +2010,10 @@ impl BitNetBlock {
 
         Self {
             norm1: RmsNorm::new_inference(d),
-            w_q: BitLinear::new_inference_random_mode(q_d, d, rng, symm2),
-            w_k: BitLinear::new_inference_random_mode(kv_d, d, rng, symm2),
-            w_v: BitLinear::new_inference_random_mode(kv_d, d, rng, symm2),
-            w_o: BitLinear::new_inference_random_mode(d, q_d, rng, symm2),
+            w_q: mk_lin(q_d, d, rng),
+            w_k: mk_lin(kv_d, d, rng),
+            w_v: mk_lin(kv_d, d, rng),
+            w_o: mk_lin(d, q_d, rng),
             q_norm,
             k_norm,
             norm2: RmsNorm::new_inference(d),
@@ -2705,9 +3081,14 @@ impl BitNetV7 {
             sc.x.copy_from_slice(&self.emb[tid * d..(tid + 1) * d]);
         }
 
+        let use_hadamard = self.cfg.use_hadamard_128;
+
         for (l, blk) in self.blocks.iter().enumerate() {
-            // 1. Pre-Attention RMSNorm + W1.58A8 Q/K/V projections (quantize `n1` ONCE!)
+            // 1. Pre-Attention RMSNorm + optional Block-128 FWHT + Q/K/V projections (quantize `n1` ONCE!)
             blk.norm1.forward_vec(&sc.x, &mut sc.n1);
+            if use_hadamard {
+                fwht_block128_inplace(&mut sc.n1);
+            }
             let n1_scale = quantize_activations_i8(&sc.n1, &mut sc.x_q[..d]);
 
             blk.w_q.forward_vec_i8_pool(&sc.x_q[..d], n1_scale, &mut sc.q, pool);
@@ -2768,7 +3149,10 @@ impl BitNetV7 {
                 }
             }
 
-            // 4. W1.58A8 Attention Output Projection + Residual
+            // 4. Attention Output Projection (+ optional Block-128 FWHT) + Residual
+            if use_hadamard {
+                fwht_block128_inplace(&mut sc.attn_out);
+            }
             let attn_scale = quantize_activations_i8(&sc.attn_out, &mut sc.x_q[..q_d]);
             blk.w_o
                 .forward_vec_i8_pool(&sc.x_q[..q_d], attn_scale, &mut sc.o_proj, pool);
@@ -2776,12 +3160,15 @@ impl BitNetV7 {
                 sc.x[i] += sc.o_proj[i];
             }
 
-            // 5. Pre-FFN RMSNorm + Dense or Sparse MoE 1.58-bit FFN (ReLU² or SwiGLU)
+            // 5. Pre-FFN RMSNorm + Dense or Sparse MoE 2-bit FFN (ReLU² or SwiGLU)
             blk.norm2.forward_vec(&sc.x, &mut sc.n2);
-            let n2_scale = quantize_activations_i8(&sc.n2, &mut sc.x_q[..d]);
             let use_swiglu = self.cfg.use_swiglu && !blk.gate_experts.is_empty();
 
             if n_exp == 1 {
+                if use_hadamard {
+                    fwht_block128_inplace(&mut sc.n2);
+                }
+                let n2_scale = quantize_activations_i8(&sc.n2, &mut sc.x_q[..d]);
                 let (ref w_up, ref w_down) = blk.experts[0];
                 w_up.forward_vec_i8_pool(&sc.x_q[..d], n2_scale, &mut sc.up, pool);
                 if use_swiglu {
@@ -2797,6 +3184,9 @@ impl BitNetV7 {
                         *u = r * r;
                     }
                 }
+                if use_hadamard {
+                    fwht_block128_inplace(&mut sc.up);
+                }
                 let up_scale = quantize_activations_i8(&sc.up, &mut sc.x_q[..sc.up.len()]);
                 w_down.forward_vec_i8_pool(
                     &sc.x_q[..sc.up.len()],
@@ -2808,10 +3198,15 @@ impl BitNetV7 {
                     sc.x[i] += sc.ffn_out[i];
                 }
             } else {
+                // Router uses unrotated `n2`; then rotate `n2` ONCE for active experts!
                 for e in 0..n_exp {
                     sc.router_logits[e] = dot_f32(&blk.router_w[e * d..(e + 1) * d], &sc.n2);
                 }
                 select_top_k_experts(&sc.router_logits, top_k, &mut sc.top_experts);
+                if use_hadamard {
+                    fwht_block128_inplace(&mut sc.n2);
+                }
+                let n2_scale = quantize_activations_i8(&sc.n2, &mut sc.x_q[..d]);
 
                 sc.ffn_out.fill(0.0);
                 for k_i in 0..sc.top_experts.len() {
@@ -2838,6 +3233,9 @@ impl BitNetV7 {
                             let r = u.max(0.0);
                             *u = r * r;
                         }
+                    }
+                    if use_hadamard {
+                        fwht_block128_inplace(&mut sc.up);
                     }
                     let up_scale = quantize_activations_i8(&sc.up, &mut sc.x_q[..sc.up.len()]);
                     w_down.forward_vec_i8_pool(
@@ -3192,6 +3590,8 @@ impl BitNetV7 {
         let has_qk_norm = (flags & FLAG_QK_NORM) != 0;
         let has_untied_head = (flags & FLAG_UNTIED_HEAD) != 0;
         let use_symm_2bit = (flags & FLAG_SYMM_2BIT) != 0;
+        let use_group128_lut = (flags & FLAG_GROUP128_LUT) != 0;
+        let use_hadamard_128 = (flags & FLAG_HADAMARD_128) != 0;
 
         let cfg = BitNetConfig {
             vocab_size,
@@ -3212,6 +3612,8 @@ impl BitNetV7 {
             has_qk_norm,
             has_untied_head,
             use_symm_2bit,
+            use_group128_lut,
+            use_hadamard_128,
         };
         let q_dim = cfg.q_dim();
         let kv_dim = cfg.kv_dim();
@@ -3245,10 +3647,10 @@ impl BitNetV7 {
         let mut blocks = Vec::with_capacity(n_layers);
         for _ in 0..n_layers {
             let n1_scale = read_f32_vec(&mut r, d_model)?;
-            let w_q = BitLinear::read_packed_ex(&mut r, q_dim, d_model, per_row_gamma, has_qkv_bias, use_symm_2bit)?;
-            let w_k = BitLinear::read_packed_ex(&mut r, kv_dim, d_model, per_row_gamma, has_qkv_bias, use_symm_2bit)?;
-            let w_v = BitLinear::read_packed_ex(&mut r, kv_dim, d_model, per_row_gamma, has_qkv_bias, use_symm_2bit)?;
-            let w_o = BitLinear::read_packed_ex(&mut r, d_model, q_dim, per_row_gamma, false, use_symm_2bit)?;
+            let w_q = BitLinear::read_packed_ex(&mut r, q_dim, d_model, per_row_gamma, has_qkv_bias, use_symm_2bit, use_group128_lut)?;
+            let w_k = BitLinear::read_packed_ex(&mut r, kv_dim, d_model, per_row_gamma, has_qkv_bias, use_symm_2bit, use_group128_lut)?;
+            let w_v = BitLinear::read_packed_ex(&mut r, kv_dim, d_model, per_row_gamma, has_qkv_bias, use_symm_2bit, use_group128_lut)?;
+            let w_o = BitLinear::read_packed_ex(&mut r, d_model, q_dim, per_row_gamma, false, use_symm_2bit, use_group128_lut)?;
             let (q_norm, k_norm) = if has_qk_norm {
                 let qs = read_f32_vec(&mut r, head_dim)?;
                 let ks = read_f32_vec(&mut r, head_dim)?;
@@ -3276,10 +3678,11 @@ impl BitNetV7 {
                         per_row_gamma,
                         false,
                         use_symm_2bit,
+                        use_group128_lut,
                     )?);
                 }
-                let w_up = BitLinear::read_packed_ex(&mut r, ffn_dim, d_model, per_row_gamma, false, use_symm_2bit)?;
-                let w_down = BitLinear::read_packed_ex(&mut r, d_model, ffn_dim, per_row_gamma, false, use_symm_2bit)?;
+                let w_up = BitLinear::read_packed_ex(&mut r, ffn_dim, d_model, per_row_gamma, false, use_symm_2bit, use_group128_lut)?;
+                let w_down = BitLinear::read_packed_ex(&mut r, d_model, ffn_dim, per_row_gamma, false, use_symm_2bit, use_group128_lut)?;
                 experts.push((w_up, w_down));
             }
             blocks.push(BitNetBlock {

@@ -359,21 +359,34 @@ mod tests {
     #[test]
     fn test_bitnet_v7_neon_packed_i8_matches_scalar_exact() {
         use crate::bitnet::{
-            BitLinear, dot_packed_symm2_i8, dot_packed_symm2_i8_scalar, dot_packed_ternary_i8,
-            dot_packed_ternary_i8_scalar, quantize_activations_i8,
+            BitLinear, dot_packed_group128_lut_i8, dot_packed_group128_lut_i8_scalar,
+            dot_packed_symm2_i8, dot_packed_symm2_i8_scalar, dot_packed_ternary_i8,
+            dot_packed_ternary_i8_scalar, f32_to_f16, fwht_block128_inplace,
+            quantize_activations_i8,
         };
         let mut rng = XorShift64::new(424242);
+        // Verify Block-128 FWHT exact orthogonality (`H(H(x)) == x`)
+        let mut v_fwht = vec![0.0f32; 384];
+        for v in &mut v_fwht { *v = rng.next_f32() * 2.0 - 1.0; }
+        let v_orig = v_fwht.clone();
+        fwht_block128_inplace(&mut v_fwht);
+        fwht_block128_inplace(&mut v_fwht);
+        for (a, b) in v_orig.iter().zip(v_fwht.iter()) {
+            assert!((a - b).abs() < 1e-5, "FWHT-128 not involutive: {a} vs {b}");
+        }
         for &in_dim in &[17usize, 48, 64, 127, 192, 512, 2048, 4113, 9728] {
             let layer = BitLinear::new_inference_random(16, in_dim, &mut rng);
             let layer2 = BitLinear::new_inference_random_mode(16, in_dim, &mut rng, true);
+            let layer2g = BitLinear::new_inference_random_group128(16, in_dim, &mut rng, 9, 30);
             let mut x_f32 = vec![0.0f32; in_dim];
             for v in &mut x_f32 {
                 *v = (rng.next_f32() * 2.0 - 1.0) * 3.5;
             }
-            let mut x_q = vec![0i8; in_dim.div_ceil(64) * 64];
+            let mut x_q = vec![0i8; in_dim.div_ceil(128) * 128];
             let scale = quantize_activations_i8(&x_f32, &mut x_q[..in_dim]);
             assert!(scale > 0.0);
 
+            let n_groups = in_dim.div_ceil(128);
             for o in 0..layer.out_dim {
                 let row = &layer.packed[o * layer.row_stride_bytes..(o + 1) * layer.row_stride_bytes];
                 let s = dot_packed_ternary_i8_scalar(row, &x_q, in_dim);
@@ -384,15 +397,25 @@ mod tests {
                 let s2 = dot_packed_symm2_i8_scalar(row2, &x_q, in_dim);
                 let d2 = dot_packed_symm2_i8(row2, &x_q, in_dim);
                 assert_eq!(s2, d2, "NEON/dispatched packed ParetoQ 2-bit dot mismatch for in_dim={in_dim}, row={o}");
+
+                let row2g = &layer2g.packed[o * layer2g.row_stride_bytes..(o + 1) * layer2g.row_stride_bytes];
+                let gs2g = &layer2g.group_scales_f16[o * n_groups..(o + 1) * n_groups];
+                let s2g = dot_packed_group128_lut_i8_scalar(row2g, gs2g, layer2g.lut_i8(), &x_q, in_dim);
+                let d2g = dot_packed_group128_lut_i8(row2g, gs2g, layer2g.lut_i8(), &x_q, in_dim);
+                assert!((s2g - d2g).abs() < 1e-4, "NEON Group-128 LUT mismatch at in_dim={in_dim}: {s2g} vs {d2g}");
             }
-            // Extreme saturation stress test: all weights = +3 (0xFF), all x_q = +127 (checks 0 int16 overflow!)
+            // Extreme saturation stress test: all weights = +3 / +30 (0xFF), all x_q = +127 (0 int16 overflow!)
             let max_w = vec![0xFFu8; in_dim.div_ceil(4)];
-            let max_x = vec![127i8; in_dim.div_ceil(64) * 64];
+            let max_x = vec![127i8; in_dim.div_ceil(128) * 128];
+            let max_gs = vec![f32_to_f16(1.0); n_groups];
             assert_eq!(
                 dot_packed_symm2_i8_scalar(&max_w, &max_x, in_dim),
                 dot_packed_symm2_i8(&max_w, &max_x, in_dim),
                 "NEON 2-bit overflow mismatch at in_dim={in_dim}"
             );
+            let sg_sat = dot_packed_group128_lut_i8_scalar(&max_w, &max_gs, [-30, -9, 9, 30], &max_x, in_dim);
+            let dg_sat = dot_packed_group128_lut_i8(&max_w, &max_gs, [-30, -9, 9, 30], &max_x, in_dim);
+            assert!((sg_sat - dg_sat).abs() < 1e-2, "NEON Group-128 saturation overflow at in_dim={in_dim}: {sg_sat} vs {dg_sat}");
 
             // Also verify multi-threaded forward_vec_i8 matches 1-thread bit-for-bit
             let big = BitLinear::new_inference_random(512, 576, &mut rng);

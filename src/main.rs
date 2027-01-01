@@ -1182,12 +1182,20 @@ fn cmd_v7_chat(args: &[String]) {
     });
     let backend_str = if let Some(ref g) = gpu_accel {
         g.label()
+    } else if model.cfg.use_group128_lut {
+        format!("CPU W2g128+FWHT NEON ({threads}T)")
     } else if model.cfg.use_symm_2bit {
         format!("CPU W2A8 ParetoQ NEON ({threads}T)")
     } else {
         format!("CPU W1.58A8 NEON ({threads}T)")
     };
-    let mode_lbl = if model.cfg.use_symm_2bit { "2.0-bit ParetoQ" } else { "1.58-bit" };
+    let mode_lbl = if model.cfg.use_group128_lut {
+        if model.cfg.use_hadamard_128 { "2.125-bit Combo Vang (FWHT-128+G128+LUT)" } else { "2.125-bit Group-128+LUT" }
+    } else if model.cfg.use_symm_2bit {
+        "2.0-bit ParetoQ"
+    } else {
+        "1.58-bit"
+    };
     println!(
         "=== BitLM v7 Pure {} Neural Chat ({} | loaded {} in {:.3}s) ===",
         mode_lbl,
@@ -1611,6 +1619,13 @@ fn cmd_v7_bench(args: &[String]) {
             "--seq-len" => cfg.max_seq_len = next_arg(args, &mut i, "--seq-len").parse().unwrap(),
             "--tokens" => tokens_to_gen = next_arg(args, &mut i, "--tokens").parse().unwrap(),
             "--threads" => threads = parse_threads(next_arg(args, &mut i, "--threads").parse().unwrap()),
+            "--swiglu" => cfg.use_swiglu = true,
+            "--combo" => {
+                cfg.use_symm_2bit = true;
+                cfg.use_group128_lut = true;
+                cfg.use_hadamard_128 = true;
+                cfg.use_swiglu = true;
+            }
             "--device" => {
                 let s = next_arg(args, &mut i, "--device");
                 req_device = ComputeDevice::parse(&s).unwrap_or_else(|e| {
@@ -1664,7 +1679,13 @@ fn cmd_v7_bench(args: &[String]) {
         model.cfg.effective_top_k(),
         model.cfg.vocab_size
     );
-    let w_lbl = if model.cfg.use_symm_2bit { "2.0-bit ParetoQ" } else { "1.58-bit ternary" };
+    let w_lbl = if model.cfg.use_group128_lut {
+        if model.cfg.use_hadamard_128 { "2.125-bit Combo Vang (FWHT-128+G128+LUT)" } else { "2.125-bit Group-128+LUT" }
+    } else if model.cfg.use_symm_2bit {
+        "2.0-bit ParetoQ"
+    } else {
+        "1.58-bit ternary"
+    };
     println!(
         "Params : {:.2}M total | {:.2}M active/tok ({:.1}%) | {:.2}M {}",
         total_p as f64 / 1e6,
