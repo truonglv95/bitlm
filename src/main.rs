@@ -1182,11 +1182,15 @@ fn cmd_v7_chat(args: &[String]) {
     });
     let backend_str = if let Some(ref g) = gpu_accel {
         g.label()
+    } else if model.cfg.use_symm_2bit {
+        format!("CPU W2A8 ParetoQ NEON ({threads}T)")
     } else {
         format!("CPU W1.58A8 NEON ({threads}T)")
     };
+    let mode_lbl = if model.cfg.use_symm_2bit { "2.0-bit ParetoQ" } else { "1.58-bit" };
     println!(
-        "=== BitLM v7 Pure 1.58-bit Neural Chat ({} | loaded {} in {:.3}s) ===",
+        "=== BitLM v7 Pure {} Neural Chat ({} | loaded {} in {:.3}s) ===",
+        mode_lbl,
         backend_str,
         load_path,
         load_s
@@ -1660,12 +1664,14 @@ fn cmd_v7_bench(args: &[String]) {
         model.cfg.effective_top_k(),
         model.cfg.vocab_size
     );
+    let w_lbl = if model.cfg.use_symm_2bit { "2.0-bit ParetoQ" } else { "1.58-bit ternary" };
     println!(
-        "Params : {:.2}M total | {:.2}M active/tok ({:.1}%) | {:.2}M 1.58-bit ternary",
+        "Params : {:.2}M total | {:.2}M active/tok ({:.1}%) | {:.2}M {}",
         total_p as f64 / 1e6,
         active_p as f64 / 1e6,
         100.0 * active_p as f64 / total_p.max(1) as f64,
-        ternary_p as f64 / 1e6
+        ternary_p as f64 / 1e6,
+        w_lbl
     );
     println!(
         "Memory : {:.2} MB packed 2-bit RAM vs {:.2} MB FP16 ({:.1}x smaller!)",

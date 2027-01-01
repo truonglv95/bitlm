@@ -42,6 +42,9 @@ const FLAG_PER_ROW_GAMMA: u32 = 1 << 2;
 const FLAG_I8_EMB: u32 = 1 << 3;
 const FLAG_QK_NORM: u32 = 1 << 4;
 const FLAG_UNTIED_HEAD: u32 = 1 << 5;
+/// When set, 2-bit packed weights use symmetric 4-level ParetoQ encoding (`00=-3, 01=-1, 10=+1, 11=+3`)
+/// instead of 1.58-bit ternary (`00=0, 01=+1, 10=-1`). Exact same 2-bit RAM/VRAM & throughput!
+pub const FLAG_SYMM_2BIT: u32 = 1 << 6;
 
 /// Minimum matrix elements (`out_dim * in_dim`) before dispatching across persistent worker threads.
 const PARALLEL_MATVEC_THRESHOLD: usize = 65_536;
@@ -59,6 +62,7 @@ enum JobKind {
         scalar_gamma: f32,
         gamma_row_ptr: *const f32,
         bias_ptr: *const f32,
+        symm_2bit: bool,
     },
     LmHeadF32 {
         emb_ptr: *const f32,
@@ -176,6 +180,7 @@ impl MatvecPool {
                 scalar_gamma,
                 gamma_row_ptr,
                 bias_ptr,
+                symm_2bit,
             } => {
                 let start = (tid * out_dim) / n_threads;
                 let end = ((tid + 1) * out_dim) / n_threads;
@@ -194,7 +199,11 @@ impl MatvecPool {
                             packed_ptr.add(o * row_stride_bytes),
                             row_stride_bytes,
                         );
-                        let acc = dot_packed_ternary_i8(p_row, x_q, in_dim);
+                        let acc = if symm_2bit {
+                            dot_packed_symm2_i8(p_row, x_q, in_dim)
+                        } else {
+                            dot_packed_ternary_i8(p_row, x_q, in_dim)
+                        };
                         let scale = if has_row_g {
                             *gamma_row_ptr.add(o) * x_scale
                         } else {
@@ -339,6 +348,8 @@ pub struct BitNetConfig {
     pub has_qk_norm: bool,
     /// When `true`, `lm_head` is stored separately from `embed_tokens` (Qwen2.5-7B, Qwen3-8B/30B).
     pub has_untied_head: bool,
+    /// When `true`, 2-bit weights use symmetric 4-level ParetoQ encoding (`{-3, -1, +1, +3}`).
+    pub use_symm_2bit: bool,
 }
 
 impl Default for BitNetConfig {
@@ -361,6 +372,7 @@ impl Default for BitNetConfig {
             head_dim_override: 0,
             has_qk_norm: false,
             has_untied_head: false,
+            use_symm_2bit: false,
         }
     }
 }
@@ -571,6 +583,118 @@ pub fn dot_packed_ternary_i8(packed_row: &[u8], x_q: &[i8], in_dim: usize) -> i3
     }
 }
 
+/// Bit-exact scalar reference dot product for **2.0-bit symmetric 4-level ParetoQ** weights
+/// (`00=-3, 01=-1, 10=+1, 11=+3`, i.e. `w = 2 * code - 3`) × INT8 activation `x_q`.
+/// Still 0 floating-point MatMuls: `±3 * x = ±((x << 1) + x)`!
+#[inline]
+pub fn dot_packed_symm2_i8_scalar(packed_row: &[u8], x_q: &[i8], in_dim: usize) -> i32 {
+    const LUT: [i32; 4] = [-3, -1, 1, 3];
+    let mut sum = 0i32;
+    let full_bytes = in_dim / 4;
+    for b in 0..full_bytes {
+        let byte = packed_row[b];
+        let base = b * 4;
+        sum += LUT[(byte & 0b11) as usize] * (x_q[base] as i32);
+        sum += LUT[((byte >> 2) & 0b11) as usize] * (x_q[base + 1] as i32);
+        sum += LUT[((byte >> 4) & 0b11) as usize] * (x_q[base + 2] as i32);
+        sum += LUT[((byte >> 6) & 0b11) as usize] * (x_q[base + 3] as i32);
+    }
+    let tail_start = full_bytes * 4;
+    if tail_start < in_dim {
+        let byte = packed_row[full_bytes];
+        for k in 0..(in_dim - tail_start) {
+            let c = ((byte >> (k * 2)) & 0b11) as usize;
+            sum += LUT[c] * (x_q[tail_start + k] as i32);
+        }
+    }
+    sum
+}
+
+/// ARM64 NEON SIMD 2.0-bit symmetric 4-level ParetoQ (`{-3, -1, +1, +3}`) × INT8 dot product:
+/// Processes **64 weights (16 bytes) per iteration** using `vqtbl1q_s8` LUT `[-3, -1, +1, +3]`
+/// + `vmlal_s8`. Exact same speed & 2 bits/weight RAM as 1.58-bit; flushes `acc16 -> acc32` every
+/// 16 chunks (`16 * 4 * 3 * 127 = 24,384 < 32,767`, zero `i16` overflow!).
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub fn dot_packed_symm2_i8_neon(packed_row: &[u8], x_q: &[i8], in_dim: usize) -> i32 {
+    use std::arch::aarch64::*;
+
+    let chunks64 = in_dim / 64;
+    let mut sum = 0i32;
+
+    if chunks64 > 0 {
+        unsafe {
+            let lut_arr: [i8; 16] = [-3, -1, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            let lut = vld1q_s8(lut_arr.as_ptr());
+            let mask3 = vdupq_n_u8(0b11);
+            let mut acc32 = vdupq_n_s32(0);
+            let mut acc16_lo = vdupq_n_s16(0);
+            let mut acc16_hi = vdupq_n_s16(0);
+
+            let w_ptr = packed_row.as_ptr();
+            let x_ptr = x_q.as_ptr();
+
+            for c in 0..chunks64 {
+                let raw = vld1q_u8(w_ptr.add(c * 16));
+                let xv = vld4q_s8(x_ptr.add(c * 64));
+
+                let c0 = vandq_u8(raw, mask3);
+                let c1 = vandq_u8(vshrq_n_u8::<2>(raw), mask3);
+                let c2 = vandq_u8(vshrq_n_u8::<4>(raw), mask3);
+                let c3 = vshrq_n_u8::<6>(raw);
+
+                let w0 = vqtbl1q_s8(lut, c0);
+                let w1 = vqtbl1q_s8(lut, c1);
+                let w2 = vqtbl1q_s8(lut, c2);
+                let w3 = vqtbl1q_s8(lut, c3);
+
+                acc16_lo = vmlal_s8(acc16_lo, vget_low_s8(w0), vget_low_s8(xv.0));
+                acc16_hi = vmlal_high_s8(acc16_hi, w0, xv.0);
+
+                acc16_lo = vmlal_s8(acc16_lo, vget_low_s8(w1), vget_low_s8(xv.1));
+                acc16_hi = vmlal_high_s8(acc16_hi, w1, xv.1);
+
+                acc16_lo = vmlal_s8(acc16_lo, vget_low_s8(w2), vget_low_s8(xv.2));
+                acc16_hi = vmlal_high_s8(acc16_hi, w2, xv.2);
+
+                acc16_lo = vmlal_s8(acc16_lo, vget_low_s8(w3), vget_low_s8(xv.3));
+                acc16_hi = vmlal_high_s8(acc16_hi, w3, xv.3);
+
+                // Flush int16 accumulators into int32 every 16 chunks (max |acc16| <= 16*4*3*127 = 24384 < 32767)
+                if (c & 15) == 15 {
+                    acc32 = vpadalq_s16(acc32, acc16_lo);
+                    acc32 = vpadalq_s16(acc32, acc16_hi);
+                    acc16_lo = vdupq_n_s16(0);
+                    acc16_hi = vdupq_n_s16(0);
+                }
+            }
+
+            acc32 = vpadalq_s16(acc32, acc16_lo);
+            acc32 = vpadalq_s16(acc32, acc16_hi);
+            sum = vaddvq_s32(acc32);
+        }
+    }
+
+    let done = chunks64 * 64;
+    if done < in_dim {
+        sum += dot_packed_symm2_i8_scalar(&packed_row[done / 4..], &x_q[done..], in_dim - done);
+    }
+    sum
+}
+
+/// Dispatched 2.0-bit symmetric ParetoQ × INT8 dot product (NEON on aarch64, scalar fallback elsewhere).
+#[inline]
+pub fn dot_packed_symm2_i8(packed_row: &[u8], x_q: &[i8], in_dim: usize) -> i32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        dot_packed_symm2_i8_neon(packed_row, x_q, in_dim)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        dot_packed_symm2_i8_scalar(packed_row, x_q, in_dim)
+    }
+}
+
 /// Exact overflow-free INT8 × INT8 dot product (ARM64 NEON `vmull_s8` + `vpadalq_s16` on aarch64).
 /// Powers 4x faster & 4x smaller INT8 Tied LM Head for 152K-vocab models like Qwen2.5!
 #[inline]
@@ -691,6 +815,8 @@ pub struct BitLinear {
     pub gamma_per_row: Vec<f32>,
     /// Optional output bias (`out_dim` floats, e.g. Qwen2 `q_proj`/`k_proj`/`v_proj`).
     pub bias: Vec<f32>,
+    /// When `true`, `packed` uses symmetric 4-level ParetoQ 2-bit encoding (`00=-3, 01=-1, 10=+1, 11=+3`).
+    pub symm_2bit: bool,
 }
 
 impl BitLinear {
@@ -715,6 +841,7 @@ impl BitLinear {
             gamma: 1.0,
             gamma_per_row: Vec::new(),
             bias: Vec::new(),
+            symm_2bit: false,
         };
         layer.quantize();
         layer
@@ -723,26 +850,39 @@ impl BitLinear {
     /// Allocates an inference-only 2-bit packed `BitLinear` with random ternary weights (`0` bytes for f32 `w/m/v/q`).
     /// Used by `bitlm v7-bench` to benchmark 100M–1B+ 1.58-bit models directly in ~2 bits/param RAM!
     pub fn new_inference_random(out_dim: usize, in_dim: usize, rng: &mut XorShift64) -> Self {
+        Self::new_inference_random_mode(out_dim, in_dim, rng, false)
+    }
+
+    pub fn new_inference_random_mode(
+        out_dim: usize,
+        in_dim: usize,
+        rng: &mut XorShift64,
+        symm_2bit: bool,
+    ) -> Self {
         let row_stride_bytes = in_dim.div_ceil(4);
         let mut packed = vec![0u8; out_dim * row_stride_bytes];
-        // Fill every 2-bit slot with balanced ternary codes in {0, 1, 2} (zero-padding trailing bits)
         for o in 0..out_dim {
             let row = &mut packed[o * row_stride_bytes..(o + 1) * row_stride_bytes];
             let full_bytes = in_dim / 4;
             for b in 0..full_bytes {
                 let r = rng.next_u64();
-                let c0 = ((r & 3) as u8) % 3;
-                let c1 = (((r >> 2) & 3) as u8) % 3;
-                let c2 = (((r >> 4) & 3) as u8) % 3;
-                let c3 = (((r >> 6) & 3) as u8) % 3;
-                row[b] = c0 | (c1 << 2) | (c2 << 4) | (c3 << 6);
+                if symm_2bit {
+                    row[b] = (r & 0xFF) as u8;
+                } else {
+                    let c0 = ((r & 3) as u8) % 3;
+                    let c1 = (((r >> 2) & 3) as u8) % 3;
+                    let c2 = (((r >> 4) & 3) as u8) % 3;
+                    let c3 = (((r >> 6) & 3) as u8) % 3;
+                    row[b] = c0 | (c1 << 2) | (c2 << 4) | (c3 << 6);
+                }
             }
             let tail = in_dim - full_bytes * 4;
             if tail > 0 {
                 let r = rng.next_u64();
                 let mut byte = 0u8;
                 for k in 0..tail {
-                    let c = (((r >> (k * 2)) & 3) as u8) % 3;
+                    let raw = ((r >> (k * 2)) & 3) as u8;
+                    let c = if symm_2bit { raw } else { raw % 3 };
                     byte |= c << (k * 2);
                 }
                 row[full_bytes] = byte;
@@ -757,9 +897,14 @@ impl BitLinear {
             v: Vec::new(),
             q: Vec::new(),
             packed,
-            gamma: (1.0f32 / in_dim as f32).sqrt(),
+            gamma: if symm_2bit {
+                (0.5f32 / in_dim as f32).sqrt()
+            } else {
+                (1.0f32 / in_dim as f32).sqrt()
+            },
             gamma_per_row: Vec::new(),
             bias: Vec::new(),
+            symm_2bit,
         }
     }
 
@@ -853,6 +998,7 @@ impl BitLinear {
                     } else {
                         std::ptr::null()
                     },
+                    symm_2bit: self.symm_2bit,
                 });
                 return;
             }
@@ -862,7 +1008,11 @@ impl BitLinear {
         let combined_scalar = self.gamma * x_scale;
         for o in 0..self.out_dim {
             let p_row = &packed[o * rs..(o + 1) * rs];
-            let acc = dot_packed_ternary_i8(p_row, x_q, in_d);
+            let acc = if self.symm_2bit {
+                dot_packed_symm2_i8(p_row, x_q, in_d)
+            } else {
+                dot_packed_ternary_i8(p_row, x_q, in_d)
+            };
             let scale = if has_row_g {
                 self.gamma_per_row[o] * x_scale
             } else {
@@ -1067,16 +1217,18 @@ impl BitLinear {
 
     /// Reads tightly packed 2-bit weights (`BITNV701`/`BITNV702` scalar gamma).
     pub fn read_packed<R: Read>(r: &mut R, out_dim: usize, in_dim: usize) -> io::Result<Self> {
-        Self::read_packed_ex(r, out_dim, in_dim, false, false)
+        Self::read_packed_ex(r, out_dim, in_dim, false, false, false)
     }
 
-    /// Reads tightly packed 2-bit weights with optional per-row `gamma` and optional `f32` bias (`BITNV703`).
+    /// Reads tightly packed 2-bit weights with optional per-row `gamma`, optional `f32` bias,
+    /// and optional symmetric 4-level ParetoQ 2-bit mode (`BITNV703`/`BITNV704`).
     pub fn read_packed_ex<R: Read>(
         r: &mut R,
         out_dim: usize,
         in_dim: usize,
         per_row_gamma: bool,
         has_bias: bool,
+        symm_2bit: bool,
     ) -> io::Result<Self> {
         let (gamma, gamma_per_row) = if per_row_gamma {
             let mut raw = vec![0u8; out_dim * 4];
@@ -1149,6 +1301,7 @@ impl BitLinear {
             gamma,
             gamma_per_row,
             bias,
+            symm_2bit,
         })
     }
 }
@@ -1456,15 +1609,16 @@ impl BitNetBlock {
             Vec::new()
         };
 
+        let symm2 = cfg.use_symm_2bit;
         let mut experts = Vec::with_capacity(n_exp);
         let mut gate_experts = Vec::new();
         for _ in 0..n_exp {
             experts.push((
-                BitLinear::new_inference_random(f, d, rng),
-                BitLinear::new_inference_random(d, f, rng),
+                BitLinear::new_inference_random_mode(f, d, rng, symm2),
+                BitLinear::new_inference_random_mode(d, f, rng, symm2),
             ));
             if cfg.use_swiglu {
-                gate_experts.push(BitLinear::new_inference_random(f, d, rng));
+                gate_experts.push(BitLinear::new_inference_random_mode(f, d, rng, symm2));
             }
         }
 
@@ -1480,10 +1634,10 @@ impl BitNetBlock {
 
         Self {
             norm1: RmsNorm::new_inference(d),
-            w_q: BitLinear::new_inference_random(q_d, d, rng),
-            w_k: BitLinear::new_inference_random(kv_d, d, rng),
-            w_v: BitLinear::new_inference_random(kv_d, d, rng),
-            w_o: BitLinear::new_inference_random(d, q_d, rng),
+            w_q: BitLinear::new_inference_random_mode(q_d, d, rng, symm2),
+            w_k: BitLinear::new_inference_random_mode(kv_d, d, rng, symm2),
+            w_v: BitLinear::new_inference_random_mode(kv_d, d, rng, symm2),
+            w_o: BitLinear::new_inference_random_mode(d, q_d, rng, symm2),
             q_norm,
             k_norm,
             norm2: RmsNorm::new_inference(d),
@@ -3037,6 +3191,7 @@ impl BitNetV7 {
         let i8_emb = (flags & FLAG_I8_EMB) != 0;
         let has_qk_norm = (flags & FLAG_QK_NORM) != 0;
         let has_untied_head = (flags & FLAG_UNTIED_HEAD) != 0;
+        let use_symm_2bit = (flags & FLAG_SYMM_2BIT) != 0;
 
         let cfg = BitNetConfig {
             vocab_size,
@@ -3056,6 +3211,7 @@ impl BitNetV7 {
             head_dim_override,
             has_qk_norm,
             has_untied_head,
+            use_symm_2bit,
         };
         let q_dim = cfg.q_dim();
         let kv_dim = cfg.kv_dim();
@@ -3089,10 +3245,10 @@ impl BitNetV7 {
         let mut blocks = Vec::with_capacity(n_layers);
         for _ in 0..n_layers {
             let n1_scale = read_f32_vec(&mut r, d_model)?;
-            let w_q = BitLinear::read_packed_ex(&mut r, q_dim, d_model, per_row_gamma, has_qkv_bias)?;
-            let w_k = BitLinear::read_packed_ex(&mut r, kv_dim, d_model, per_row_gamma, has_qkv_bias)?;
-            let w_v = BitLinear::read_packed_ex(&mut r, kv_dim, d_model, per_row_gamma, has_qkv_bias)?;
-            let w_o = BitLinear::read_packed_ex(&mut r, d_model, q_dim, per_row_gamma, false)?;
+            let w_q = BitLinear::read_packed_ex(&mut r, q_dim, d_model, per_row_gamma, has_qkv_bias, use_symm_2bit)?;
+            let w_k = BitLinear::read_packed_ex(&mut r, kv_dim, d_model, per_row_gamma, has_qkv_bias, use_symm_2bit)?;
+            let w_v = BitLinear::read_packed_ex(&mut r, kv_dim, d_model, per_row_gamma, has_qkv_bias, use_symm_2bit)?;
+            let w_o = BitLinear::read_packed_ex(&mut r, d_model, q_dim, per_row_gamma, false, use_symm_2bit)?;
             let (q_norm, k_norm) = if has_qk_norm {
                 let qs = read_f32_vec(&mut r, head_dim)?;
                 let ks = read_f32_vec(&mut r, head_dim)?;
@@ -3119,10 +3275,11 @@ impl BitNetV7 {
                         d_model,
                         per_row_gamma,
                         false,
+                        use_symm_2bit,
                     )?);
                 }
-                let w_up = BitLinear::read_packed_ex(&mut r, ffn_dim, d_model, per_row_gamma, false)?;
-                let w_down = BitLinear::read_packed_ex(&mut r, d_model, ffn_dim, per_row_gamma, false)?;
+                let w_up = BitLinear::read_packed_ex(&mut r, ffn_dim, d_model, per_row_gamma, false, use_symm_2bit)?;
+                let w_down = BitLinear::read_packed_ex(&mut r, d_model, ffn_dim, per_row_gamma, false, use_symm_2bit)?;
                 experts.push((w_up, w_down));
             }
             blocks.push(BitNetBlock {

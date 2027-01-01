@@ -83,8 +83,9 @@ pub mod gpu_impl {
         let row_u32 = bl.in_dim.div_ceil(16);
         w_packed_u32.reserve(bl.out_dim * row_u32);
 
-        // Lookup table mapping 2-bit stored code (`00=0, 01=+1, 10=-1, 11=0`) -> biased `w + 1` (`1, 2, 0, 1`)
-        const BIAS_LUT: [u32; 4] = [1, 2, 0, 1];
+        // 1.58-bit: map 2-bit stored code (`00=0, 01=+1, 10=-1, 11=0`) -> biased `w + 1` (`1, 2, 0, 1`)
+        // 2.0-bit ParetoQ (`symm_2bit=true`): keep identity (`00->0=-3, 01->1=-1, 10->2=+1, 11->3=+3`)!
+        let lut: [u32; 4] = if bl.symm_2bit { [0, 1, 2, 3] } else { [1, 2, 0, 1] };
 
         for r in 0..bl.out_dim {
             let src = &bl.packed[r * bl.row_stride_bytes..(r + 1) * bl.row_stride_bytes];
@@ -95,10 +96,10 @@ pub mod gpu_impl {
                 let base_b = wi * 4;
                 for grp in 0..4usize {
                     let byte = src.get(base_b + grp).copied().unwrap_or(0);
-                    let c0 = BIAS_LUT[(byte & 3) as usize];
-                    let c1 = BIAS_LUT[((byte >> 2) & 3) as usize];
-                    let c2 = BIAS_LUT[((byte >> 4) & 3) as usize];
-                    let c3 = BIAS_LUT[((byte >> 6) & 3) as usize];
+                    let c0 = lut[(byte & 3) as usize];
+                    let c1 = lut[((byte >> 2) & 3) as usize];
+                    let c2 = lut[((byte >> 4) & 3) as usize];
+                    let c3 = lut[((byte >> 6) & 3) as usize];
                     let sh = (grp * 2) as u32;
                     word |= (c0 << sh) | (c1 << (8 + sh)) | (c2 << (16 + sh)) | (c3 << (24 + sh));
                 }
@@ -139,9 +140,9 @@ pub mod gpu_impl {
         let total_out: usize = group.iter().map(|b| b.out_dim).sum();
         w_packed_u32.reserve(total_out * row_u32);
 
-        const BIAS_LUT: [u32; 4] = [1, 2, 0, 1];
         for bl in group {
             debug_assert_eq!(bl.in_dim, in_dim);
+            let lut: [u32; 4] = if bl.symm_2bit { [0, 1, 2, 3] } else { [1, 2, 0, 1] };
             for r in 0..bl.out_dim {
                 let src = &bl.packed[r * bl.row_stride_bytes..(r + 1) * bl.row_stride_bytes];
                 for wi in 0..row_u32 {
@@ -149,10 +150,10 @@ pub mod gpu_impl {
                     let base_b = wi * 4;
                     for grp in 0..4usize {
                         let byte = src.get(base_b + grp).copied().unwrap_or(0);
-                        let c0 = BIAS_LUT[(byte & 3) as usize];
-                        let c1 = BIAS_LUT[((byte >> 2) & 3) as usize];
-                        let c2 = BIAS_LUT[((byte >> 4) & 3) as usize];
-                        let c3 = BIAS_LUT[((byte >> 6) & 3) as usize];
+                        let c0 = lut[(byte & 3) as usize];
+                        let c1 = lut[((byte >> 2) & 3) as usize];
+                        let c2 = lut[((byte >> 4) & 3) as usize];
+                        let c3 = lut[((byte >> 6) & 3) as usize];
                         let sh = (grp * 2) as u32;
                         word |= (c0 << sh) | (c1 << (8 + sh)) | (c2 << (16 + sh)) | (c3 << (24 + sh));
                     }
@@ -796,6 +797,7 @@ pub mod gpu_impl {
 
             let inv_sqrt_hd = 1.0f32 / (hd as f32).sqrt();
             let use_swiglu_flag = if cfg.use_swiglu { 4u32 } else { 0u32 };
+            let symm2_flag = if cfg.use_symm_2bit { 128u32 } else { 0u32 };
 
             for (l_idx, lo) in layer_offs.iter().enumerate() {
                 // 1. Pre-Attn RMSNorm + Quant INT8
@@ -828,7 +830,7 @@ pub mod gpu_impl {
                         in2_off: off_xscale,
                         out_off: off_q,
                         f0: 1.0,
-                        flags: 2, // always per-row gamma
+                        flags: 2 | symm2_flag, // always per-row gamma (+ optional 2.0-bit ParetoQ)
                         row_words: qkv_rw,
                         ..Default::default()
                     },
@@ -901,7 +903,7 @@ pub mod gpu_impl {
                         in2_off: off_xscale,
                         out_off: off_x,
                         f0: osg,
-                        flags: 1 | if opr { 2 } else { 0 }, // add_residual = 1!
+                        flags: 1 | symm2_flag | if opr { 2 } else { 0 }, // add_residual = 1!
                         row_words: orw,
                         ..Default::default()
                     },
@@ -940,7 +942,7 @@ pub mod gpu_impl {
                                 in2_off: off_xscale,
                                 out_off: off_gate,
                                 f0: 1.0,
-                                flags: 2,
+                                flags: 2 | symm2_flag,
                                 row_words: fgu_rw,
                                 ..Default::default()
                             },
@@ -960,7 +962,7 @@ pub mod gpu_impl {
                                 in2_off: off_xscale,
                                 out_off: off_up,
                                 f0: usg,
-                                flags: if upr { 2 } else { 0 },
+                                flags: symm2_flag | if upr { 2 } else { 0 },
                                 row_words: urw,
                                 ..Default::default()
                             },
@@ -993,7 +995,7 @@ pub mod gpu_impl {
                             in2_off: off_xscale,
                             out_off: off_x,
                             f0: dsg,
-                            flags: 1 | if dpr { 2 } else { 0 }, // add_residual = 1!
+                            flags: 1 | symm2_flag | if dpr { 2 } else { 0 }, // add_residual = 1!
                             row_words: drw,
                             ..Default::default()
                         },
@@ -1046,7 +1048,7 @@ pub mod gpu_impl {
                                     aux2: gws,
                                     aux3: ggs,
                                     f0: gsg,
-                                    flags: 8 | if gpr { 2 } else { 0 },
+                                    flags: 8 | symm2_flag | if gpr { 2 } else { 0 },
                                     row_words: grw,
                                     ..Default::default()
                                 },
@@ -1069,7 +1071,7 @@ pub mod gpu_impl {
                                 aux2: uws,
                                 aux3: ugs,
                                 f0: usg,
-                                flags: 8 | if upr { 2 } else { 0 },
+                                flags: 8 | symm2_flag | if upr { 2 } else { 0 },
                                 row_words: urw,
                                 ..Default::default()
                             },
@@ -1105,7 +1107,7 @@ pub mod gpu_impl {
                                 aux2: dws,
                                 aux3: dgs,
                                 f0: dsg,
-                                flags: 1 | 8 | 64 | if dpr { 2 } else { 0 }, // residual + moe + expert_scale!
+                                flags: 1 | 8 | 64 | symm2_flag | if dpr { 2 } else { 0 }, // residual + moe + expert_scale!
                                 row_words: drw,
                                 ..Default::default()
                             },
@@ -1685,6 +1687,27 @@ mod tests {
         };
         let m_moe = BitNetV7::new_inference_random(cfg_moe, BpeTokenizer::byte_level());
         assert_cpu_gpu_parity(&m_moe, "SparseMoE-16E-Top2", 2e-2);
+
+        // 4. Qwen3 BITNV704 2.0-bit Symmetric ParetoQ (`{-3, -1, +1, +3}`)
+        let cfg_paretoq2 = BitNetConfig {
+            vocab_size: 257,
+            d_model: 96,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim_override: 32,
+            ffn_dim: 192,
+            num_experts: 1,
+            top_k: 1,
+            max_seq_len: 64,
+            use_swiglu: true,
+            has_qk_norm: true,
+            use_symm_2bit: true,
+            seed: 2027,
+            ..Default::default()
+        };
+        let m_paretoq2 = BitNetV7::new_inference_random(cfg_paretoq2, BpeTokenizer::byte_level());
+        assert_cpu_gpu_parity(&m_paretoq2, "Qwen3-ParetoQ-2bit", 3e-2);
     }
 }
 

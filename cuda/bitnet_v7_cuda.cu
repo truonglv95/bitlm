@@ -42,6 +42,15 @@ __device__ __forceinline__ int32_t decode_4x2bit_to_4xi8(uint32_t b) {
     return (w0 & 0xFF) | ((w1 & 0xFF) << 8) | ((w2 & 0xFF) << 16) | ((w3 & 0xFF) << 24);
 }
 
+// Branchless unpack of 1 byte (4 x 2.0-bit ParetoQ weights: 0->-3, 1->-1, 2->+1, 3->+3, i.e. 2*c-3) -> 4 x int8_t.
+__device__ __forceinline__ int32_t decode_4x2bit_to_4xi8_symm2(uint32_t b) {
+    int32_t w0 = ((int32_t)(b & 3u) << 1) - 3;
+    int32_t w1 = ((int32_t)((b >> 2u) & 3u) << 1) - 3;
+    int32_t w2 = ((int32_t)((b >> 4u) & 3u) << 1) - 3;
+    int32_t w3 = ((int32_t)((b >> 6u) & 3u) << 1) - 3;
+    return (w0 & 0xFF) | ((w1 & 0xFF) << 8) | ((w2 & 0xFF) << 16) | ((w3 & 0xFF) << 24);
+}
+
 __device__ __forceinline__ int32_t warp_reduce_sum_i32(int32_t v) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -218,6 +227,12 @@ __global__ void k_quant_i8_vec(
 //    Row is padded to multiple of 16 bytes (64 weights = 1 `uint4` = 4 `uint32_t`).
 //    Each lane processes 64 ternary weights per iteration via 16 hardware `__dp4a` instructions!
 // ------------------------------------------------------------------------------
+template <bool SYMM2>
+__device__ __forceinline__ int32_t decode_4x2bit(uint32_t b) {
+    return SYMM2 ? decode_4x2bit_to_4xi8_symm2(b) : decode_4x2bit_to_4xi8(b);
+}
+
+template <bool SYMM2>
 __global__ void k_ternary_gemv_dp4a(
     const uint32_t* __restrict__ w_packed, // row_stride_u32 = ceil(in_dim / 64) * 4
     const int32_t* __restrict__ xq_packed, // ceil(in_dim / 4) int32_t words
@@ -264,31 +279,31 @@ __global__ void k_ternary_gemv_dp4a(
 
         // Word 0 (weights 0..15)
         int4 x0 = x_vec4[xb + 0u];
-        acc = dp4a_i8(decode_4x2bit_to_4xi8(wv.x & 0xFFu), x0.x, acc);
-        acc = dp4a_i8(decode_4x2bit_to_4xi8((wv.x >> 8u) & 0xFFu), x0.y, acc);
-        acc = dp4a_i8(decode_4x2bit_to_4xi8((wv.x >> 16u) & 0xFFu), x0.z, acc);
-        acc = dp4a_i8(decode_4x2bit_to_4xi8((wv.x >> 24u) & 0xFFu), x0.w, acc);
+        acc = dp4a_i8(decode_4x2bit<SYMM2>(wv.x & 0xFFu), x0.x, acc);
+        acc = dp4a_i8(decode_4x2bit<SYMM2>((wv.x >> 8u) & 0xFFu), x0.y, acc);
+        acc = dp4a_i8(decode_4x2bit<SYMM2>((wv.x >> 16u) & 0xFFu), x0.z, acc);
+        acc = dp4a_i8(decode_4x2bit<SYMM2>((wv.x >> 24u) & 0xFFu), x0.w, acc);
 
         // Word 1 (weights 16..31)
         int4 x1 = x_vec4[xb + 1u];
-        acc = dp4a_i8(decode_4x2bit_to_4xi8(wv.y & 0xFFu), x1.x, acc);
-        acc = dp4a_i8(decode_4x2bit_to_4xi8((wv.y >> 8u) & 0xFFu), x1.y, acc);
-        acc = dp4a_i8(decode_4x2bit_to_4xi8((wv.y >> 16u) & 0xFFu), x1.z, acc);
-        acc = dp4a_i8(decode_4x2bit_to_4xi8((wv.y >> 24u) & 0xFFu), x1.w, acc);
+        acc = dp4a_i8(decode_4x2bit<SYMM2>(wv.y & 0xFFu), x1.x, acc);
+        acc = dp4a_i8(decode_4x2bit<SYMM2>((wv.y >> 8u) & 0xFFu), x1.y, acc);
+        acc = dp4a_i8(decode_4x2bit<SYMM2>((wv.y >> 16u) & 0xFFu), x1.z, acc);
+        acc = dp4a_i8(decode_4x2bit<SYMM2>((wv.y >> 24u) & 0xFFu), x1.w, acc);
 
         // Word 2 (weights 32..47)
         int4 x2 = x_vec4[xb + 2u];
-        acc = dp4a_i8(decode_4x2bit_to_4xi8(wv.z & 0xFFu), x2.x, acc);
-        acc = dp4a_i8(decode_4x2bit_to_4xi8((wv.z >> 8u) & 0xFFu), x2.y, acc);
-        acc = dp4a_i8(decode_4x2bit_to_4xi8((wv.z >> 16u) & 0xFFu), x2.z, acc);
-        acc = dp4a_i8(decode_4x2bit_to_4xi8((wv.z >> 24u) & 0xFFu), x2.w, acc);
+        acc = dp4a_i8(decode_4x2bit<SYMM2>(wv.z & 0xFFu), x2.x, acc);
+        acc = dp4a_i8(decode_4x2bit<SYMM2>((wv.z >> 8u) & 0xFFu), x2.y, acc);
+        acc = dp4a_i8(decode_4x2bit<SYMM2>((wv.z >> 16u) & 0xFFu), x2.z, acc);
+        acc = dp4a_i8(decode_4x2bit<SYMM2>((wv.z >> 24u) & 0xFFu), x2.w, acc);
 
         // Word 3 (weights 48..63)
         int4 x3 = x_vec4[xb + 3u];
-        acc = dp4a_i8(decode_4x2bit_to_4xi8(wv.w & 0xFFu), x3.x, acc);
-        acc = dp4a_i8(decode_4x2bit_to_4xi8((wv.w >> 8u) & 0xFFu), x3.y, acc);
-        acc = dp4a_i8(decode_4x2bit_to_4xi8((wv.w >> 16u) & 0xFFu), x3.z, acc);
-        acc = dp4a_i8(decode_4x2bit_to_4xi8((wv.w >> 24u) & 0xFFu), x3.w, acc);
+        acc = dp4a_i8(decode_4x2bit<SYMM2>(wv.w & 0xFFu), x3.x, acc);
+        acc = dp4a_i8(decode_4x2bit<SYMM2>((wv.w >> 8u) & 0xFFu), x3.y, acc);
+        acc = dp4a_i8(decode_4x2bit<SYMM2>((wv.w >> 16u) & 0xFFu), x3.z, acc);
+        acc = dp4a_i8(decode_4x2bit<SYMM2>((wv.w >> 24u) & 0xFFu), x3.w, acc);
     }
 
     acc = warp_reduce_sum_i32(acc);
@@ -694,6 +709,7 @@ struct BitNetV7CudaCtx {
     int has_qk_norm = 0;
     int emb_is_f32 = 0;
     int untied_head = 0;
+    int symm_2bit = 0;
     uint32_t head_rs_i32 = 0;
     uint32_t pos = 0;
     uint64_t vram_bytes = 0;
@@ -759,6 +775,41 @@ struct BitNetV7CudaCtx {
     }
 };
 
+inline void launch_gemv_dp4a(
+    int symm_2bit,
+    cudaStream_t st,
+    const uint32_t* w_packed,
+    const int32_t* xq_packed,
+    const float* x_scale_ptr,
+    const float* gamma_row,
+    float scalar_gamma,
+    const float* bias,
+    float* out,
+    uint32_t out_dim,
+    uint32_t row_stride_u32,
+    int add_residual,
+    const uint32_t* top_idx_ptr,
+    const float* top_w_ptr,
+    uint32_t k_slot,
+    size_t expert_w_stride_u32,
+    size_t expert_g_stride
+) {
+    uint32_t blocks = (out_dim + 3u) / 4u;
+    if (symm_2bit) {
+        k_ternary_gemv_dp4a<true><<<blocks, 128u, 0, st>>>(
+            w_packed, xq_packed, x_scale_ptr, gamma_row, scalar_gamma, bias, out,
+            out_dim, row_stride_u32, add_residual, top_idx_ptr, top_w_ptr, k_slot,
+            expert_w_stride_u32, expert_g_stride
+        );
+    } else {
+        k_ternary_gemv_dp4a<false><<<blocks, 128u, 0, st>>>(
+            w_packed, xq_packed, x_scale_ptr, gamma_row, scalar_gamma, bias, out,
+            out_dim, row_stride_u32, add_residual, top_idx_ptr, top_w_ptr, k_slot,
+            expert_w_stride_u32, expert_g_stride
+        );
+    }
+}
+
 void run_body_layers(BitNetV7CudaCtx* c, uint32_t token_id, uint32_t cur_pos) {
     cudaStream_t st = c->stream;
     k_embed_lookup<<<(c->d_model + 255u) / 256u, 256u, 0, st>>>(
@@ -776,17 +827,17 @@ void run_body_layers(BitNetV7CudaCtx* c, uint32_t token_id, uint32_t cur_pos) {
         k_rms_norm_quant_i8<<<1, 256, 0, st>>>(c->d_x, L.norm1, c->d_n1, c->d_xq, c->d_xscale, c->d_model, c->rms_eps);
 
         // 2. Q / K / V 2-bit __dp4a GEMVs
-        k_ternary_gemv_dp4a<<<(c->q_dim + 3u) / 4u, 128u, 0, st>>>(
-            L.wq_p, c->d_xq, c->d_xscale, L.wq_g, L.wq_sg, L.wq_b, c->d_q, c->q_dim, L.wq_rs, 0,
-            nullptr, nullptr, 0, 0, 0
+        launch_gemv_dp4a(
+            c->symm_2bit, st, L.wq_p, c->d_xq, c->d_xscale, L.wq_g, L.wq_sg, L.wq_b,
+            c->d_q, c->q_dim, L.wq_rs, 0, nullptr, nullptr, 0, 0, 0
         );
-        k_ternary_gemv_dp4a<<<(c->kv_dim + 3u) / 4u, 128u, 0, st>>>(
-            L.wk_p, c->d_xq, c->d_xscale, L.wk_g, L.wk_sg, L.wk_b, c->d_k, c->kv_dim, L.wk_rs, 0,
-            nullptr, nullptr, 0, 0, 0
+        launch_gemv_dp4a(
+            c->symm_2bit, st, L.wk_p, c->d_xq, c->d_xscale, L.wk_g, L.wk_sg, L.wk_b,
+            c->d_k, c->kv_dim, L.wk_rs, 0, nullptr, nullptr, 0, 0, 0
         );
-        k_ternary_gemv_dp4a<<<(c->kv_dim + 3u) / 4u, 128u, 0, st>>>(
-            L.wv_p, c->d_xq, c->d_xscale, L.wv_g, L.wv_sg, L.wv_b, c->d_v, c->kv_dim, L.wv_rs, 0,
-            nullptr, nullptr, 0, 0, 0
+        launch_gemv_dp4a(
+            c->symm_2bit, st, L.wv_p, c->d_xq, c->d_xscale, L.wv_g, L.wv_sg, L.wv_b,
+            c->d_v, c->kv_dim, L.wv_rs, 0, nullptr, nullptr, 0, 0, 0
         );
 
         // 3. Fused QK-RMSNorm + Interleaved RoPE + FP16 KV-Cache Write
@@ -804,9 +855,9 @@ void run_body_layers(BitNetV7CudaCtx* c, uint32_t token_id, uint32_t cur_pos) {
 
         // 5. Quantize attn_out -> O-proj (+ residual into d_x)
         k_quant_i8_vec<<<1, 256, 0, st>>>(c->d_attn_out, c->d_xq, c->d_xscale, c->q_dim);
-        k_ternary_gemv_dp4a<<<(c->d_model + 3u) / 4u, 128u, 0, st>>>(
-            L.wo_p, c->d_xq, c->d_xscale, L.wo_g, L.wo_sg, nullptr, c->d_x, c->d_model, L.wo_rs, 1,
-            nullptr, nullptr, 0, 0, 0
+        launch_gemv_dp4a(
+            c->symm_2bit, st, L.wo_p, c->d_xq, c->d_xscale, L.wo_g, L.wo_sg, nullptr,
+            c->d_x, c->d_model, L.wo_rs, 1, nullptr, nullptr, 0, 0, 0
         );
 
         // 6. Pre-FFN RMSNorm + Quant INT8
@@ -815,19 +866,19 @@ void run_body_layers(BitNetV7CudaCtx* c, uint32_t token_id, uint32_t cur_pos) {
         // 7. Dense or Sparse MoE FFN
         if (c->num_experts == 1u) {
             if (c->use_swiglu && L.gate_p != nullptr) {
-                k_ternary_gemv_dp4a<<<(c->ffn_dim + 3u) / 4u, 128u, 0, st>>>(
-                    L.gate_p, c->d_xq, c->d_xscale, L.gate_g, L.gate_sg, nullptr, c->d_gate, c->ffn_dim, L.gate_rs, 0,
-                    nullptr, nullptr, 0, 0, 0
+                launch_gemv_dp4a(
+                    c->symm_2bit, st, L.gate_p, c->d_xq, c->d_xscale, L.gate_g, L.gate_sg, nullptr,
+                    c->d_gate, c->ffn_dim, L.gate_rs, 0, nullptr, nullptr, 0, 0, 0
                 );
             }
-            k_ternary_gemv_dp4a<<<(c->ffn_dim + 3u) / 4u, 128u, 0, st>>>(
-                L.up_p, c->d_xq, c->d_xscale, L.up_g, L.up_sg, nullptr, c->d_up, c->ffn_dim, L.up_rs, 0,
-                nullptr, nullptr, 0, 0, 0
+            launch_gemv_dp4a(
+                c->symm_2bit, st, L.up_p, c->d_xq, c->d_xscale, L.up_g, L.up_sg, nullptr,
+                c->d_up, c->ffn_dim, L.up_rs, 0, nullptr, nullptr, 0, 0, 0
             );
             k_ffn_act_quant_i8<<<1, 256, 0, st>>>(c->d_gate, c->d_up, c->d_xq, c->d_xscale, c->ffn_dim, c->use_swiglu);
-            k_ternary_gemv_dp4a<<<(c->d_model + 3u) / 4u, 128u, 0, st>>>(
-                L.dn_p, c->d_xq, c->d_xscale, L.dn_g, L.dn_sg, nullptr, c->d_x, c->d_model, L.dn_rs, 1,
-                nullptr, nullptr, 0, 0, 0
+            launch_gemv_dp4a(
+                c->symm_2bit, st, L.dn_p, c->d_xq, c->d_xscale, L.dn_g, L.dn_sg, nullptr,
+                c->d_x, c->d_model, L.dn_rs, 1, nullptr, nullptr, 0, 0, 0
             );
         } else {
             k_moe_router_topk<<<1, 256, 0, st>>>(
@@ -838,19 +889,19 @@ void run_body_layers(BitNetV7CudaCtx* c, uint32_t token_id, uint32_t cur_pos) {
                     k_quant_i8_vec<<<1, 256, 0, st>>>(c->d_n1, c->d_xq, c->d_xscale, c->d_model);
                 }
                 if (c->use_swiglu && L.gate_p != nullptr) {
-                    k_ternary_gemv_dp4a<<<(c->ffn_dim + 3u) / 4u, 128u, 0, st>>>(
-                        L.gate_p, c->d_xq, c->d_xscale, L.gate_g, L.gate_sg, nullptr, c->d_gate, c->ffn_dim, L.gate_rs, 0,
-                        c->d_top_idx, nullptr, ki, L.gate_w_stride, L.gate_g_stride
+                    launch_gemv_dp4a(
+                        c->symm_2bit, st, L.gate_p, c->d_xq, c->d_xscale, L.gate_g, L.gate_sg, nullptr,
+                        c->d_gate, c->ffn_dim, L.gate_rs, 0, c->d_top_idx, nullptr, ki, L.gate_w_stride, L.gate_g_stride
                     );
                 }
-                k_ternary_gemv_dp4a<<<(c->ffn_dim + 3u) / 4u, 128u, 0, st>>>(
-                    L.up_p, c->d_xq, c->d_xscale, L.up_g, L.up_sg, nullptr, c->d_up, c->ffn_dim, L.up_rs, 0,
-                    c->d_top_idx, nullptr, ki, L.up_w_stride, L.up_g_stride
+                launch_gemv_dp4a(
+                    c->symm_2bit, st, L.up_p, c->d_xq, c->d_xscale, L.up_g, L.up_sg, nullptr,
+                    c->d_up, c->ffn_dim, L.up_rs, 0, c->d_top_idx, nullptr, ki, L.up_w_stride, L.up_g_stride
                 );
                 k_ffn_act_quant_i8<<<1, 256, 0, st>>>(c->d_gate, c->d_up, c->d_xq, c->d_xscale, c->ffn_dim, c->use_swiglu);
-                k_ternary_gemv_dp4a<<<(c->d_model + 3u) / 4u, 128u, 0, st>>>(
-                    L.dn_p, c->d_xq, c->d_xscale, L.dn_g, L.dn_sg, nullptr, c->d_x, c->d_model, L.dn_rs, 1,
-                    c->d_top_idx, c->d_top_w, ki, L.dn_w_stride, L.dn_g_stride
+                launch_gemv_dp4a(
+                    c->symm_2bit, st, L.dn_p, c->d_xq, c->d_xscale, L.dn_g, L.dn_sg, nullptr,
+                    c->d_x, c->d_model, L.dn_rs, 1, c->d_top_idx, c->d_top_w, ki, L.dn_w_stride, L.dn_g_stride
                 );
             }
         }
@@ -894,6 +945,7 @@ void* bitnet_v7_cuda_create(
     int has_qk_norm,
     int emb_is_f32,
     int untied_head,
+    int symm_2bit,
     const int8_t* emb_q,
     const float* emb_scale_or_f32,
     const int32_t* head_q_packed,
@@ -928,6 +980,7 @@ void* bitnet_v7_cuda_create(
     c->has_qk_norm = has_qk_norm;
     c->emb_is_f32 = emb_is_f32;
     c->untied_head = untied_head;
+    c->symm_2bit = symm_2bit;
     c->head_rs_i32 = head_rs_i32;
     c->layers.resize(n_layers);
 

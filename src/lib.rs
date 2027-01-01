@@ -359,11 +359,13 @@ mod tests {
     #[test]
     fn test_bitnet_v7_neon_packed_i8_matches_scalar_exact() {
         use crate::bitnet::{
-            BitLinear, dot_packed_ternary_i8, dot_packed_ternary_i8_scalar, quantize_activations_i8,
+            BitLinear, dot_packed_symm2_i8, dot_packed_symm2_i8_scalar, dot_packed_ternary_i8,
+            dot_packed_ternary_i8_scalar, quantize_activations_i8,
         };
         let mut rng = XorShift64::new(424242);
-        for &in_dim in &[17usize, 48, 64, 127, 192, 512, 2048, 4113] {
+        for &in_dim in &[17usize, 48, 64, 127, 192, 512, 2048, 4113, 9728] {
             let layer = BitLinear::new_inference_random(16, in_dim, &mut rng);
+            let layer2 = BitLinear::new_inference_random_mode(16, in_dim, &mut rng, true);
             let mut x_f32 = vec![0.0f32; in_dim];
             for v in &mut x_f32 {
                 *v = (rng.next_f32() * 2.0 - 1.0) * 3.5;
@@ -377,7 +379,20 @@ mod tests {
                 let s = dot_packed_ternary_i8_scalar(row, &x_q, in_dim);
                 let d = dot_packed_ternary_i8(row, &x_q, in_dim);
                 assert_eq!(s, d, "NEON/dispatched packed ternary dot mismatch for in_dim={in_dim}, row={o}");
+
+                let row2 = &layer2.packed[o * layer2.row_stride_bytes..(o + 1) * layer2.row_stride_bytes];
+                let s2 = dot_packed_symm2_i8_scalar(row2, &x_q, in_dim);
+                let d2 = dot_packed_symm2_i8(row2, &x_q, in_dim);
+                assert_eq!(s2, d2, "NEON/dispatched packed ParetoQ 2-bit dot mismatch for in_dim={in_dim}, row={o}");
             }
+            // Extreme saturation stress test: all weights = +3 (0xFF), all x_q = +127 (checks 0 int16 overflow!)
+            let max_w = vec![0xFFu8; in_dim.div_ceil(4)];
+            let max_x = vec![127i8; in_dim.div_ceil(64) * 64];
+            assert_eq!(
+                dot_packed_symm2_i8_scalar(&max_w, &max_x, in_dim),
+                dot_packed_symm2_i8(&max_w, &max_x, in_dim),
+                "NEON 2-bit overflow mismatch at in_dim={in_dim}"
+            );
 
             // Also verify multi-threaded forward_vec_i8 matches 1-thread bit-for-bit
             let big = BitLinear::new_inference_random(512, 576, &mut rng);

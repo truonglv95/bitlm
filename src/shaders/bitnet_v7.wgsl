@@ -309,11 +309,18 @@ fn ternary_gemv_w158a8(
         let per_row = (p.flags & 2u) != 0u;
         let has_bias = p.bias_off != 0xFFFFFFFFu;
         let add_res = (p.flags & 1u) != 0u;
+        let is_symm2 = (p.flags & 128u) != 0u;
 
         for (var k = 0u; k < 4u; k += 1u) {
             let r = row0 + k;
             if (r < out_dim) {
-                let raw_dot = total[k] * 32385.0 - q_sum; // 255.0 * 127.0 = 32385.0
+                // 1.58-bit: w = code - 1 -> 255*127 = 32385.0
+                // 2.0-bit ParetoQ: w = 2*code - 3 -> 2*255*127 = 64770.0
+                let raw_dot = select(
+                    total[k] * 32385.0 - q_sum,
+                    total[k] * 64770.0 - 3.0 * q_sum,
+                    is_symm2,
+                );
                 let g = select(p.f0, w_meta[g_base + r], per_row);
                 var val = raw_dot * (g * x_scale);
                 if (has_bias) {
