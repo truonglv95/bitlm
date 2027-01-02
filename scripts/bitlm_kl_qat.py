@@ -871,7 +871,7 @@ class StochasticBF16AdamW8bit(torch.optim.Optimizer):
         eps: float = 1e-8,
         weight_decay: float = 0.01,
         block_size: int = 256,
-        chunk_elems: int = 1_048_576,
+        chunk_elems: int = 4_194_304,
         cpu_offload: bool = False,
     ):
         defaults = dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay)
@@ -2231,8 +2231,16 @@ def main():
         if args.save_every > 0 and step % args.save_every == 0 and step < args.steps:
             pt_p = args.out.replace(".bitnet", ".resume.pt")
             os.makedirs(os.path.dirname(os.path.abspath(pt_p)), exist_ok=True)
-            torch.save({"model": student.state_dict(), "opt": opt.state_dict(), "step": step, "best_ppl": best_ppl}, pt_p)
-            print(f"  [Saved resume] {pt_p}")
+            try:
+                torch.save({"model": student.state_dict(), "opt": opt.state_dict(), "step": step, "best_ppl": best_ppl}, pt_p)
+                print(f"  [Saved resume] {pt_p}")
+            except Exception as e:
+                if os.path.exists(pt_p):
+                    try:
+                        os.remove(pt_p)
+                    except OSError:
+                        pass
+                print(f"  [WARN] Skipped resume save ({e}); continuing training safely!")
 
     SmoothBitLinear.quant_lambda = 1.0
     _export_and_maybe_push("final", args.steps)

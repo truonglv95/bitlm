@@ -1,20 +1,28 @@
-"""Augment `data/qat_en_vi_code/train.jsonl` with leakage-free no-think ChatML QA/MC examples from official TRAIN splits."""
+"""Augment `<data_dir>/train.jsonl` with leakage-free no-think ChatML QA/MC examples from official TRAIN splits."""
+import argparse
 import json
 import random
 from pathlib import Path
 from datasets import load_dataset
 
-DATA_DIR = Path("data/qat_en_vi_code")
-BASE_TRAIN = DATA_DIR / "train.jsonl"
-BACKUP_TRAIN = DATA_DIR / "train_base_backup.jsonl"
-
 
 def main() -> None:
-    if not BACKUP_TRAIN.exists():
-        BACKUP_TRAIN.write_bytes(BASE_TRAIN.read_bytes())
-        print(f"Backed up original train.jsonl -> {BACKUP_TRAIN}")
+    ap = argparse.ArgumentParser(description="Augment QAT train.jsonl with leak-free no-think ChatML QA/MC train splits")
+    ap.add_argument("--data-dir", type=str, default="data/qat_en_vi_code", help="Target data directory containing train.jsonl")
+    ap.add_argument("--viquad-limit", type=int, default=2500)
+    ap.add_argument("--gsm8k-limit", type=int, default=1500)
+    args = ap.parse_args()
 
-    base_rows = [json.loads(line) for line in BACKUP_TRAIN.open("r", encoding="utf-8") if line.strip()]
+    data_dir = Path(args.data_dir)
+    base_train = data_dir / "train.jsonl"
+    backup_train = data_dir / "train_base_backup.jsonl"
+    assert base_train.exists(), f"Missing {base_train}"
+
+    if not backup_train.exists():
+        backup_train.write_bytes(base_train.read_bytes())
+        print(f"Backed up original train.jsonl -> {backup_train}")
+
+    base_rows = [json.loads(line) for line in backup_train.open("r", encoding="utf-8") if line.strip()]
     extra_rows = []
 
     # 1. AI2 ARC-Easy TRAIN split (test split is reserved for eval)
@@ -38,6 +46,7 @@ def main() -> None:
     # 2. UIT-ViQuAD 2.0 TRAIN split (validation split is reserved for eval)
     print("[2/3] Loading taidng/UIT-ViQuAD2.0 (train)...")
     ds_vq = load_dataset("taidng/UIT-ViQuAD2.0", split="train")
+    vq_cnt = 0
     for r in ds_vq:
         ans = r.get("answers", {}).get("text", [])
         if not ans:
@@ -48,12 +57,14 @@ def main() -> None:
             f"<|im_start|>assistant\n<think>\n\n</think>\n\n{ans[0]}<|im_end|>"
         )
         extra_rows.append({"domain": "viquad_train_nothink", "text": txt})
-        if len([x for x in extra_rows if x["domain"] == "viquad_train_nothink"]) >= 2500:
+        vq_cnt += 1
+        if vq_cnt >= args.viquad_limit:
             break
 
     # 3. GSM8K TRAIN split (test split is reserved for eval)
     print("[3/3] Loading openai/gsm8k (train)...")
     ds_gsm = load_dataset("openai/gsm8k", "main", split="train")
+    gsm_cnt = 0
     for r in ds_gsm:
         p = f"Solve step by step and end with the final number.\nQuestion: {r['question']}\nAnswer:"
         ans = r["answer"].replace("#### ", "Final answer: ")
@@ -62,16 +73,17 @@ def main() -> None:
             f"<|im_start|>assistant\n<think>\n\n</think>\n\n{ans}<|im_end|>"
         )
         extra_rows.append({"domain": "gsm8k_train_nothink", "text": txt})
-        if len([x for x in extra_rows if x["domain"] == "gsm8k_train_nothink"]) >= 1500:
+        gsm_cnt += 1
+        if gsm_cnt >= args.gsm8k_limit:
             break
 
     rng = random.Random(42)
     combined = base_rows + extra_rows
     rng.shuffle(combined)
-    with BASE_TRAIN.open("w", encoding="utf-8") as f:
+    with base_train.open("w", encoding="utf-8") as f:
         for row in combined:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
-    print(f"Wrote {len(combined)} rows ({len(base_rows)} base + {len(extra_rows)} no-think QA/MC train) -> {BASE_TRAIN}")
+    print(f"Wrote {len(combined)} rows ({len(base_rows)} base + {len(extra_rows)} no-think QA/MC train) -> {base_train}")
 
 
 if __name__ == "__main__":
