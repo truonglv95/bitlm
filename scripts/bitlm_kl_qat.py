@@ -196,6 +196,9 @@ def enable_compiled_qat_kernels() -> bool:
     if not hasattr(torch, "compile"):
         return False
     try:
+        if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
+            torch._dynamo.config.force_parameter_static_shapes = False
+            torch._dynamo.config.cache_size_limit = 64
         _QUANT_W_2G_FN = torch.compile(_quant_w_2g_ste_full, dynamic=True)
         _QUANT_W_SYMM2_FN = torch.compile(_quant_w_symm2_ste_full, dynamic=True)
         _QUANT_W_TERN_FN = torch.compile(_quant_w_ternary_ste_full, dynamic=True)
