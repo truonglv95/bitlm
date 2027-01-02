@@ -410,6 +410,9 @@ pub mod gpu_impl {
         pub backend_label: String,
         pub vocab_size: usize,
         pub max_seq_len: usize,
+        pub d_model: usize,
+        pub gpu_layers: usize,
+        pub total_layers: usize,
         pub vram_bytes: u64,
         pub pos: usize,
 
@@ -433,6 +436,7 @@ pub mod gpu_impl {
         bg2_list: Vec<wgpu::BindGroup>,
 
         step_buf: wgpu::Buffer,
+        act_buf: wgpu::Buffer,
         logits_buf: wgpu::Buffer,
         top_idx_buf: wgpu::Buffer,
         readback_u32: wgpu::Buffer,
@@ -444,6 +448,14 @@ pub mod gpu_impl {
 
     impl BitNetV7Gpu {
         pub fn new(model: &BitNetV7, req: ComputeDevice) -> Result<Self, String> {
+            Self::new_with_gpu_layers(model, req, None)
+        }
+
+        pub fn new_with_gpu_layers(
+            model: &BitNetV7,
+            req: ComputeDevice,
+            gpu_layers: Option<usize>,
+        ) -> Result<Self, String> {
             let t0 = Instant::now();
             let backends = match req {
                 ComputeDevice::Metal => wgpu::Backends::METAL,
@@ -495,6 +507,8 @@ pub mod gpu_impl {
             let n_kvh = cfg.kv_heads();
             let f = cfg.ffn_dim;
             let n_layers = cfg.n_layers;
+            let n_gpu = gpu_layers.unwrap_or(n_layers).min(n_layers);
+            let is_hybrid = n_gpu < n_layers;
             let n_exp = cfg.effective_experts();
             let top_k = cfg.effective_top_k();
             let v_size = cfg.vocab_size;
@@ -649,7 +663,7 @@ pub mod gpu_impl {
             aux_data.extend_from_slice(&model.final_norm.scale);
 
             // Exact FP32 KV cache (matches CPU `KvCache` precision 100% across 36+ layers!)
-            let kv_elems = n_layers * 2 * max_seq * kv_d;
+            let kv_elems = n_gpu.max(1) * 2 * max_seq * kv_d;
             let kv_bytes = (kv_elems * 4).max(16) as u64;
 
             let mut vram_bytes: u64 = 0;
@@ -688,7 +702,7 @@ pub mod gpu_impl {
             let act_buf = mk_buf_zero(
                 "act_buf",
                 (act_total_f32 * 4) as u64,
-                wgpu::BufferUsages::STORAGE,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 &mut vram_bytes,
             );
             let xq_buf = mk_buf_zero(
@@ -711,7 +725,7 @@ pub mod gpu_impl {
             );
             let logits_buf = mk_buf_zero(
                 "logits_buf",
-                (v_size * 4) as u64,
+                if is_hybrid { 16 } else { (v_size * 4) as u64 },
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 &mut vram_bytes,
             );
@@ -729,7 +743,7 @@ pub mod gpu_impl {
             });
             let readback_logits = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("readback_logits"),
-                size: (v_size * 4).max(16) as u64,
+                size: if is_hybrid { (d * 4).max(16) as u64 } else { (v_size * 4).max(16) as u64 },
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             });
@@ -747,8 +761,8 @@ pub mod gpu_impl {
                 ],
             });
 
-            // Upload per-layer weights + build pre-baked dispatch list and uniform table!
-            let mut bg2_list: Vec<wgpu::BindGroup> = Vec::with_capacity(n_layers + 2);
+            // Upload per-layer weights (indices 0..n_gpu) + build pre-baked dispatch list!
+            let mut bg2_list: Vec<wgpu::BindGroup> = Vec::with_capacity(n_gpu + 2);
             let mut params_bytes: Vec<u8> = Vec::new();
             let mut ops_logits: Vec<EncodedOp> = Vec::new();
 
@@ -765,7 +779,7 @@ pub mod gpu_impl {
                 });
             };
 
-            // Layer weight buffers (indices 0..n_layers)
+            // Layer weight buffers (indices 0..n_gpu)
             struct LayerOffsets {
                 n1_off: u32,
                 wqkv: PackedLin,
@@ -779,9 +793,9 @@ pub mod gpu_impl {
                 up_base: PackedLin,
                 down_base: PackedLin,
             }
-            let mut layer_offs: Vec<LayerOffsets> = Vec::with_capacity(n_layers);
+            let mut layer_offs: Vec<LayerOffsets> = Vec::with_capacity(n_gpu);
 
-            for (l_idx, blk) in model.blocks.iter().enumerate() {
+            for (l_idx, blk) in model.blocks.iter().take(n_gpu).enumerate() {
                 let mut wp: Vec<u32> = Vec::new();
                 let mut wm: Vec<f32> = Vec::new();
 
@@ -874,8 +888,8 @@ pub mod gpu_impl {
                 });
             }
 
-            // Embedding BindGroup (index `n_layers`)
-            let emb_bg_idx = n_layers;
+            // Embedding BindGroup (index `n_gpu`)
+            let emb_bg_idx = n_gpu;
             let (emb_is_f32, emb_rw) = if !model.emb_q.is_empty() {
                 let (ep, rw) = pack_i8_table_u32(&model.emb_q, v_size, d);
                 let b_p = mk_buf_init("emb_q", bytes_from_u32(&ep), wgpu::BufferUsages::STORAGE, &mut vram_bytes);
@@ -905,8 +919,8 @@ pub mod gpu_impl {
                 (true, d.div_ceil(4) as u32)
             };
 
-            // LM Head BindGroup (either tied = `emb_bg_idx`, or separate untied INT8 at `n_layers + 1`)
-            let (head_bg_idx, head_is_f32, head_rw) = if !model.lm_head_q.is_empty() {
+            // LM Head BindGroup (skipped in hybrid mode since final_norm + LM head run on CPU)
+            let (head_bg_idx, head_is_f32, head_rw) = if !is_hybrid && !model.lm_head_q.is_empty() {
                 let (hp, rw) = pack_i8_table_u32(&model.lm_head_q, v_size, d);
                 let b_p = mk_buf_init("lm_head_q", bytes_from_u32(&hp), wgpu::BufferUsages::STORAGE, &mut vram_bytes);
                 let b_s = mk_buf_init("lm_head_scale", bytes_from_f32(&model.lm_head_scale), wgpu::BufferUsages::STORAGE, &mut vram_bytes);
@@ -919,7 +933,7 @@ pub mod gpu_impl {
                         wgpu::BindGroupEntry { binding: 2, resource: top_idx_buf.as_entire_binding() },
                     ],
                 }));
-                (n_layers + 1, false, rw)
+                (n_gpu + 1, false, rw)
             } else {
                 (emb_bg_idx, emb_is_f32, emb_rw)
             };
@@ -1192,38 +1206,40 @@ pub mod gpu_impl {
                 }
             }
 
-            // 8. Final RMSNorm (`aux_buf[final_norm_off..]`) + Quant INT8
-            push_op(
-                OpKind::RmsNormQuant,
-                head_bg_idx,
-                DispatchParams {
-                    in_dim: d as u32,
-                    gamma_off: final_norm_off,
-                    in_off: off_x,
-                    in2_off: off_xscale,
-                    out_off: off_hfinal,
-                    f0: cfg.rms_norm_eps,
-                    flags: 32, // read scale from aux_buf
-                    ..Default::default()
-                },
-                1,
-            );
+            if !is_hybrid {
+                // 8. Final RMSNorm (`aux_buf[final_norm_off..]`) + Quant INT8
+                push_op(
+                    OpKind::RmsNormQuant,
+                    head_bg_idx,
+                    DispatchParams {
+                        in_dim: d as u32,
+                        gamma_off: final_norm_off,
+                        in_off: off_x,
+                        in2_off: off_xscale,
+                        out_off: off_hfinal,
+                        f0: cfg.rms_norm_eps,
+                        flags: 32, // read scale from aux_buf
+                        ..Default::default()
+                    },
+                    1,
+                );
 
-            // 9. LM Head projection -> `logits_buf[0..vocab_size]`
-            push_op(
-                OpKind::LmHead,
-                head_bg_idx,
-                DispatchParams {
-                    out_dim: v_size as u32,
-                    in_dim: d as u32,
-                    in_off: off_hfinal,
-                    in2_off: off_xscale,
-                    flags: if head_is_f32 { 16 } else { 0 },
-                    row_words: head_rw,
-                    ..Default::default()
-                },
-                (v_size as u32).div_ceil(16),
-            );
+                // 9. LM Head projection -> `logits_buf[0..vocab_size]`
+                push_op(
+                    OpKind::LmHead,
+                    head_bg_idx,
+                    DispatchParams {
+                        out_dim: v_size as u32,
+                        in_dim: d as u32,
+                        in_off: off_hfinal,
+                        in2_off: off_xscale,
+                        flags: if head_is_f32 { 16 } else { 0 },
+                        row_words: head_rw,
+                        ..Default::default()
+                    },
+                    (v_size as u32).div_ceil(16),
+                );
+            }
 
             // 10. Optional Greedy Argmax op (appended right after ops_logits!)
             let argmax_off = params_bytes.len() as u32;
@@ -1275,6 +1291,9 @@ pub mod gpu_impl {
                 },
                 vocab_size: v_size,
                 max_seq_len: max_seq,
+                d_model: d,
+                gpu_layers: n_gpu,
+                total_layers: n_layers,
                 vram_bytes,
                 pos: 0,
                 device,
@@ -1294,6 +1313,7 @@ pub mod gpu_impl {
                 bg1,
                 bg2_list,
                 step_buf,
+                act_buf,
                 logits_buf,
                 top_idx_buf,
                 readback_u32,
@@ -1336,6 +1356,43 @@ pub mod gpu_impl {
                 pass.set_bind_group(0, &self.bg0, &[op.param_offset]);
                 pass.dispatch_workgroups(op.wg_x, 1, 1);
             }
+        }
+
+        /// Runs Embed + GPU layers `0..gpu_layers` and copies `hidden_state[0..d_model]` to CPU (`hidden_out`).
+        pub fn step_hidden(&mut self, token_id: u32, hidden_out: &mut [f32]) {
+            if self.pos >= self.max_seq_len {
+                self.pos = 0;
+            }
+            let step_data: [u32; 4] = [token_id, self.pos as u32, 0, 0];
+            self.pos += 1;
+            self.queue.write_buffer(&self.step_buf, 0, bytes_from_u32(&step_data));
+
+            let byte_len = (self.d_model * 4) as u64;
+            let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("v7_step_hidden"),
+            });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("v7_hidden_pass"),
+                    timestamp_writes: None,
+                });
+                self.encode_ops(&mut pass, &self.ops_logits);
+            }
+            encoder.copy_buffer_to_buffer(&self.act_buf, 0, &self.readback_logits, 0, byte_len);
+            self.queue.submit(Some(encoder.finish()));
+
+            let slice = self.readback_logits.slice(0..byte_len);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            self.device.poll(wgpu::Maintain::Wait);
+            rx.recv().unwrap().unwrap();
+            let view = slice.get_mapped_range();
+            let src = unsafe { std::slice::from_raw_parts(view.as_ptr() as *const f32, self.d_model) };
+            hidden_out[..self.d_model].copy_from_slice(src);
+            drop(view);
+            self.readback_logits.unmap();
         }
 
         /// Runs 1 full token decode step strictly on GPU and returns the greedy argmax token ID
@@ -1459,12 +1516,30 @@ pub enum BitNetV7Accel {
     Cuda(crate::bitnet_cuda::cuda_v7_impl::BitNetV7Cuda),
     #[cfg(feature = "gpu")]
     Wgpu(gpu_impl::BitNetV7Gpu),
+    #[cfg(feature = "gpu")]
+    WgpuHybrid {
+        gpu: gpu_impl::BitNetV7Gpu,
+        cache: crate::bitnet::KvCache,
+        sc: crate::bitnet::V7Scratch,
+        logits_tmp: Vec<f32>,
+        threads: usize,
+    },
 }
 
 impl BitNetV7Accel {
     #[allow(unused_variables)]
     pub fn try_new(model: &BitNetV7, req: ComputeDevice) -> Result<Option<Self>, String> {
-        if req == ComputeDevice::Cpu {
+        Self::try_new_with_layers(model, req, None, 0)
+    }
+
+    #[allow(unused_variables)]
+    pub fn try_new_with_layers(
+        model: &BitNetV7,
+        req: ComputeDevice,
+        gpu_layers: Option<usize>,
+        threads: usize,
+    ) -> Result<Option<Self>, String> {
+        if req == ComputeDevice::Cpu || gpu_layers == Some(0) {
             return Ok(None);
         }
         #[cfg(feature = "cuda")]
@@ -1484,8 +1559,22 @@ impl BitNetV7Accel {
                 | ComputeDevice::Vulkan
                 | ComputeDevice::Dx12
         ) {
-            match gpu_impl::BitNetV7Gpu::new(model, req) {
-                Ok(g) => return Ok(Some(Self::Wgpu(g))),
+            match gpu_impl::BitNetV7Gpu::new_with_gpu_layers(model, req, gpu_layers) {
+                Ok(g) => {
+                    if g.gpu_layers < g.total_layers {
+                        let cache = crate::bitnet::KvCache::new(&model.cfg);
+                        let sc = crate::bitnet::V7Scratch::new(&model.cfg);
+                        let logits_tmp = vec![0.0f32; model.cfg.vocab_size];
+                        return Ok(Some(Self::WgpuHybrid {
+                            gpu: g,
+                            cache,
+                            sc,
+                            logits_tmp,
+                            threads,
+                        }));
+                    }
+                    return Ok(Some(Self::Wgpu(g)));
+                }
                 Err(e) if req != ComputeDevice::Auto => return Err(e),
                 Err(_) => {}
             }
@@ -1500,6 +1589,14 @@ impl BitNetV7Accel {
         Err("Binary built without GPU support. Rebuild with: cargo build --release --features gpu (Metal/Vulkan/DX12) or --features cuda (NVIDIA)".to_string())
     }
 
+    pub fn is_hybrid(&self) -> bool {
+        #[cfg(feature = "gpu")]
+        if matches!(self, Self::WgpuHybrid { .. }) {
+            return true;
+        }
+        false
+    }
+
     pub fn label(&self) -> String {
         match *self {
             #[cfg(feature = "cuda")]
@@ -1510,6 +1607,16 @@ impl BitNetV7Accel {
                 g.adapter_name,
                 g.backend_label,
                 g.vram_bytes as f64 / (1024.0 * 1024.0)
+            ),
+            #[cfg(feature = "gpu")]
+            Self::WgpuHybrid { ref gpu, threads, .. } => format!(
+                "{} ({}, {}/{} layers GPU {:.1} MB VRAM + CPU AVX2/NEON {}T)",
+                gpu.adapter_name,
+                gpu.backend_label,
+                gpu.gpu_layers,
+                gpu.total_layers,
+                gpu.vram_bytes as f64 / (1024.0 * 1024.0),
+                if threads == 0 { 1 } else { threads }
             ),
             #[allow(unreachable_patterns)]
             _ => unreachable!(),
@@ -1522,6 +1629,11 @@ impl BitNetV7Accel {
             Self::Cuda(ref mut c) => c.clear_kv(),
             #[cfg(feature = "gpu")]
             Self::Wgpu(ref mut g) => g.clear_kv(),
+            #[cfg(feature = "gpu")]
+            Self::WgpuHybrid { ref mut gpu, ref mut cache, .. } => {
+                gpu.clear_kv();
+                cache.clear();
+            }
             #[allow(unreachable_patterns)]
             _ => unreachable!(),
         }
@@ -1534,6 +1646,8 @@ impl BitNetV7Accel {
             Self::Cuda(ref mut c) => c.prefill_prefix(tokens),
             #[cfg(feature = "gpu")]
             Self::Wgpu(ref mut g) => g.prefill_prefix(tokens),
+            #[cfg(feature = "gpu")]
+            Self::WgpuHybrid { .. } => {}
             #[allow(unreachable_patterns)]
             _ => unreachable!(),
         }
@@ -1546,6 +1660,8 @@ impl BitNetV7Accel {
             Self::Cuda(ref mut c) => c.step_greedy(token_id),
             #[cfg(feature = "gpu")]
             Self::Wgpu(ref mut g) => g.step_greedy(token_id),
+            #[cfg(feature = "gpu")]
+            Self::WgpuHybrid { .. } => panic!("Use step_greedy_model(&model, tok) in hybrid GPU+CPU mode"),
             #[allow(unreachable_patterns)]
             _ => unreachable!(),
         }
@@ -1558,8 +1674,55 @@ impl BitNetV7Accel {
             Self::Cuda(ref mut c) => c.step_logits(token_id, logits_out),
             #[cfg(feature = "gpu")]
             Self::Wgpu(ref mut g) => g.step_logits(token_id, logits_out),
+            #[cfg(feature = "gpu")]
+            Self::WgpuHybrid { .. } => panic!("Use step_logits_model(&model, tok, logits_out) in hybrid GPU+CPU mode"),
             #[allow(unreachable_patterns)]
             _ => unreachable!(),
+        }
+    }
+
+    #[allow(unused_variables)]
+    pub fn step_greedy_model(&mut self, model: &BitNetV7, token_id: u32) -> u32 {
+        match *self {
+            #[cfg(feature = "gpu")]
+            Self::WgpuHybrid {
+                ref mut gpu,
+                ref mut cache,
+                ref mut sc,
+                ref mut logits_tmp,
+                threads,
+            } => {
+                gpu.step_hidden(token_id, &mut sc.x);
+                model.forward_from_layer_u32(gpu.gpu_layers, None, cache, sc, logits_tmp, threads);
+                let mut best_i = 0u32;
+                let mut best_v = f32::NEG_INFINITY;
+                for (i, &v) in logits_tmp.iter().enumerate() {
+                    if v > best_v {
+                        best_v = v;
+                        best_i = i as u32;
+                    }
+                }
+                best_i
+            }
+            _ => self.step_greedy(token_id),
+        }
+    }
+
+    #[allow(unused_variables)]
+    pub fn step_logits_model(&mut self, model: &BitNetV7, token_id: u32, logits_out: &mut [f32]) {
+        match *self {
+            #[cfg(feature = "gpu")]
+            Self::WgpuHybrid {
+                ref mut gpu,
+                ref mut cache,
+                ref mut sc,
+                threads,
+                ..
+            } => {
+                gpu.step_hidden(token_id, &mut sc.x);
+                model.forward_from_layer_u32(gpu.gpu_layers, None, cache, sc, logits_out, threads);
+            }
+            _ => self.step_logits(token_id, logits_out),
         }
     }
 
@@ -1598,13 +1761,20 @@ impl BitNetV7Accel {
         };
 
         // Fast prompt prefill (skip LM head for all tokens except the last!)
-        self.prefill_prefix(slice);
+        let is_hybrid = self.is_hybrid();
+        if is_hybrid {
+            for &ptok in &slice[..slice.len() - 1] {
+                let _ = self.step_greedy_model(model, ptok);
+            }
+        } else {
+            self.prefill_prefix(slice);
+        }
         let last_prompt_tok = *slice.last().unwrap();
 
         let mut next_tok = if fast_greedy {
-            self.step_greedy(last_prompt_tok)
+            self.step_greedy_model(model, last_prompt_tok)
         } else {
-            self.step_logits(last_prompt_tok, &mut logits);
+            self.step_logits_model(model, last_prompt_tok, &mut logits);
             let rstart = history.len().saturating_sub(32);
             sample_token_u32(&logits, &history[rstart..], cfg, rng)
         };
@@ -1617,9 +1787,9 @@ impl BitNetV7Accel {
             if step > 0 {
                 let prev = *history.last().unwrap();
                 next_tok = if fast_greedy {
-                    self.step_greedy(prev)
+                    self.step_greedy_model(model, prev)
                 } else {
-                    self.step_logits(prev, &mut logits);
+                    self.step_logits_model(model, prev, &mut logits);
                     let rstart = history.len().saturating_sub(32);
                     sample_token_u32(&logits, &history[rstart..], cfg, rng)
                 };

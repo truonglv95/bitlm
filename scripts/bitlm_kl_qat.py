@@ -826,11 +826,13 @@ class StochasticBF16AdamW8bit(torch.optim.Optimizer):
         weight_decay: float = 0.01,
         block_size: int = 256,
         chunk_elems: int = 1_048_576,
+        cpu_offload: bool = False,
     ):
         defaults = dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay)
         super().__init__(params, defaults)
         self.block_size = block_size
         self.chunk_elems = chunk_elems
+        self.cpu_offload = cpu_offload
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -884,12 +886,14 @@ class StochasticBF16AdamW8bit(torch.optim.Optimizer):
                 n = p.numel()
                 n_blocks = (n + bs - 1) // bs
                 n_pad = n_blocks * bs
+                state_dev = torch.device("cpu") if self.cpu_offload else p.device
+                use_pin = self.cpu_offload and p.device.type == "cuda"
                 if len(state) == 0:
                     state["step"] = 0
-                    state["m_q"] = torch.zeros(n_pad, dtype=torch.int8, device=p.device)
-                    state["m_s"] = torch.ones(n_blocks, dtype=torch.float32, device=p.device)
-                    state["v_q"] = torch.zeros(n_pad, dtype=torch.uint8, device=p.device)
-                    state["v_s"] = torch.ones(n_blocks, dtype=torch.float32, device=p.device)
+                    state["m_q"] = torch.zeros(n_pad, dtype=torch.int8, device=state_dev, pin_memory=use_pin)
+                    state["m_s"] = torch.ones(n_blocks, dtype=torch.float32, device=state_dev, pin_memory=use_pin)
+                    state["v_q"] = torch.zeros(n_pad, dtype=torch.uint8, device=state_dev, pin_memory=use_pin)
+                    state["v_s"] = torch.ones(n_blocks, dtype=torch.float32, device=state_dev, pin_memory=use_pin)
 
                 state["step"] += 1
                 t = state["step"]
@@ -910,11 +914,11 @@ class StochasticBF16AdamW8bit(torch.optim.Optimizer):
                     pad_len = nb * bs
                     actual = end - start
 
-                    # Dequantize 8-bit moments into FP32 chunk
-                    ms = m_s[b0:b1].float().unsqueeze(1)
-                    vs = v_s[b0:b1].float().unsqueeze(1)
-                    m_blk = m_q[b0 * bs : b1 * bs].view(nb, bs).float().mul_(ms)
-                    v_sqrt_blk = v_q[b0 * bs : b1 * bs].view(nb, bs).float().mul_(vs)
+                    # Dequantize 8-bit moments into FP32 chunk (transferring only ~2 MB if cpu_offload=True!)
+                    ms = m_s[b0:b1].to(p.device, non_blocking=True).float().unsqueeze(1)
+                    vs = v_s[b0:b1].to(p.device, non_blocking=True).float().unsqueeze(1)
+                    m_blk = m_q[b0 * bs : b1 * bs].to(p.device, non_blocking=True).view(nb, bs).float().mul_(ms)
+                    v_sqrt_blk = v_q[b0 * bs : b1 * bs].to(p.device, non_blocking=True).view(nb, bs).float().mul_(vs)
                     v_blk = v_sqrt_blk.mul_(v_sqrt_blk)
 
                     g_chunk = g_flat[start:end].float()
@@ -940,16 +944,14 @@ class StochasticBF16AdamW8bit(torch.optim.Optimizer):
                     # Keep block scales in FP32 (+0.03 bytes/param = +56 MB on 4B!) so small gradients
                     # NEVER underflow to 0.0 (FP16 subnormal floor 6e-8 would wipe out `v_s` -> NaN!).
                     m_sc = m_blk.abs().amax(dim=1).clamp(min=1e-30) / 127.0
-                    m_s[b0:b1].copy_(m_sc)
-                    m_q[b0 * bs : b1 * bs].copy_(
-                        torch.clamp(torch.round(m_blk / m_sc.unsqueeze(1)), -127.0, 127.0).to(torch.int8).view(-1)
-                    )
+                    m_q_new = torch.clamp(torch.round(m_blk / m_sc.unsqueeze(1)), -127.0, 127.0).to(torch.int8).view(-1)
+                    m_s[b0:b1].copy_(m_sc, non_blocking=True)
+                    m_q[b0 * bs : b1 * bs].copy_(m_q_new, non_blocking=True)
 
                     v_sc = v_sqrt_new.amax(dim=1).clamp(min=1e-30) / 255.0
-                    v_s[b0:b1].copy_(v_sc)
-                    v_q[b0 * bs : b1 * bs].copy_(
-                        torch.clamp(torch.round(v_sqrt_new / v_sc.unsqueeze(1)), 0.0, 255.0).to(torch.uint8).view(-1)
-                    )
+                    v_q_new = torch.clamp(torch.round(v_sqrt_new / v_sc.unsqueeze(1)), 0.0, 255.0).to(torch.uint8).view(-1)
+                    v_s[b0:b1].copy_(v_sc, non_blocking=True)
+                    v_q[b0 * bs : b1 * bs].copy_(v_q_new, non_blocking=True)
 
         return loss
 
@@ -1366,23 +1368,78 @@ def export_smooth_bitnv704(
 # 7. Eval & Data Packing Helpers
 # ==============================================================================
 
-def pack_jsonl_sequences(jsonl_path: Path, tokenizer, seq_len: int, max_seqs: int) -> List[torch.Tensor]:
+def _encode_text_with_assistant_mask(text: str, tokenizer, eos: int, mask_prompt: bool) -> Tuple[List[int], List[bool]]:
+    """Encodes `text` + `eos`; when `mask_prompt=True` and ChatML `<|im_start|>assistant\\n` is present,
+    marks system/user prompt tokens as `False` and assistant response tokens (plus `<|im_end|>`) as `True`."""
+    marker = "<|im_start|>assistant\n"
+    if not mask_prompt or marker not in text:
+        ids = tokenizer.encode(text, add_special_tokens=False)
+        ids.append(eos)
+        return ids, [True] * len(ids)
+
+    ids: List[int] = []
+    mask: List[bool] = []
+    pos = 0
+    while True:
+        idx = text.find(marker, pos)
+        if idx < 0:
+            tail = tokenizer.encode(text[pos:], add_special_tokens=False)
+            ids.extend(tail)
+            mask.extend([False] * len(tail))
+            break
+        prompt_part = text[pos : idx + len(marker)]
+        p_ids = tokenizer.encode(prompt_part, add_special_tokens=False)
+        ids.extend(p_ids)
+        mask.extend([False] * len(p_ids))
+
+        end_marker = "<|im_end|>"
+        end_idx = text.find(end_marker, idx + len(marker))
+        if end_idx < 0:
+            resp_part = text[idx + len(marker) :]
+            r_ids = tokenizer.encode(resp_part, add_special_tokens=False)
+            ids.extend(r_ids)
+            mask.extend([True] * len(r_ids))
+            pos = len(text)
+            break
+        resp_part = text[idx + len(marker) : end_idx + len(end_marker)]
+        r_ids = tokenizer.encode(resp_part, add_special_tokens=False)
+        ids.extend(r_ids)
+        mask.extend([True] * len(r_ids))
+        pos = end_idx + len(end_marker)
+
+    ids.append(eos)
+    mask.append(True)
+    return ids, mask
+
+
+def pack_jsonl_sequences_with_masks(
+    jsonl_path: Path, tokenizer, seq_len: int, max_seqs: int, mask_prompt: bool = True
+) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
     if not jsonl_path.exists():
-        return []
+        return [], []
     eos = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 0
     buf: List[int] = []
+    mbuf: List[bool] = []
     seqs: List[torch.Tensor] = []
+    masks: List[torch.Tensor] = []
     with jsonl_path.open("r", encoding="utf-8") as f:
         for line in f:
             row = json.loads(line)
-            ids = tokenizer.encode(row["text"], add_special_tokens=False)
+            ids, m = _encode_text_with_assistant_mask(row["text"], tokenizer, eos, mask_prompt=mask_prompt)
             buf.extend(ids)
-            buf.append(eos)
+            mbuf.extend(m)
             while len(buf) >= seq_len:
                 seqs.append(torch.tensor(buf[:seq_len], dtype=torch.long))
+                masks.append(torch.tensor(mbuf[:seq_len], dtype=torch.bool))
                 buf = buf[seq_len:]
+                mbuf = mbuf[seq_len:]
                 if len(seqs) >= max_seqs:
-                    return seqs
+                    return seqs, masks
+    return seqs, masks
+
+
+def pack_jsonl_sequences(jsonl_path: Path, tokenizer, seq_len: int, max_seqs: int) -> List[torch.Tensor]:
+    seqs, _ = pack_jsonl_sequences_with_masks(jsonl_path, tokenizer, seq_len, max_seqs, mask_prompt=False)
     return seqs
 
 
@@ -1438,7 +1495,7 @@ def run_verify_rust(symm_2bit: bool = True, group128_lut: bool = False, hadamard
     else:
         mode_str = "1.58-bit Ternary ({-1,0,+1})"
     print(f"=== [VERIFY-RUST v4] {mode_str} + Full-SmoothQuant + SR-AdamW8bit -> BITNV704 ===")
-    bin_path = "./target/release/bitlm"
+    bin_path = "./target/release/bitlm.exe" if (os.name == "nt" and os.path.exists("./target/release/bitlm.exe")) else "./target/release/bitlm"
     assert os.path.exists(bin_path), "Build Rust release binary first: cargo build --release --features gpu"
 
     corpus = [
@@ -1648,6 +1705,9 @@ def main():
     ap.add_argument("--no-grad-ckpt", action="store_true", help="Disable gradient checkpointing on >=48GB GPUs (A100/L40S) for ~1.5x speedup")
     ap.add_argument("--unfreeze-emb", action="store_true", help="Also train embed_tokens (frozen by default to protect 36T semantics)")
     ap.add_argument("--no-teacher", action="store_true", help="Disable 4-bit online Teacher KL (CE-only fallback)")
+    ap.add_argument("--bf16-teacher", action="store_true", help="Load full BF16 Teacher on GPU (no bitsandbytes needed; ideal for 0.6B on 8GB)")
+    ap.add_argument("--cpu-offload-opt", action="store_true", help="Offload 8-bit AdamW states to pinned CPU RAM (saves ~3 GB VRAM for 1.7B on 8GB GPUs)")
+    ap.add_argument("--no-mask-prompt", action="store_true", help="Disable assistant-only loss masking on ChatML samples")
     ap.add_argument("--trim-non-en-vi", action="store_true", help="Losslessly trim pure CJK/Arabic/Cyrillic tokens at final .bitnet export")
     ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--save-every", type=int, default=1000)
@@ -1700,10 +1760,23 @@ def main():
 
     # 1. Load tokenizer & pack natural EN + VI + Code sequences on FULL original vocab (0% token shock!)
     tok = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
-    train_seqs = pack_jsonl_sequences(data_dir / "train.jsonl", tok, args.seq_len, args.max_train_seqs)
+    mask_prompt = not args.no_mask_prompt
+    train_seqs, train_masks = pack_jsonl_sequences_with_masks(
+        data_dir / "train.jsonl", tok, args.seq_len, args.max_train_seqs, mask_prompt=mask_prompt
+    )
+    if len(train_seqs) > 1:
+        g_shuf = torch.Generator().manual_seed(42)
+        perm = torch.randperm(len(train_seqs), generator=g_shuf).tolist()
+        train_seqs = [train_seqs[i] for i in perm]
+        train_masks = [train_masks[i] for i in perm]
     val_seqs = pack_jsonl_sequences(data_dir / "val.jsonl", tok, args.seq_len, args.max_val_seqs)
     assert train_seqs, f"No training sequences found in {data_dir / 'train.jsonl'} — run prepare_clean_kl_data.py first!"
-    print(f"[Data] Packed on full vocab V={len(tok)}: train={len(train_seqs)} seqs ({len(train_seqs)*args.seq_len/1e6:.2f}M tok), val={len(val_seqs)} seqs")
+    n_active_toks = sum(int(m.sum().item()) for m in train_masks)
+    n_total_toks = len(train_seqs) * args.seq_len
+    print(
+        f"[Data] Packed on full vocab V={len(tok)}: train={len(train_seqs)} seqs ({n_total_toks/1e6:.2f}M tok, "
+        f"loss_active={100.0*n_active_toks/max(1,n_total_toks):.1f}% mask_prompt={mask_prompt}), val={len(val_seqs)} seqs"
+    )
 
     # 2. Load Student in BF16 on GPU
     t0 = time.time()
@@ -1763,18 +1836,10 @@ def main():
     teacher_head_w = None
     if not args.no_teacher and args.kl_weight > 0.0:
         t0 = time.time()
-        try:
-            from transformers import BitsAndBytesConfig
-
-            bnb_cfg = BitsAndBytesConfig(
-                load_in_4bit=True,
-                bnb_4bit_quant_type="nf4",
-                bnb_4bit_compute_dtype=amp_dtype,
-                bnb_4bit_use_double_quant=True,
-            )
+        if args.bf16_teacher:
             teacher = AutoModelForCausalLM.from_pretrained(
-                args.model, quantization_config=bnb_cfg, device_map={"": 0}, low_cpu_mem_usage=True, trust_remote_code=True
-            ).eval()
+                args.model, torch_dtype=amp_dtype, low_cpu_mem_usage=True, trust_remote_code=True
+            ).to(device).eval()
             for p in teacher.parameters():
                 p.requires_grad = False
             teacher_head_w = (
@@ -1782,10 +1847,31 @@ def main():
                 if (hasattr(teacher, "lm_head") and teacher.lm_head is not None)
                 else teacher.model.embed_tokens.weight
             )
-            print(f"[Teacher 4-bit NF4] Loaded in {time.time()-t0:.1f}s (total VRAM={torch.cuda.memory_allocated()/1e9:.2f} GB)")
-        except Exception as e:
-            print(f"[WARN] Could not load 4-bit Teacher ({e}); falling back to CE-only QAT!")
-            teacher = None
+            print(f"[Teacher BF16] Loaded in {time.time()-t0:.1f}s (total VRAM={torch.cuda.memory_allocated()/1e9:.2f} GB)")
+        else:
+            try:
+                from transformers import BitsAndBytesConfig
+
+                bnb_cfg = BitsAndBytesConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_compute_dtype=amp_dtype,
+                    bnb_4bit_use_double_quant=True,
+                )
+                teacher = AutoModelForCausalLM.from_pretrained(
+                    args.model, quantization_config=bnb_cfg, device_map={"": 0}, low_cpu_mem_usage=True, trust_remote_code=True
+                ).eval()
+                for p in teacher.parameters():
+                    p.requires_grad = False
+                teacher_head_w = (
+                    teacher.lm_head.weight
+                    if (hasattr(teacher, "lm_head") and teacher.lm_head is not None)
+                    else teacher.model.embed_tokens.weight
+                )
+                print(f"[Teacher 4-bit NF4] Loaded in {time.time()-t0:.1f}s (total VRAM={torch.cuda.memory_allocated()/1e9:.2f} GB)")
+            except Exception as e:
+                print(f"[WARN] Could not load 4-bit Teacher ({e}); falling back to CE-only QAT!")
+                teacher = None
 
     # 5. Stochastic-Rounding 8-bit AdamW (zero BF16 underflow freeze, zero CPU paging, fits 24 GB 4090!)
     alpha_params = [p for n, p in student.named_parameters() if p.requires_grad and (n.endswith(".alpha") or n.endswith(".lut_ratio"))]
@@ -1805,6 +1891,7 @@ def main():
             {"params": alpha_params, "lr": args.lr * args.alpha_lr_mult, "weight_decay": 0.0, "lr_mult": args.alpha_lr_mult},
         ],
         betas=(0.9, 0.95),
+        cpu_offload=args.cpu_offload_opt,
     )
     print(
         f"[Optimizer] StochasticBF16AdamW8bit | weights={len(weight_params)} tensors (BF16+SR) | "
@@ -1814,11 +1901,19 @@ def main():
     start_step = 0
     best_ppl = 1e9
     if args.resume and os.path.exists(args.resume):
-        ck = torch.load(args.resume, map_location="cpu")
+        ck = torch.load(args.resume, map_location="cpu", weights_only=False)
         student.load_state_dict(ck["model"])
         opt.load_state_dict(ck["opt"])
+        if args.cpu_offload_opt:
+            for st in opt.state.values():
+                for k in ("m_q", "m_s", "v_q", "v_s"):
+                    if k in st and isinstance(st[k], torch.Tensor) and st[k].device.type != "cpu":
+                        st[k] = st[k].cpu().pin_memory() if device.type == "cuda" else st[k].cpu()
         start_step = int(ck.get("step", 0))
         best_ppl = float(ck.get("best_ppl", 1e9))
+        del ck
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         print(f"[Resume] Loaded {args.resume} at step={start_step}, best_ppl={best_ppl:.2f}")
 
     student_head_w = (
@@ -1898,11 +1993,16 @@ def main():
 
         for mb in range(args.grad_accum):
             batch_list = []
+            mask_list = []
             for _ in range(args.batch):
-                batch_list.append(train_seqs[cursor % n_seqs])
+                idx = cursor % n_seqs
+                batch_list.append(train_seqs[idx])
+                mask_list.append(train_masks[idx])
                 cursor += 1
             batch = torch.stack(batch_list).to(device)
-            inp, tgt = batch[:, :-1], batch[:, 1:]
+            mb_mask = torch.stack(mask_list).to(device)
+            inp = batch[:, :-1]
+            tgt = batch[:, 1:].masked_fill(~mb_mask[:, 1:], -100)
 
             use_kl_mb = (teacher is not None) and (mb % kl_every == 0)
             th = None

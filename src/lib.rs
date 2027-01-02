@@ -14,6 +14,7 @@ pub mod rng;
 pub mod router;
 pub mod sampler;
 pub mod scratchpad;
+pub mod serve;
 pub mod state;
 pub mod stream;
 pub mod zero;

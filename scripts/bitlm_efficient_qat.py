@@ -64,6 +64,7 @@ FLAG_PER_ROW_GAMMA = 1 << 2
 FLAG_I8_EMB = 1 << 3
 FLAG_QK_NORM = 1 << 4
 FLAG_UNTIED_HEAD = 1 << 5
+FLAG_SYMM_2BIT = 1 << 6
 
 
 # ==============================================================================
@@ -100,7 +101,7 @@ class EfficientBitLinear158(nn.Module):
           -> Cuts Phase B VRAM by >10x so 7B fits on 1x RTX 4090 and 30B-35B fits on 1x A100 80GB!
     """
 
-    def __init__(self, orig_weight_f32: torch.Tensor, orig_bias: Optional[torch.Tensor] = None):
+    def __init__(self, orig_weight_f32: torch.Tensor, orig_bias: Optional[torch.Tensor] = None, symm_2bit: bool = False):
         super().__init__()
         out_dim, in_dim = orig_weight_f32.shape
         self.out_dim = out_dim
@@ -108,8 +109,13 @@ class EfficientBitLinear158(nn.Module):
         self.out_features = out_dim
         self.in_features = in_dim
         self.frozen_ternary = False
+        self.symm_2bit = bool(symm_2bit)
 
-        init_gamma = orig_weight_f32.abs().mean(dim=-1).clamp(min=1e-5).contiguous()
+        if self.symm_2bit:
+            row_std = orig_weight_f32.float().std(dim=-1, unbiased=False)
+            init_gamma = (0.4978 * row_std).clamp(min=1e-5).contiguous()
+        else:
+            init_gamma = orig_weight_f32.abs().mean(dim=-1).clamp(min=1e-5).contiguous()
         self.gamma = nn.Parameter(init_gamma)  # (out_dim,) fp32
         self.weight = nn.Parameter(orig_weight_f32.contiguous())
         self.register_buffer("q_weight", torch.empty(0, dtype=torch.int8), persistent=True)
@@ -120,18 +126,23 @@ class EfficientBitLinear158(nn.Module):
             self.register_parameter("bias", None)
 
     @classmethod
-    def from_linear(cls, linear: nn.Module) -> "EfficientBitLinear158":
+    def from_linear(cls, linear: nn.Module, symm_2bit: bool = False) -> "EfficientBitLinear158":
         wf = dequantize_linear_weight(linear)
         b = getattr(linear, "bias", None)
-        return cls(wf, b)
+        return cls(wf, b, symm_2bit=symm_2bit)
 
     @torch.no_grad()
     def freeze_to_ternary(self) -> None:
-        """Locks `q_weight in {-1, 0, +1}` as int8 buffer and frees shadow fp32/bf16 `weight`."""
+        """Locks `q_weight` (`{-1,0,+1}` or `{-3,-1,+1,+3}`) as int8 buffer and frees shadow fp32/bf16 `weight`."""
         if self.frozen_ternary:
             return
         g = self.gamma.detach().float().abs().clamp(min=1e-5).unsqueeze(-1)
-        q = torch.clamp(torch.round(self.weight.detach().float() / g), -1.0, 1.0).to(torch.int8)
+        wf = self.weight.detach().float()
+        if self.symm_2bit:
+            q_idx = torch.clamp(torch.floor(0.5 * (wf / g) + 2.0), 0.0, 3.0)
+            q = (2.0 * q_idx - 3.0).to(torch.int8)
+        else:
+            q = torch.clamp(torch.round(wf / g), -1.0, 1.0).to(torch.int8)
         self.q_weight = q.contiguous()
         self.register_parameter("weight", None)
         self.frozen_ternary = True
@@ -142,7 +153,11 @@ class EfficientBitLinear158(nn.Module):
             q = self.q_weight.detach().cpu().numpy().astype(np.int8)
         else:
             wf = self.weight.detach().float().cpu().numpy()
-            q = np.clip(np.round(wf / g[:, None]), -1.0, 1.0).astype(np.int8)
+            if self.symm_2bit:
+                q_idx = np.clip(np.floor(0.5 * (wf / g[:, None]) + 2.0), 0.0, 3.0)
+                q = (2.0 * q_idx - 3.0).astype(np.int8)
+            else:
+                q = np.clip(np.round(wf / g[:, None]), -1.0, 1.0).astype(np.int8)
         return g, q
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -165,7 +180,11 @@ class EfficientBitLinear158(nn.Module):
         else:
             w = self.weight.to(x.dtype)
             w_scaled = w / g.detach().unsqueeze(-1)
-            q_hard = torch.clamp(torch.round(w_scaled), -1.0, 1.0)
+            if self.symm_2bit:
+                q_idx = torch.clamp(torch.floor(0.5 * w_scaled + 2.0), 0.0, 3.0)
+                q_hard = 2.0 * q_idx - 3.0
+            else:
+                q_hard = torch.clamp(torch.round(w_scaled), -1.0, 1.0)
             q_ste = w_scaled + (q_hard - w_scaled).detach()
             w_eff = q_ste * g.unsqueeze(-1)
             return F.linear(x_ste, w_eff, b)
@@ -192,11 +211,11 @@ def iter_layer_linears(layer: nn.Module) -> List[Tuple[nn.Module, str, nn.Module
     return found
 
 
-def wrap_layer_bitlinear(layer: nn.Module) -> int:
+def wrap_layer_bitlinear(layer: nn.Module, symm_2bit: bool = False) -> int:
     cnt = 0
     for parent, attr, mod in iter_layer_linears(layer):
         if not isinstance(mod, EfficientBitLinear158):
-            setattr(parent, attr, EfficientBitLinear158.from_linear(mod))
+            setattr(parent, attr, EfficientBitLinear158.from_linear(mod, symm_2bit=symm_2bit))
             cnt += 1
     return cnt
 
@@ -592,6 +611,8 @@ def run_phase_a_blockwise_qat(
     gamma_lr: float = 5e-4,
     smooth_alpha: float = 0.5,
     resume_dir: Optional[Path] = None,
+    symm_2bit: bool = False,
+    unfreeze_last_n: int = 0,
 ) -> None:
     """
     Runs sequential layer-by-layer 1.58-bit QAT:
@@ -606,7 +627,7 @@ def run_phase_a_blockwise_qat(
 
     # Fast-path: if ALL blocks already have saved checkpoints in resume_dir, load them directly in ~2s
     # without re-running calibration forward passes!
-    if resume_dir is not None and all((resume_dir / f"block_{l:03d}.pt").exists() for l in range(n_layers)):
+    if resume_dir is not None and unfreeze_last_n == 0 and all((resume_dir / f"block_{l:03d}.pt").exists() for l in range(n_layers)):
         t_res = time.time()
         for l_idx in range(n_layers):
             layer = model.model.layers[l_idx]
@@ -640,9 +661,10 @@ def run_phase_a_blockwise_qat(
 
         # Check resume
         if ckpt_file is not None and ckpt_file.exists():
-            wrap_layer_bitlinear(layer)
-            freeze_layer_bitlinear(layer)
-            layer.load_state_dict(torch.load(ckpt_file, map_location="cpu", weights_only=True))
+            wrap_layer_bitlinear(layer, symm_2bit=symm_2bit)
+            if l_idx < n_layers - unfreeze_last_n:
+                freeze_layer_bitlinear(layer)
+            layer.load_state_dict(torch.load(ckpt_file, map_location="cpu", weights_only=True), strict=False)
             layer.to(device)
             with torch.no_grad():
                 for i in range(0, n_seqs, block_batch):
@@ -696,7 +718,7 @@ def run_phase_a_blockwise_qat(
         # Step 2: Apply exact SmoothQuant invariance + wrap linear projections in EfficientBitLinear158
         if smooth_alpha > 0.0:
             apply_smoothquant_to_layer(layer, act_max_n1, act_max_n2, alpha=smooth_alpha)
-        wrap_layer_bitlinear(layer)
+        wrap_layer_bitlinear(layer, symm_2bit=symm_2bit)
         layer.to(device)
 
         # Measure pre-QAT reconstruction error
@@ -765,8 +787,9 @@ def run_phase_a_blockwise_qat(
             del opt, sched
 
         layer.eval()
-        # Step 4: Freeze ternary weights to int8 (drops shadow fp32 weights!) & propagate quantized hs_cpu
-        freeze_layer_bitlinear(layer)
+        # Step 4: Freeze ternary/2-bit weights to int8 (except last `unfreeze_last_n` layers for Phase B STE!)
+        if l_idx < n_layers - unfreeze_last_n:
+            freeze_layer_bitlinear(layer)
         post_mse, post_cos = _eval_block_err()
 
         with torch.no_grad():
@@ -834,6 +857,7 @@ def run_phase_b_e2e_recovery(
     grad_accum: int = 8,
     lr: float = 2e-4,
     eval_every: int = 100,
+    train_masks: Optional[List[torch.Tensor]] = None,
 ) -> float:
     """
     Fine-tunes ONLY the lightweight non-ternary parameters (`gamma`, `RMSNorm`, `q/k_norm`,
@@ -878,15 +902,22 @@ def run_phase_b_e2e_recovery(
         loss_acc = 0.0
         for _ in range(grad_accum):
             batch_list = []
+            mask_list = []
             for _ in range(batch_size):
-                batch_list.append(train_seqs[cursor % n_seqs])
+                idx = cursor % n_seqs
+                batch_list.append(train_seqs[idx])
+                if train_masks is not None:
+                    mask_list.append(train_masks[idx])
                 cursor += 1
             batch = torch.stack(batch_list).to(device)
             inp = batch[:, :-1]
             tgt = batch[:, 1:]
+            if train_masks is not None:
+                mb_mask = torch.stack(mask_list).to(device)
+                tgt = tgt.masked_fill(~mb_mask[:, 1:], -100)
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
                 logits = model(inp, use_cache=False).logits
-                loss = F.cross_entropy(logits.float().reshape(-1, logits.shape[-1]), tgt.reshape(-1)) / grad_accum
+                loss = F.cross_entropy(logits.float().reshape(-1, logits.shape[-1]), tgt.reshape(-1), ignore_index=-100) / grad_accum
             loss.backward()
             loss_acc += float(loss.item())
 
@@ -957,13 +988,17 @@ def write_packed_bitlinear(
     gamma: np.ndarray,
     q_int8: np.ndarray,
     bias: Optional[np.ndarray],
+    symm_2bit: bool = False,
 ) -> None:
-    """Writes per-row gamma (f32) + 2-bit packed ternary codes + optional bias (f32)."""
+    """Writes per-row gamma (f32) + 2-bit packed codes (`{-1,0,+1}` or `{-3,-1,+1,+3}`) + optional bias (f32)."""
     f.write(np.ascontiguousarray(gamma, dtype="<f4").tobytes())
     flat = q_int8.reshape(-1)
-    codes = np.zeros(flat.size, dtype=np.uint8)
-    codes[flat > 0] = 1
-    codes[flat < 0] = 2
+    if symm_2bit:
+        codes = np.clip((flat.astype(np.int32) + 3) >> 1, 0, 3).astype(np.uint8)
+    else:
+        codes = np.zeros(flat.size, dtype=np.uint8)
+        codes[flat > 0] = 1
+        codes[flat < 0] = 2
     rem = codes.size % 4
     if rem != 0:
         codes = np.pad(codes, (0, 4 - rem), constant_values=0)
@@ -992,6 +1027,7 @@ def export_bitnv704(
     out_path: str,
     max_seq_len: int = 2048,
     opt_step: int = 0,
+    symm_2bit: bool = False,
 ) -> int:
     """
     Exports Qwen2.5 (3B/7B/32B) or Qwen3 (4B/8B/30B-A3B MoE) to bit-exact `BITNV704`
@@ -1023,7 +1059,7 @@ def export_bitnv704(
     has_qk_norm = hasattr(l0.self_attn, "q_norm") and l0.self_attn.q_norm is not None
     tied = bool(getattr(cfg, "tie_word_embeddings", True))
     has_untied_head = (not tied) and hasattr(model, "lm_head") and (model.lm_head is not None)
-    need_v4 = has_qk_norm or has_untied_head or (head_dim * n_heads != d_model)
+    need_v4 = has_qk_norm or has_untied_head or (head_dim * n_heads != d_model) or symm_2bit
 
     flags = FLAG_SWIGLU | FLAG_PER_ROW_GAMMA | FLAG_I8_EMB
     if has_qkv_bias:
@@ -1032,6 +1068,8 @@ def export_bitnv704(
         flags |= FLAG_QK_NORM
     if has_untied_head:
         flags |= FLAG_UNTIED_HEAD
+    if symm_2bit:
+        flags |= FLAG_SYMM_2BIT
 
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     with open(out_path, "wb") as f:
@@ -1105,20 +1143,20 @@ def export_bitnv704(
             qq = permute_halfsplit_to_interleaved_w(qq, n_heads, head_dim)
             if bq is not None:
                 bq = permute_halfsplit_to_interleaved_1d(bq, n_heads, head_dim)
-            write_packed_bitlinear(f, gq, qq, bq if has_qkv_bias else None)
+            write_packed_bitlinear(f, gq, qq, bq if has_qkv_bias else None, symm_2bit=symm_2bit)
 
             gk, qk, bk = extract_bitlinear_arrays(layer.self_attn.k_proj)
             gk = permute_halfsplit_to_interleaved_1d(gk, n_kv_heads, head_dim)
             qk = permute_halfsplit_to_interleaved_w(qk, n_kv_heads, head_dim)
             if bk is not None:
                 bk = permute_halfsplit_to_interleaved_1d(bk, n_kv_heads, head_dim)
-            write_packed_bitlinear(f, gk, qk, bk if has_qkv_bias else None)
+            write_packed_bitlinear(f, gk, qk, bk if has_qkv_bias else None, symm_2bit=symm_2bit)
 
             gv, qv, bv = extract_bitlinear_arrays(layer.self_attn.v_proj)
-            write_packed_bitlinear(f, gv, qv, bv if has_qkv_bias else None)
+            write_packed_bitlinear(f, gv, qv, bv if has_qkv_bias else None, symm_2bit=symm_2bit)
 
             go, qo, _ = extract_bitlinear_arrays(layer.self_attn.o_proj)
-            write_packed_bitlinear(f, go, qo, None)
+            write_packed_bitlinear(f, go, qo, None, symm_2bit=symm_2bit)
 
             if has_qk_norm:
                 qn = permute_single_head_1d(layer.self_attn.q_norm.weight.detach().float().cpu().numpy())
@@ -1135,11 +1173,11 @@ def export_bitnv704(
                 for exp in layer.mlp.experts:
                     for attr in ("gate_proj", "up_proj", "down_proj"):
                         ge, qe, _ = extract_bitlinear_arrays(getattr(exp, attr))
-                        write_packed_bitlinear(f, ge, qe, None)
+                        write_packed_bitlinear(f, ge, qe, None, symm_2bit=symm_2bit)
             else:
                 for attr in ("gate_proj", "up_proj", "down_proj"):
                     ge, qe, _ = extract_bitlinear_arrays(getattr(layer.mlp, attr))
-                    write_packed_bitlinear(f, ge, qe, None)
+                    write_packed_bitlinear(f, ge, qe, None, symm_2bit=symm_2bit)
 
     return os.path.getsize(out_path)
 
@@ -1148,23 +1186,69 @@ def export_bitnv704(
 # 7. Dataset Tokenization Helper & End-to-End Rust Parity Verifier (`--verify-rust`)
 # ==============================================================================
 
-def load_packed_sequences(jsonl_path: Path, tokenizer, seq_len: int, max_seqs: int) -> List[torch.Tensor]:
+def _encode_with_assistant_mask(text: str, tokenizer, eos: int, mask_prompt: bool) -> Tuple[List[int], List[bool]]:
+    marker = "<|im_start|>assistant\n"
+    if not mask_prompt or marker not in text:
+        ids = tokenizer.encode(text, add_special_tokens=False)
+        ids.append(eos)
+        return ids, [True] * len(ids)
+    ids: List[int] = []
+    mask: List[bool] = []
+    pos = 0
+    while True:
+        idx = text.find(marker, pos)
+        if idx < 0:
+            tail = tokenizer.encode(text[pos:], add_special_tokens=False)
+            ids.extend(tail)
+            mask.extend([False] * len(tail))
+            break
+        p_ids = tokenizer.encode(text[pos : idx + len(marker)], add_special_tokens=False)
+        ids.extend(p_ids)
+        mask.extend([False] * len(p_ids))
+        end_marker = "<|im_end|>"
+        end_idx = text.find(end_marker, idx + len(marker))
+        if end_idx < 0:
+            r_ids = tokenizer.encode(text[idx + len(marker) :], add_special_tokens=False)
+            ids.extend(r_ids)
+            mask.extend([True] * len(r_ids))
+            break
+        r_ids = tokenizer.encode(text[idx + len(marker) : end_idx + len(end_marker)], add_special_tokens=False)
+        ids.extend(r_ids)
+        mask.extend([True] * len(r_ids))
+        pos = end_idx + len(end_marker)
+    ids.append(eos)
+    mask.append(True)
+    return ids, mask
+
+
+def load_packed_sequences_with_masks(
+    jsonl_path: Path, tokenizer, seq_len: int, max_seqs: int, mask_prompt: bool = True
+) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
     if not jsonl_path.exists():
-        return []
+        return [], []
     eos = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 0
     buf: List[int] = []
+    mbuf: List[bool] = []
     seqs: List[torch.Tensor] = []
+    masks: List[torch.Tensor] = []
     with jsonl_path.open("r", encoding="utf-8") as f:
         for line in f:
             row = json.loads(line)
-            ids = tokenizer.encode(row["text"], add_special_tokens=False)
+            ids, m = _encode_with_assistant_mask(row["text"], tokenizer, eos, mask_prompt=mask_prompt)
             buf.extend(ids)
-            buf.append(eos)
+            mbuf.extend(m)
             while len(buf) >= seq_len:
                 seqs.append(torch.tensor(buf[:seq_len], dtype=torch.long))
+                masks.append(torch.tensor(mbuf[:seq_len], dtype=torch.bool))
                 buf = buf[seq_len:]
+                mbuf = mbuf[seq_len:]
                 if len(seqs) >= max_seqs:
-                    return seqs
+                    return seqs, masks
+    return seqs, masks
+
+
+def load_packed_sequences(jsonl_path: Path, tokenizer, seq_len: int, max_seqs: int) -> List[torch.Tensor]:
+    seqs, _ = load_packed_sequences_with_masks(jsonl_path, tokenizer, seq_len, max_seqs, mask_prompt=False)
     return seqs
 
 
@@ -1187,7 +1271,7 @@ def run_verify_rust() -> None:
     from transformers import PreTrainedTokenizerFast, Qwen2Config, Qwen2ForCausalLM
 
     print("=== [VERIFY-RUST] End-to-End Pipeline Parity Test (Qwen2.5 Untied + Qwen3 QK-Norm & MoE) ===")
-    bin_path = "./target/release/bitlm"
+    bin_path = "./target/release/bitlm.exe" if (os.name == "nt" and os.path.exists("./target/release/bitlm.exe")) else "./target/release/bitlm"
     assert os.path.exists(bin_path), f"Build Rust release binary first: cargo build --release"
 
     # Build a tiny real GPT-2 byte-level BPE tokenizer with EN + VI + Code + CJK junk to test Vocab Pruning!
@@ -1384,6 +1468,9 @@ def main():
     ap.add_argument("--e2e-lr", type=float, default=2e-4, help="Phase B learning rate")
     ap.add_argument("--max-seq-export", type=int, default=2048, help="KV-cache max_seq_len stored in .bitnet header")
     ap.add_argument("--resume-dir", type=str, default="", help="Optional dir to checkpoint/resume each Phase A block")
+    ap.add_argument("--bits", type=str, default="1.58", choices=["1.58", "2"], help="Weight quantization mode: 1.58-bit ternary or 2.0-bit ParetoQ")
+    ap.add_argument("--unfreeze-last-n", type=int, default=0, help="Keep last N layers unfrozen for Full-STE in Phase B")
+    ap.add_argument("--no-mask-prompt", action="store_true", help="Disable assistant-only loss masking on ChatML samples")
     ap.add_argument("--out", type=str, default="checkpoints/bitlm158_pruned.bitnet", help="Output .bitnet path")
     ap.add_argument("--hf-repo", type=str, default="", help="Optional HF repo to auto-upload final .bitnet")
     ap.add_argument("--hf-subdir", type=str, default="", help="Subfolder inside --hf-repo")
@@ -1454,11 +1541,14 @@ def main():
 
     # 3. Tokenize calibration, train, and validation splits with pruned tokenizer
     calib_seqs = load_packed_sequences(data_dir / "calib.jsonl", tok, args.seq_len, args.calib_seqs)
-    train_seqs = load_packed_sequences(data_dir / "train.jsonl", tok, args.seq_len, args.train_seqs)
+    train_seqs, train_masks = load_packed_sequences_with_masks(
+        data_dir / "train.jsonl", tok, args.seq_len, args.train_seqs, mask_prompt=(not args.no_mask_prompt)
+    )
     val_seqs = load_packed_sequences(data_dir / "val.jsonl", tok, args.seq_len, args.val_seqs)
     print(f"[Data] Packed seqs (T={args.seq_len}): calib={len(calib_seqs)}, train={len(train_seqs)}, val={len(val_seqs)}")
 
     # 4. Phase A — Block-wise EfficientQAT
+    symm_2bit = (args.bits == "2")
     resume_dir = Path(args.resume_dir) if args.resume_dir else None
     run_phase_a_blockwise_qat(
         model=model,
@@ -1471,6 +1561,8 @@ def main():
         gamma_lr=args.gamma_lr,
         smooth_alpha=args.smooth_alpha,
         resume_dir=resume_dir,
+        symm_2bit=symm_2bit,
+        unfreeze_last_n=args.unfreeze_last_n,
     )
 
     # 5. Phase B — E2E Scale/Norm/Embedding/Head Recovery
@@ -1485,11 +1577,12 @@ def main():
             batch_size=args.e2e_batch,
             grad_accum=args.e2e_accum,
             lr=args.e2e_lr,
+            train_masks=train_masks,
         )
 
     # 6. Export compact 2-bit packed BITNV704/BITNV703 checkpoint for Rust CPU engine!
     model.to("cpu")
-    out_bytes = export_bitnv704(model, bundle, args.out, max_seq_len=args.max_seq_export, opt_step=args.e2e_steps)
+    out_bytes = export_bitnv704(model, bundle, args.out, max_seq_len=args.max_seq_export, opt_step=args.e2e_steps, symm_2bit=symm_2bit)
     print(
         f"\n[DONE in {(time.time()-t_all)/60:.1f}m] Exported {args.out} ({out_bytes/1e6:.2f} MB 2-bit packed BITNV704/03)"
     )

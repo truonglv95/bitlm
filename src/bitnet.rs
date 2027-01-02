@@ -634,14 +634,80 @@ pub fn dot_packed_ternary_i8_neon(packed_row: &[u8], x_q: &[i8], in_dim: usize) 
     sum
 }
 
-/// Dispatched 2-bit packed ternary × INT8 dot product (NEON on aarch64, scalar fallback elsewhere).
+/// x86_64 AVX2 SIMD 2-bit packed ternary × INT8 dot product:
+/// Processes **32 ternary weights (8 bytes) per iteration** using `vpmovzxbd` + bit-unpack
+/// + `vpshufb` LUT (`{-1, 0, +1}`) + `vpsignb` + `vpmaddubsw` + `vpmaddwd`.
+/// Zero branches, bit-exact with `dot_packed_ternary_i8_scalar`!
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_packed_ternary_i8_avx2(packed_row: &[u8], x_q: &[i8], in_dim: usize) -> i32 {
+    use std::arch::x86_64::*;
+
+    let chunks32 = in_dim / 32;
+    let mut sum = 0i32;
+
+    if chunks32 > 0 {
+        let lut = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+            0, 1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ));
+        let mask_03 = _mm256_set1_epi32(0x0000_0003);
+        let mask_0c = _mm256_set1_epi32(0x0000_000C);
+        let mask_30 = _mm256_set1_epi32(0x0000_0030);
+        let mask_c0 = _mm256_set1_epi32(0x0000_00C0);
+        let ones_u8 = _mm256_set1_epi8(1);
+        let ones_16 = _mm256_set1_epi16(1);
+        let mut acc32 = _mm256_setzero_si256();
+
+        let w_ptr = packed_row.as_ptr();
+        let x_ptr = x_q.as_ptr();
+
+        for c in 0..chunks32 {
+            let raw8 = unsafe { _mm_loadl_epi64(w_ptr.add(c * 8) as *const __m128i) };
+            let v = _mm256_cvtepu8_epi32(raw8);
+            let c0 = _mm256_and_si256(v, mask_03);
+            let c1 = _mm256_slli_epi32(_mm256_and_si256(v, mask_0c), 6);
+            let c2 = _mm256_slli_epi32(_mm256_and_si256(v, mask_30), 12);
+            let c3 = _mm256_slli_epi32(_mm256_and_si256(v, mask_c0), 18);
+            let codes = _mm256_or_si256(_mm256_or_si256(c0, c1), _mm256_or_si256(c2, c3));
+
+            let w = _mm256_shuffle_epi8(lut, codes);
+            let xv = unsafe { _mm256_loadu_si256(x_ptr.add(c * 32) as *const __m256i) };
+            let signed_x = _mm256_sign_epi8(xv, w);
+            let pair16 = _mm256_maddubs_epi16(ones_u8, signed_x);
+            let prod32 = _mm256_madd_epi16(pair16, ones_16);
+            acc32 = _mm256_add_epi32(acc32, prod32);
+        }
+
+        let hi128 = _mm256_extracti128_si256::<1>(acc32);
+        let lo128 = _mm256_castsi256_si128(acc32);
+        let s128 = _mm_add_epi32(lo128, hi128);
+        let s64 = _mm_add_epi32(s128, _mm_srli_si128::<8>(s128));
+        let s32 = _mm_add_epi32(s64, _mm_srli_si128::<4>(s64));
+        sum = _mm_cvtsi128_si32(s32);
+    }
+
+    let done = chunks32 * 32;
+    if done < in_dim {
+        sum += dot_packed_ternary_i8_scalar(&packed_row[done / 4..], &x_q[done..], in_dim - done);
+    }
+    sum
+}
+
+/// Dispatched 2-bit packed ternary × INT8 dot product (NEON on aarch64, AVX2 on x86_64, scalar fallback elsewhere).
 #[inline]
 pub fn dot_packed_ternary_i8(packed_row: &[u8], x_q: &[i8], in_dim: usize) -> i32 {
     #[cfg(target_arch = "aarch64")]
     {
         dot_packed_ternary_i8_neon(packed_row, x_q, in_dim)
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            return unsafe { dot_packed_ternary_i8_avx2(packed_row, x_q, in_dim) };
+        }
+        dot_packed_ternary_i8_scalar(packed_row, x_q, in_dim)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         dot_packed_ternary_i8_scalar(packed_row, x_q, in_dim)
     }
@@ -746,14 +812,79 @@ pub fn dot_packed_symm2_i8_neon(packed_row: &[u8], x_q: &[i8], in_dim: usize) ->
     sum
 }
 
-/// Dispatched 2.0-bit symmetric ParetoQ × INT8 dot product (NEON on aarch64, scalar fallback elsewhere).
+/// x86_64 AVX2 SIMD 2.0-bit symmetric 4-level ParetoQ (`{-3, -1, +1, +3}`) × INT8 dot product:
+/// Processes **32 weights (8 bytes) per iteration** using `vpshufb` LUT + `vpabsb` + `vpsignb`
+/// + `vpmaddubsw` + `vpmaddwd`. Zero `i16` overflow, bit-exact with scalar!
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_packed_symm2_i8_avx2(packed_row: &[u8], x_q: &[i8], in_dim: usize) -> i32 {
+    use std::arch::x86_64::*;
+
+    let chunks32 = in_dim / 32;
+    let mut sum = 0i32;
+
+    if chunks32 > 0 {
+        let lut = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+            -3, -1, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ));
+        let mask_03 = _mm256_set1_epi32(0x0000_0003);
+        let mask_0c = _mm256_set1_epi32(0x0000_000C);
+        let mask_30 = _mm256_set1_epi32(0x0000_0030);
+        let mask_c0 = _mm256_set1_epi32(0x0000_00C0);
+        let ones_16 = _mm256_set1_epi16(1);
+        let mut acc32 = _mm256_setzero_si256();
+
+        let w_ptr = packed_row.as_ptr();
+        let x_ptr = x_q.as_ptr();
+
+        for c in 0..chunks32 {
+            let raw8 = unsafe { _mm_loadl_epi64(w_ptr.add(c * 8) as *const __m128i) };
+            let v = _mm256_cvtepu8_epi32(raw8);
+            let c0 = _mm256_and_si256(v, mask_03);
+            let c1 = _mm256_slli_epi32(_mm256_and_si256(v, mask_0c), 6);
+            let c2 = _mm256_slli_epi32(_mm256_and_si256(v, mask_30), 12);
+            let c3 = _mm256_slli_epi32(_mm256_and_si256(v, mask_c0), 18);
+            let codes = _mm256_or_si256(_mm256_or_si256(c0, c1), _mm256_or_si256(c2, c3));
+
+            let w = _mm256_shuffle_epi8(lut, codes);
+            let xv = unsafe { _mm256_loadu_si256(x_ptr.add(c * 32) as *const __m256i) };
+            let abs_w = _mm256_abs_epi8(w);
+            let signed_x = _mm256_sign_epi8(xv, w);
+            let pair16 = _mm256_maddubs_epi16(abs_w, signed_x);
+            let prod32 = _mm256_madd_epi16(pair16, ones_16);
+            acc32 = _mm256_add_epi32(acc32, prod32);
+        }
+
+        let hi128 = _mm256_extracti128_si256::<1>(acc32);
+        let lo128 = _mm256_castsi256_si128(acc32);
+        let s128 = _mm_add_epi32(lo128, hi128);
+        let s64 = _mm_add_epi32(s128, _mm_srli_si128::<8>(s128));
+        let s32 = _mm_add_epi32(s64, _mm_srli_si128::<4>(s64));
+        sum = _mm_cvtsi128_si32(s32);
+    }
+
+    let done = chunks32 * 32;
+    if done < in_dim {
+        sum += dot_packed_symm2_i8_scalar(&packed_row[done / 4..], &x_q[done..], in_dim - done);
+    }
+    sum
+}
+
+/// Dispatched 2.0-bit symmetric ParetoQ × INT8 dot product (NEON on aarch64, AVX2 on x86_64, scalar fallback elsewhere).
 #[inline]
 pub fn dot_packed_symm2_i8(packed_row: &[u8], x_q: &[i8], in_dim: usize) -> i32 {
     #[cfg(target_arch = "aarch64")]
     {
         dot_packed_symm2_i8_neon(packed_row, x_q, in_dim)
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            return unsafe { dot_packed_symm2_i8_avx2(packed_row, x_q, in_dim) };
+        }
+        dot_packed_symm2_i8_scalar(packed_row, x_q, in_dim)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         dot_packed_symm2_i8_scalar(packed_row, x_q, in_dim)
     }
@@ -959,7 +1090,82 @@ pub fn dot_packed_group128_lut_i8_neon(
     total
 }
 
-/// Dispatched Group-128 Non-Uniform 4-Level LUT × INT8 dot product (NEON on aarch64, scalar elsewhere).
+/// x86_64 AVX2 SIMD **Group-128 + Non-Uniform 4-Level LUT** (`|lut_i8| <= 31`) × INT8 dot product:
+/// Each 128-weight group = 4 × 32-weight AVX2 chunks (`vpshufb` + `vpabsb` + `vpsignb` + `vpmaddubsw` + `vpmaddwd`).
+/// Zero `i16` overflow, bit-exact with scalar!
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_packed_group128_lut_i8_avx2(
+    packed_row: &[u8],
+    group_scales_f16: &[u16],
+    lut_i8: [i8; 4],
+    x_q: &[i8],
+    in_dim: usize,
+) -> f32 {
+    use std::arch::x86_64::*;
+
+    let full_groups = in_dim / 128;
+    let mut total = 0.0f32;
+
+    if full_groups > 0 {
+        let lut = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+            lut_i8[0], lut_i8[1], lut_i8[2], lut_i8[3],
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ));
+        let mask_03 = _mm256_set1_epi32(0x0000_0003);
+        let mask_0c = _mm256_set1_epi32(0x0000_000C);
+        let mask_30 = _mm256_set1_epi32(0x0000_0030);
+        let mask_c0 = _mm256_set1_epi32(0x0000_00C0);
+        let ones_16 = _mm256_set1_epi16(1);
+
+        let w_ptr = packed_row.as_ptr();
+        let x_ptr = x_q.as_ptr();
+
+        for g in 0..full_groups {
+            let mut acc32 = _mm256_setzero_si256();
+            for sub in 0..4usize {
+                let c = g * 4 + sub;
+                let raw8 = unsafe { _mm_loadl_epi64(w_ptr.add(c * 8) as *const __m128i) };
+                let v = _mm256_cvtepu8_epi32(raw8);
+                let c0 = _mm256_and_si256(v, mask_03);
+                let c1 = _mm256_slli_epi32(_mm256_and_si256(v, mask_0c), 6);
+                let c2 = _mm256_slli_epi32(_mm256_and_si256(v, mask_30), 12);
+                let c3 = _mm256_slli_epi32(_mm256_and_si256(v, mask_c0), 18);
+                let codes = _mm256_or_si256(_mm256_or_si256(c0, c1), _mm256_or_si256(c2, c3));
+
+                let w = _mm256_shuffle_epi8(lut, codes);
+                let xv = unsafe { _mm256_loadu_si256(x_ptr.add(c * 32) as *const __m256i) };
+                let abs_w = _mm256_abs_epi8(w);
+                let signed_x = _mm256_sign_epi8(xv, w);
+                let pair16 = _mm256_maddubs_epi16(abs_w, signed_x);
+                let prod32 = _mm256_madd_epi16(pair16, ones_16);
+                acc32 = _mm256_add_epi32(acc32, prod32);
+            }
+
+            let hi128 = _mm256_extracti128_si256::<1>(acc32);
+            let lo128 = _mm256_castsi256_si128(acc32);
+            let s128 = _mm_add_epi32(lo128, hi128);
+            let s64 = _mm_add_epi32(s128, _mm_srli_si128::<8>(s128));
+            let s32 = _mm_add_epi32(s64, _mm_srli_si128::<4>(s64));
+            let g_sum = _mm_cvtsi128_si32(s32);
+            total += (g_sum as f32) * f16_to_f32(group_scales_f16[g]);
+        }
+    }
+
+    let done = full_groups * 128;
+    if done < in_dim {
+        total += dot_packed_group128_lut_i8_scalar(
+            &packed_row[done / 4..],
+            &group_scales_f16[full_groups..],
+            lut_i8,
+            &x_q[done..],
+            in_dim - done,
+        );
+    }
+    total
+}
+
+/// Dispatched Group-128 Non-Uniform 4-Level LUT × INT8 dot product (NEON on aarch64, AVX2 on x86_64, scalar fallback elsewhere).
 #[inline]
 pub fn dot_packed_group128_lut_i8(
     packed_row: &[u8],
@@ -972,7 +1178,16 @@ pub fn dot_packed_group128_lut_i8(
     {
         dot_packed_group128_lut_i8_neon(packed_row, group_scales_f16, lut_i8, x_q, in_dim)
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            return unsafe {
+                dot_packed_group128_lut_i8_avx2(packed_row, group_scales_f16, lut_i8, x_q, in_dim)
+            };
+        }
+        dot_packed_group128_lut_i8_scalar(packed_row, group_scales_f16, lut_i8, x_q, in_dim)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         dot_packed_group128_lut_i8_scalar(packed_row, group_scales_f16, lut_i8, x_q, in_dim)
     }
@@ -980,6 +1195,40 @@ pub fn dot_packed_group128_lut_i8(
 
 /// Exact overflow-free INT8 × INT8 dot product (ARM64 NEON `vmull_s8` + `vpadalq_s16` on aarch64).
 /// Powers 4x faster & 4x smaller INT8 Tied LM Head for 152K-vocab models like Qwen2.5!
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_i8_i8_avx2(a: &[i8], b: &[i8]) -> i32 {
+    use std::arch::x86_64::*;
+
+    let n = a.len();
+    let chunks16 = n / 16;
+    let mut sum = 0i32;
+    if chunks16 > 0 {
+        let mut acc32 = _mm256_setzero_si256();
+        let ap = a.as_ptr();
+        let bp = b.as_ptr();
+        for c in 0..chunks16 {
+            let off = c * 16;
+            let va16 = _mm256_cvtepi8_epi16(unsafe { _mm_loadu_si128(ap.add(off) as *const __m128i) });
+            let vb16 = _mm256_cvtepi8_epi16(unsafe { _mm_loadu_si128(bp.add(off) as *const __m128i) });
+            let prod32 = _mm256_madd_epi16(va16, vb16);
+            acc32 = _mm256_add_epi32(acc32, prod32);
+        }
+        let hi128 = _mm256_extracti128_si256::<1>(acc32);
+        let lo128 = _mm256_castsi256_si128(acc32);
+        let s128 = _mm_add_epi32(lo128, hi128);
+        let s64 = _mm_add_epi32(s128, _mm_srli_si128::<8>(s128));
+        let s32 = _mm_add_epi32(s64, _mm_srli_si128::<4>(s64));
+        sum = _mm_cvtsi128_si32(s32);
+    }
+    let mut idx = chunks16 * 16;
+    while idx < n {
+        sum += (a[idx] as i32) * (b[idx] as i32);
+        idx += 1;
+    }
+    sum
+}
+
 #[inline]
 pub fn dot_i8_i8(a: &[i8], b: &[i8]) -> i32 {
     debug_assert_eq!(a.len(), b.len());
@@ -1013,7 +1262,18 @@ pub fn dot_i8_i8(a: &[i8], b: &[i8]) -> i32 {
         }
         sum
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            return unsafe { dot_i8_i8_avx2(a, b) };
+        }
+        let mut sum = 0i32;
+        for i in 0..a.len() {
+            sum += (a[i] as i32) * (b[i] as i32);
+        }
+        sum
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         let mut sum = 0i32;
         for i in 0..a.len() {
@@ -1023,7 +1283,63 @@ pub fn dot_i8_i8(a: &[i8], b: &[i8]) -> i32 {
     }
 }
 
-/// Fast f32 dot product (4x-unrolled NEON FMA on aarch64, clean scalar fallback elsewhere).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_f32_avx2_fma(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+
+    let n = a.len();
+    let chunks32 = n / 32;
+    let mut sum = 0.0f32;
+    if chunks32 > 0 {
+        let mut v0 = _mm256_setzero_ps();
+        let mut v1 = _mm256_setzero_ps();
+        let mut v2 = _mm256_setzero_ps();
+        let mut v3 = _mm256_setzero_ps();
+        let ap = a.as_ptr();
+        let bp = b.as_ptr();
+        for c in 0..chunks32 {
+            let off = c * 32;
+            v0 = _mm256_fmadd_ps(
+                unsafe { _mm256_loadu_ps(ap.add(off)) },
+                unsafe { _mm256_loadu_ps(bp.add(off)) },
+                v0,
+            );
+            v1 = _mm256_fmadd_ps(
+                unsafe { _mm256_loadu_ps(ap.add(off + 8)) },
+                unsafe { _mm256_loadu_ps(bp.add(off + 8)) },
+                v1,
+            );
+            v2 = _mm256_fmadd_ps(
+                unsafe { _mm256_loadu_ps(ap.add(off + 16)) },
+                unsafe { _mm256_loadu_ps(bp.add(off + 16)) },
+                v2,
+            );
+            v3 = _mm256_fmadd_ps(
+                unsafe { _mm256_loadu_ps(ap.add(off + 24)) },
+                unsafe { _mm256_loadu_ps(bp.add(off + 24)) },
+                v3,
+            );
+        }
+        let s01 = _mm256_add_ps(v0, v1);
+        let s23 = _mm256_add_ps(v2, v3);
+        let s = _mm256_add_ps(s01, s23);
+        let hi = _mm256_extractf128_ps::<1>(s);
+        let lo = _mm256_castps256_ps128(s);
+        let r4 = _mm_add_ps(lo, hi);
+        let r2 = _mm_add_ps(r4, _mm_movehl_ps(r4, r4));
+        let r1 = _mm_add_ss(r2, _mm_shuffle_ps::<1>(r2, r2));
+        sum = _mm_cvtss_f32(r1);
+    }
+    let mut idx = chunks32 * 32;
+    while idx < n {
+        sum += a[idx] * b[idx];
+        idx += 1;
+    }
+    sum
+}
+
+/// Fast f32 dot product (4x-unrolled NEON FMA on aarch64, AVX2+FMA on x86_64, clean scalar fallback elsewhere).
 #[inline]
 pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
@@ -1060,7 +1376,18 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
         }
         sum
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            return unsafe { dot_f32_avx2_fma(a, b) };
+        }
+        let mut sum = 0.0f32;
+        for i in 0..a.len() {
+            sum += a[i] * b[i];
+        }
+        sum
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         let mut sum = 0.0f32;
         for i in 0..a.len() {
@@ -3050,6 +3377,21 @@ impl BitNetV7 {
         logits_out: &mut [f32],
         threads: usize,
     ) {
+        self.forward_from_layer_u32(0, Some(token_id), cache, sc, logits_out, threads);
+    }
+
+    /// Runs transformer layers `start_layer..n_layers` + final RMSNorm + LM head on CPU.
+    /// When `start_layer == 0`, embeds `token_id` into `sc.x`; when `start_layer > 0` (Hybrid GPU+CPU),
+    /// `sc.x[0..d_model]` must already contain the hidden state produced by layers `0..start_layer` on GPU.
+    pub fn forward_from_layer_u32(
+        &self,
+        start_layer: usize,
+        token_id: Option<u32>,
+        cache: &mut KvCache,
+        sc: &mut V7Scratch,
+        logits_out: &mut [f32],
+        threads: usize,
+    ) {
         let d = self.cfg.d_model;
         let q_d = self.cfg.q_dim();
         let kv_d = self.cfg.kv_dim();
@@ -3070,20 +3412,23 @@ impl BitNetV7 {
         let pos = cache.len;
         cache.len += 1;
 
-        let tid = (token_id as usize).min(self.cfg.vocab_size - 1);
-        if !self.emb_q.is_empty() {
-            let s = self.emb_scale[tid];
-            let qrow = &self.emb_q[tid * d..(tid + 1) * d];
-            for j in 0..d {
-                sc.x[j] = (qrow[j] as f32) * s;
+        if start_layer == 0 {
+            let tid = (token_id.unwrap_or(0) as usize).min(self.cfg.vocab_size - 1);
+            if !self.emb_q.is_empty() {
+                let s = self.emb_scale[tid];
+                let qrow = &self.emb_q[tid * d..(tid + 1) * d];
+                for j in 0..d {
+                    sc.x[j] = (qrow[j] as f32) * s;
+                }
+            } else {
+                sc.x.copy_from_slice(&self.emb[tid * d..(tid + 1) * d]);
             }
-        } else {
-            sc.x.copy_from_slice(&self.emb[tid * d..(tid + 1) * d]);
         }
 
         let use_hadamard = self.cfg.use_hadamard_128;
 
-        for (l, blk) in self.blocks.iter().enumerate() {
+        for l in start_layer..self.blocks.len() {
+            let blk = &self.blocks[l];
             // 1. Pre-Attention RMSNorm + optional Block-128 FWHT + Q/K/V projections (quantize `n1` ONCE!)
             blk.norm1.forward_vec(&sc.x, &mut sc.n1);
             if use_hadamard {

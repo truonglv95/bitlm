@@ -1,0 +1,78 @@
+"""Augment `data/qat_en_vi_code/train.jsonl` with leakage-free no-think ChatML QA/MC examples from official TRAIN splits."""
+import json
+import random
+from pathlib import Path
+from datasets import load_dataset
+
+DATA_DIR = Path("data/qat_en_vi_code")
+BASE_TRAIN = DATA_DIR / "train.jsonl"
+BACKUP_TRAIN = DATA_DIR / "train_base_backup.jsonl"
+
+
+def main() -> None:
+    if not BACKUP_TRAIN.exists():
+        BACKUP_TRAIN.write_bytes(BASE_TRAIN.read_bytes())
+        print(f"Backed up original train.jsonl -> {BACKUP_TRAIN}")
+
+    base_rows = [json.loads(line) for line in BACKUP_TRAIN.open("r", encoding="utf-8") if line.strip()]
+    extra_rows = []
+
+    # 1. AI2 ARC-Easy TRAIN split (test split is reserved for eval)
+    print("[1/3] Loading allenai/ai2_arc (ARC-Easy train)...")
+    ds_arc = load_dataset("allenai/ai2_arc", "ARC-Easy", split="train")
+    letters = ["A", "B", "C", "D"]
+    for r in ds_arc:
+        labels = r["choices"]["label"]
+        texts = r["choices"]["text"]
+        if len(texts) < 4 or r["answerKey"] not in labels[:4]:
+            continue
+        idx = labels.index(r["answerKey"])
+        opts = "\n".join(f"{letters[i]}. {texts[i]}" for i in range(4))
+        p = f"Question: {r['question']}\n{opts}\nAnswer with one letter only (A, B, C, or D):"
+        txt = (
+            f"<|im_start|>user\n{p}<|im_end|>\n"
+            f"<|im_start|>assistant\n<think>\n\n</think>\n\n{letters[idx]}<|im_end|>"
+        )
+        extra_rows.append({"domain": "arc_train_nothink", "text": txt})
+
+    # 2. UIT-ViQuAD 2.0 TRAIN split (validation split is reserved for eval)
+    print("[2/3] Loading taidng/UIT-ViQuAD2.0 (train)...")
+    ds_vq = load_dataset("taidng/UIT-ViQuAD2.0", split="train")
+    for r in ds_vq:
+        ans = r.get("answers", {}).get("text", [])
+        if not ans:
+            continue
+        p = f"Đoạn văn: {r['context'][:1800]}\nCâu hỏi: {r['question']}\nTrả lời ngắn gọn bằng cụm từ chính xác trong đoạn văn:"
+        txt = (
+            f"<|im_start|>user\n{p}<|im_end|>\n"
+            f"<|im_start|>assistant\n<think>\n\n</think>\n\n{ans[0]}<|im_end|>"
+        )
+        extra_rows.append({"domain": "viquad_train_nothink", "text": txt})
+        if len([x for x in extra_rows if x["domain"] == "viquad_train_nothink"]) >= 2500:
+            break
+
+    # 3. GSM8K TRAIN split (test split is reserved for eval)
+    print("[3/3] Loading openai/gsm8k (train)...")
+    ds_gsm = load_dataset("openai/gsm8k", "main", split="train")
+    for r in ds_gsm:
+        p = f"Solve step by step and end with the final number.\nQuestion: {r['question']}\nAnswer:"
+        ans = r["answer"].replace("#### ", "Final answer: ")
+        txt = (
+            f"<|im_start|>user\n{p}<|im_end|>\n"
+            f"<|im_start|>assistant\n<think>\n\n</think>\n\n{ans}<|im_end|>"
+        )
+        extra_rows.append({"domain": "gsm8k_train_nothink", "text": txt})
+        if len([x for x in extra_rows if x["domain"] == "gsm8k_train_nothink"]) >= 1500:
+            break
+
+    rng = random.Random(42)
+    combined = base_rows + extra_rows
+    rng.shuffle(combined)
+    with BASE_TRAIN.open("w", encoding="utf-8") as f:
+        for row in combined:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    print(f"Wrote {len(combined)} rows ({len(base_rows)} base + {len(extra_rows)} no-think QA/MC train) -> {BASE_TRAIN}")
+
+
+if __name__ == "__main__":
+    main()

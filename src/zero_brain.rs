@@ -1731,7 +1731,8 @@ mod tests {
             "Copper wires carry electric current inside household circuits.".to_string(),
         ];
         let brain = CorticalBrain::pretrain_parallel(&docs, 2);
-        let path = "/tmp/bitlm_zero2_test.zero2";
+        let path_buf = std::env::temp_dir().join("bitlm_zero2_test.zero2");
+        let path = path_buf.to_str().unwrap();
         let nbytes = brain.save_zero2(path).unwrap();
         assert!(nbytes > 100);
         let loaded = CorticalBrain::load_zero2(path).unwrap();

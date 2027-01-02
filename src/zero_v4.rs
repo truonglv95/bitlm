@@ -1626,8 +1626,10 @@ mod tests {
         for_each_delta_varint(&enc, |v| dec.push(v));
         assert_eq!(dec, orig);
 
-        let corpus = "/tmp/bitlm_zero3_test_corpus.txt";
-        let zpath = "/tmp/bitlm_zero3_test.zero3";
+        let corpus_buf = std::env::temp_dir().join("bitlm_zero3_test_corpus.txt");
+        let zpath_buf = std::env::temp_dir().join("bitlm_zero3_test.zero3");
+        let corpus = corpus_buf.to_str().unwrap();
+        let zpath = zpath_buf.to_str().unwrap();
         fs::write(
             corpus,
             "Photosynthesis converts sunlight into chemical energy for plants and food webs.\n\

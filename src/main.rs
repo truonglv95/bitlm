@@ -1116,6 +1116,7 @@ fn cmd_v7_chat(args: &[String]) {
     let mut load_path = String::new();
     let mut max_len: usize = 80;
     let mut threads: usize = 0;
+    let mut gpu_layers: Option<usize> = None;
     let mut req_device = ComputeDevice::Cpu;
     let mut qa_mode = false;
     let mut chatml_mode = false;
@@ -1141,6 +1142,7 @@ fn cmd_v7_chat(args: &[String]) {
             "--rep-penalty" => scfg.rep_penalty = next_arg(args, &mut i, "--rep-penalty").parse().unwrap(),
             "--seed" => scfg.seed = next_arg(args, &mut i, "--seed").parse().unwrap(),
             "--threads" => threads = parse_threads(next_arg(args, &mut i, "--threads").parse().unwrap()),
+            "--gpu-layers" => gpu_layers = Some(next_arg(args, &mut i, "--gpu-layers").parse().unwrap()),
             "--device" => {
                 let s = next_arg(args, &mut i, "--device");
                 req_device = ComputeDevice::parse(&s).unwrap_or_else(|e| {
@@ -1176,7 +1178,7 @@ fn cmd_v7_chat(args: &[String]) {
         process::exit(1);
     });
     let load_s = t0.elapsed().as_secs_f64();
-    let mut gpu_accel = BitNetV7Accel::try_new(&model, req_device).unwrap_or_else(|e| {
+    let mut gpu_accel = BitNetV7Accel::try_new_with_layers(&model, req_device, gpu_layers, threads).unwrap_or_else(|e| {
         eprintln!("Failed to initialize GPU backend ({}): {e}", req_device.label());
         process::exit(1);
     });
@@ -1581,6 +1583,50 @@ fn cmd_v7_eval(args: &[String]) {
     );
 }
 
+fn cmd_serve(args: &[String]) {
+    use bitlm::zero_wht_gpu::ComputeDevice;
+
+    let mut load_path = String::new();
+    let mut host = "127.0.0.1".to_string();
+    let mut port: u16 = 8080;
+    let mut threads: usize = 0;
+    let mut gpu_layers: Option<usize> = None;
+    let mut req_device = ComputeDevice::Auto;
+    let mut no_think = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--load" => load_path = next_arg(args, &mut i, "--load"),
+            "--host" => host = next_arg(args, &mut i, "--host"),
+            "--port" => port = next_arg(args, &mut i, "--port").parse().unwrap(),
+            "--threads" => threads = parse_threads(next_arg(args, &mut i, "--threads").parse().unwrap()),
+            "--gpu-layers" => gpu_layers = Some(next_arg(args, &mut i, "--gpu-layers").parse().unwrap()),
+            "--no-think" => no_think = true,
+            "--device" => {
+                let s = next_arg(args, &mut i, "--device");
+                req_device = ComputeDevice::parse(&s).unwrap_or_else(|e| {
+                    eprintln!("Error: {e}");
+                    process::exit(1);
+                });
+            }
+            other => {
+                eprintln!("Unknown flag for serve: {other}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+    if load_path.is_empty() {
+        eprintln!("Error: --load is required for serve");
+        process::exit(1);
+    }
+    if threads == 0 {
+        threads = parse_threads(0);
+    }
+    bitlm::serve::run_serve(&load_path, &host, port, req_device, gpu_layers, threads, no_think);
+}
+
 fn cmd_v7_bench(args: &[String]) {
     use bitlm::bitnet::{KvCache, V7Scratch};
     use bitlm::bitnet_gpu::BitNetV7Accel;
@@ -1589,6 +1635,7 @@ fn cmd_v7_bench(args: &[String]) {
     let mut load_path: Option<String> = None;
     let mut tokens_to_gen: usize = 128;
     let mut threads: usize = 0;
+    let mut gpu_layers: Option<usize> = None;
     let mut req_device = ComputeDevice::Cpu;
     let mut cfg = BitNetConfig {
         vocab_size: 4096,
@@ -1619,6 +1666,7 @@ fn cmd_v7_bench(args: &[String]) {
             "--seq-len" => cfg.max_seq_len = next_arg(args, &mut i, "--seq-len").parse().unwrap(),
             "--tokens" => tokens_to_gen = next_arg(args, &mut i, "--tokens").parse().unwrap(),
             "--threads" => threads = parse_threads(next_arg(args, &mut i, "--threads").parse().unwrap()),
+            "--gpu-layers" => gpu_layers = Some(next_arg(args, &mut i, "--gpu-layers").parse().unwrap()),
             "--swiglu" => cfg.use_swiglu = true,
             "--combo" => {
                 cfg.use_symm_2bit = true;
@@ -1701,7 +1749,7 @@ fn cmd_v7_bench(args: &[String]) {
         fp16_mb / ram_mb.max(1e-6)
     );
 
-    if let Some(mut gpu) = BitNetV7Accel::try_new(&model, req_device).unwrap_or_else(|e| {
+    if let Some(mut gpu) = BitNetV7Accel::try_new_with_layers(&model, req_device, gpu_layers, threads).unwrap_or_else(|e| {
         eprintln!("Failed to initialize GPU backend ({}): {e}", req_device.label());
         process::exit(1);
     }) {
@@ -1717,7 +1765,7 @@ fn cmd_v7_bench(args: &[String]) {
         let mut all_top1_match = true;
         for &tok in &[1u32, 42u32.min((model.cfg.vocab_size - 1) as u32), 7u32.min((model.cfg.vocab_size - 1) as u32)] {
             model.forward_one_token_fast_u32(tok, &mut cache_cpu, &mut sc_cpu, &mut cpu_logits, threads);
-            gpu.step_logits(tok, &mut gpu_logits);
+            gpu.step_logits_model(&model, tok, &mut gpu_logits);
             let mut c_best = (0usize, f32::NEG_INFINITY);
             let mut g_best = (0usize, f32::NEG_INFINITY);
             for (idx, (&cv, &gv)) in cpu_logits.iter().zip(gpu_logits.iter()).enumerate() {
@@ -1737,15 +1785,15 @@ fn cmd_v7_bench(args: &[String]) {
         // Warmup 4 tokens on GPU
         gpu.clear_kv();
         for t in 0..4u32 {
-            let _ = gpu.step_greedy((t * 17 + 1) % model.cfg.vocab_size as u32);
+            let _ = gpu.step_greedy_model(&model, (t * 17 + 1) % model.cfg.vocab_size as u32);
         }
 
-        // Measure GPU greedy decode throughput (4-byte readback per token)
+        // Measure GPU greedy decode throughput
         gpu.clear_kv();
         let mut next_tok: u32 = 1;
         let t0 = Instant::now();
         for _ in 0..tokens_to_gen {
-            next_tok = gpu.step_greedy(next_tok);
+            next_tok = gpu.step_greedy_model(&model, next_tok);
         }
         let dt = t0.elapsed().as_secs_f64().max(1e-9);
         let tok_s = tokens_to_gen as f64 / dt;
@@ -3184,6 +3232,7 @@ fn main() {
         "v7-chat" => cmd_v7_chat(&args[2..]),
         "v7-eval" => cmd_v7_eval(&args[2..]),
         "v7-bench" => cmd_v7_bench(&args[2..]),
+        "serve" => cmd_serve(&args[2..]),
         "zero-bench" => cmd_zero_bench(&args[2..]),
         "zero-scale" => cmd_zero_scale(&args[2..]),
         "zero-chat" => cmd_zero_chat(&args[2..]),

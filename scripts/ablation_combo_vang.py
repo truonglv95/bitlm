@@ -31,7 +31,11 @@ from typing import Dict, List, Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedModel
+
+# Bypass transformers 5.x HF Kernel Hub prebuilt `.so`/triton loading on Windows/non-triton envs
+if hasattr(PreTrainedModel, "set_use_kernels"):
+    PreTrainedModel.set_use_kernels = lambda self, *a, **kw: None
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
@@ -260,6 +264,7 @@ def run_mini_qat(
     gptq_damp: float = 0.01,
     export_path: Optional[Path] = None,
     tokenizer=None,
+    scale_lr_mult: float = 3.0,
 ) -> Dict[str, object]:
     print(f"\n{'=' * 92}")
     print(
@@ -296,7 +301,7 @@ def run_mini_qat(
     optimizer = StochasticBF16AdamW8bit(
         [
             {"params": w_params, "lr": lr_base, "weight_decay": 0.01},
-            {"params": scale_params, "lr": lr_base * 3.0, "weight_decay": 0.0},
+            {"params": scale_params, "lr": lr_base * scale_lr_mult, "weight_decay": 0.0},
             {"params": norm_params, "lr": lr_base * 0.5, "weight_decay": 0.0},
         ],
         betas=(0.9, 0.95),
@@ -330,7 +335,7 @@ def run_mini_qat(
         else:
             SmoothBitLinear.quant_lambda = 1.0
         optimizer.param_groups[0]["lr"] = lr_cur
-        optimizer.param_groups[1]["lr"] = lr_cur * 3.0
+        optimizer.param_groups[1]["lr"] = lr_cur * scale_lr_mult
         optimizer.param_groups[2]["lr"] = lr_cur * 0.5
 
         student.train()
@@ -437,6 +442,8 @@ def main() -> None:
     ap.add_argument("--stage1-only", action="store_true", help="Run Stage 1 SQNR + Zero-Shot PTQ (incl. GPTQ/LDLQ) only")
     ap.add_argument("--skip-stage1", action="store_true")
     ap.add_argument("--export-dir", type=str, default="checkpoints/ablation_06b")
+    ap.add_argument("--modes", type=str, default="all", help="Comma-separated modes: all or subset of 158,2,2g,2g_gptq")
+    ap.add_argument("--scale-lr-mult", type=float, default=3.0, help="LR multiplier for scale/alpha/lut_ratio params")
     ap.add_argument("--run-rust", action="store_true", help="Run ./target/release/bitlm v7-chat on exported models")
     args = ap.parse_args()
 
@@ -548,13 +555,16 @@ def main() -> None:
     out_2g = export_dir / "qwen3_06b_2g_combovang.bitnet"
     out_2g_gptq = export_dir / "qwen3_06b_2g_combovang_gptq.bitnet"
 
+    req_modes = set(args.modes.split(",")) if args.modes != "all" else {"158", "2", "2g", "2g_gptq"}
     s2_results = []
-    for label, s2, g128, fwht, use_gptq, exp_p in [
-        ("1.58-bit Ternary", False, False, False, False, out_158),
-        ("2.0-bit ParetoQ", True, False, False, False, out_20),
-        ("Combo Vang 2g (RTN)", True, True, True, False, out_2g),
-        ("Combo Vang 2g+GPTQ", True, True, True, True, out_2g_gptq),
+    for key, label, s2, g128, fwht, use_gptq, exp_p in [
+        ("158", "1.58-bit Ternary", False, False, False, False, out_158),
+        ("2", "2.0-bit ParetoQ", True, False, False, False, out_20),
+        ("2g", "Combo Vang 2g (RTN)", True, True, True, False, out_2g),
+        ("2g_gptq", "Combo Vang 2g+GPTQ", True, True, True, True, out_2g_gptq),
     ]:
+        if key not in req_modes:
+            continue
         res = run_mini_qat(
             args.model,
             base_state_cpu,
@@ -577,6 +587,7 @@ def main() -> None:
             gptq_damp=args.gptq_damp,
             export_path=exp_p,
             tokenizer=tokenizer,
+            scale_lr_mult=args.scale_lr_mult,
         )
         s2_results.append(res)
 
