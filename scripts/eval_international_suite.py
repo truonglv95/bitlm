@@ -87,6 +87,102 @@ def ensure_extra_benchmarks() -> None:
                     f.write(t + "\n")
         print(f"Saved -> {wt_path}", flush=True)
 
+    vq_path = BENCH_DIR / "viquad_validation.jsonl"
+    if not vq_path.exists():
+        print("[Download] Fetching taidng/UIT-ViQuAD2.0 (validation)...", flush=True)
+        ds = load_dataset("taidng/UIT-ViQuAD2.0", split="validation")
+        with vq_path.open("w", encoding="utf-8") as f:
+            for row in ds:
+                ans_obj = row.get("answers", {})
+                texts = ans_obj.get("text", []) if isinstance(ans_obj, dict) else []
+                texts = [t.strip() for t in texts if t and t.strip()]
+                if not texts:
+                    continue
+                f.write(
+                    json.dumps(
+                        {
+                            "context": row["context"].strip(),
+                            "question": row["question"].strip(),
+                            "answer": texts[0],
+                            "all_answers": list(dict.fromkeys(texts)),
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+        print(f"Saved -> {vq_path}", flush=True)
+
+    bele_path = BENCH_DIR / "belebele_vi.jsonl"
+    if not bele_path.exists():
+        print("[Download] Fetching facebook/belebele (vie_Latn)...", flush=True)
+        ds = load_dataset("facebook/belebele", "vie_Latn", split="test")
+        with bele_path.open("w", encoding="utf-8") as f:
+            for row in ds:
+                choices = [row[f"mc_answer{i}"].strip() for i in range(1, 5)]
+                ans_idx = int(row["correct_answer_num"]) - 1
+                f.write(
+                    json.dumps(
+                        {
+                            "passage": row["flores_passage"].strip(),
+                            "question": row["question"].strip(),
+                            "choices": choices,
+                            "answer_idx": ans_idx,
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+        print(f"Saved -> {bele_path}", flush=True)
+
+    arc_path = BENCH_DIR / "arc_easy_test.jsonl"
+    if not arc_path.exists():
+        print("[Download] Fetching allenai/ai2_arc (ARC-Easy test)...", flush=True)
+        ds = load_dataset("allenai/ai2_arc", "ARC-Easy", split="test")
+        with arc_path.open("w", encoding="utf-8") as f:
+            for row in ds:
+                ch = row["choices"]
+                labels = list(ch["label"])
+                texts = [t.strip() for t in ch["text"]]
+                key = str(row["answerKey"]).strip()
+                if key not in labels or len(texts) < 4:
+                    continue
+                f.write(
+                    json.dumps(
+                        {
+                            "question": row["question"].strip(),
+                            "choices": texts[:4],
+                            "answer_idx": labels.index(key),
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+        print(f"Saved -> {arc_path}", flush=True)
+
+    babi_path = BENCH_DIR / "babi_test.jsonl"
+    if not babi_path.exists():
+        print("[Download] Fetching Muennighoff/babi (test)...", flush=True)
+        try:
+            ds = load_dataset("Muennighoff/babi", split="test")
+            with babi_path.open("w", encoding="utf-8") as f:
+                for row in ds:
+                    if int(row.get("task", 1)) in (1, 2, 3, 15):
+                        f.write(
+                            json.dumps(
+                                {
+                                    "passage": str(row["passage"]).strip(),
+                                    "question": str(row["question"]).strip(),
+                                    "answer": str(row["target"]).strip(),
+                                },
+                                ensure_ascii=False,
+                            )
+                            + "\n"
+                        )
+            print(f"Saved -> {babi_path}", flush=True)
+        except Exception as e:
+            print(f"[WARN] Could not download bAbI ({e}); creating empty file.", flush=True)
+            babi_path.write_text("", encoding="utf-8")
+
 
 def load_jsonl(path: Path, limit: int = 0) -> List[dict]:
     rows: List[dict] = []
@@ -133,7 +229,32 @@ def clean_reply(s: str) -> str:
     return s.strip()
 
 
+_HF_BACKEND = None  # Optional tuple `(model, tokenizer, device)` when `--hf-model` is set!
+
+
 def chat_api(port: int, prompt: str, max_tokens: int = 64, temp: float = 0.0) -> str:
+    if _HF_BACKEND is not None:
+        import torch
+
+        model, tok, dev = _HF_BACKEND
+        msgs = [{"role": "user", "content": prompt}]
+        try:
+            text = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+        except TypeError:
+            text = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True) + "<think>\n\n</think>\n\n"
+        ids = tok(text, return_tensors="pt").to(dev)
+        with torch.no_grad():
+            out = model.generate(
+                **ids,
+                max_new_tokens=max_tokens,
+                do_sample=(temp > 0.0),
+                temperature=temp if temp > 0.0 else None,
+                repetition_penalty=1.15,
+                pad_token_id=tok.eos_token_id,
+            )
+        gen = out[0, ids["input_ids"].shape[1] :]
+        return clean_reply(tok.decode(gen, skip_special_tokens=True))
+
     payload = json.dumps(
         {
             "model": "bitlm",
@@ -291,17 +412,103 @@ def eval_niah(port: int, trials_per_len: int = 10) -> Dict[str, float]:
     return res_map
 
 
+def eval_wikitext_hf(model, tok, dev) -> None:
+    import math
+    import torch
+    import torch.nn.functional as F
+
+    raw = (BENCH_DIR / "wikitext2_test.txt").read_bytes()[:30000].decode("utf-8", errors="ignore")
+    ids = tok.encode(raw, add_special_tokens=False)
+    n_bytes = len(raw.encode("utf-8"))
+    n_words = max(1, len(raw.split()))
+    seq_len = 512
+    total_nll, total_toks, top1, top5 = 0.0, 0, 0, 0
+    with torch.no_grad():
+        for s in range(0, len(ids) - 1, seq_len):
+            chunk = ids[s : min(len(ids), s + seq_len + 1)]
+            if len(chunk) < 2:
+                break
+            x = torch.tensor([chunk[:-1]], device=dev)
+            y = torch.tensor([chunk[1:]], device=dev)
+            logits = model(x, use_cache=False).logits.float()
+            loss_sum = float(F.cross_entropy(logits.view(-1, logits.size(-1)), y.view(-1), reduction="sum").item())
+            total_nll += loss_sum
+            total_toks += int(y.numel())
+            top1 += int((logits.argmax(dim=-1) == y).sum().item())
+            top5 += int((logits.topk(5, dim=-1).indices == y.unsqueeze(-1)).any(dim=-1).sum().item())
+    bpb = total_nll / (max(1, n_bytes) * math.log(2.0))
+    wppl = math.exp(min(total_nll / n_words, 20.0))
+    print(
+        f"  [HF BF16 WikiText-2] BPB={bpb:.4f} | Word PPL={wppl:.2f} | "
+        f"T1={100.0*top1/max(1,total_toks):.1f}% | T5={100.0*top5/max(1,total_toks):.1f}% ({total_toks} toks)",
+        flush=True,
+    )
+
+
 def main() -> None:
+    global _HF_BACKEND
     ap = argparse.ArgumentParser(description="BitLM International Standard Benchmark Suite")
-    ap.add_argument("--load", type=str, required=True, help="Path to .bitnet checkpoint")
-    ap.add_argument("--device", type=str, default="gpu", help="gpu | cpu | auto")
+    ap.add_argument("--load", type=str, default="", help="Path to .bitnet checkpoint")
+    ap.add_argument("--hf-model", type=str, default="", help="Optional HuggingFace BF16 baseline (e.g. Qwen/Qwen3-0.6B)")
+    ap.add_argument("--device", type=str, default="gpu", help="cuda | gpu | mps | cpu | auto")
     ap.add_argument("--gpu-layers", type=int, default=-1, help="Optional --gpu-layers N")
     ap.add_argument("--port", type=int, default=18090)
     ap.add_argument("--limit", type=int, default=50, help="Max items per suite (0 = full official split)")
-    ap.add_argument("--run-ppl", action="store_true", help="Also run WikiText-2 test PPL via v7-eval")
+    ap.add_argument("--run-ppl", action="store_true", help="Also run WikiText-2 test PPL")
     args = ap.parse_args()
 
+    assert args.load or args.hf_model, "Pass either --load <checkpoint.bitnet> or --hf-model <Qwen/Qwen3-0.6B>"
     ensure_extra_benchmarks()
+
+    if args.hf_model:
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedModel
+
+        if hasattr(PreTrainedModel, "set_use_kernels"):
+            PreTrainedModel.set_use_kernels = lambda self, *a, **kw: None
+        if args.device in ("cuda", "gpu", "auto") and torch.cuda.is_available():
+            dev = torch.device("cuda")
+        elif args.device in ("mps", "gpu", "auto") and torch.backends.mps.is_available():
+            dev = torch.device("mps")
+        else:
+            dev = torch.device("cpu")
+        print(f"\n[HF Baseline] Loading `{args.hf_model}` (BF16) on `{dev}`...", flush=True)
+        tok = AutoTokenizer.from_pretrained(args.hf_model, trust_remote_code=True)
+        model = AutoModelForCausalLM.from_pretrained(
+            args.hf_model, torch_dtype=torch.bfloat16, trust_remote_code=True
+        ).to(dev).eval()
+        _HF_BACKEND = (model, tok, dev)
+
+        if args.run_ppl:
+            print("\n=== [8] WikiText-2 Official Test (HF BF16) ===", flush=True)
+            eval_wikitext_hf(model, tok, dev)
+
+        t0 = time.time()
+        r_viquad = eval_viquad(0, args.limit)
+        r_bele = eval_belebele(0, args.limit)
+        r_arc = eval_arc_easy(0, args.limit)
+        r_babi = eval_babi(0, args.limit)
+        r_gsm = eval_gsm8k(0, args.limit)
+        r_he = eval_humaneval(0, min(args.limit, 40) if args.limit > 0 else 0)
+        r_niah = eval_niah(0, trials_per_len=5 if args.limit > 0 else 10)
+        dt = time.time() - t0
+
+        print("\n" + "=" * 78)
+        print(f"INTERNATIONAL BENCHMARK SUMMARY | HF BF16: {args.hf_model} | {dt:.1f}s")
+        print("=" * 78)
+        print(f"  1. UIT-ViQuAD 2.0   (n={r_viquad['n']:>3}) | EM = {r_viquad['em']:5.1f}% | F1 = {r_viquad['f1']:5.1f}%")
+        print(f"  2. Belebele vie_Latn(n={r_bele['n']:>3}) | Acc = {r_bele['acc']:5.1f}% (rand=25.0%)")
+        print(f"  3. AI2 ARC-Easy     (n={r_arc['n']:>3}) | Acc = {r_arc['acc']:5.1f}% (rand=25.0%)")
+        print(f"  4. Meta bAbI QA     (n={r_babi['n']:>3}) | Acc = {r_babi['acc']:5.1f}%")
+        print(f"  5. GSM8K Math       (n={r_gsm['n']:>3}) | EM  = {r_gsm['acc']:5.1f}%")
+        print(f"  6. HumanEval Python (n={r_he['n']:>3}) | pass@1 = {r_he['pass1']:5.1f}%")
+        print(
+            f"  7. NIAH Memory      | 350w={r_niah['w350']:5.1f}% | 700w={r_niah['w700']:5.1f}% | "
+            f"1050w={r_niah['w1050']:5.1f}% | Avg={r_niah['avg']:5.1f}%"
+        )
+        print("=" * 78)
+        return
+
     bin_path = get_bin()
     assert Path(bin_path).exists(), f"Missing binary {bin_path}; run cargo build --release --features gpu"
 
