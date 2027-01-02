@@ -2052,12 +2052,21 @@ def main():
                 if isinstance(mod, SmoothBitLinear) and mod.weight.requires_grad and mod.weight.dtype != torch.float32:
                     mod.weight.data = mod.weight.data.float()
         try:
-            opt.load_state_dict(ck["opt"])
-            if not args.fused_adamw and args.cpu_offload_opt:
-                for st in opt.state.values():
-                    for k in ("m_q", "m_s", "v_q", "v_s"):
-                        if k in st and isinstance(st[k], torch.Tensor) and st[k].device.type != "cpu":
-                            st[k] = st[k].cpu().pin_memory() if device.type == "cuda" else st[k].cpu()
+            opt_sd = ck.get("opt", {})
+            sample_st = next((v for v in opt_sd.get("state", {}).values() if isinstance(v, dict) and v), {})
+            is_native_adamw_ck = "exp_avg" in sample_st
+            if bool(args.fused_adamw) != is_native_adamw_ck and sample_st:
+                print(
+                    f"[Resume] Optimizer format changed (ckpt={'AdamW' if is_native_adamw_ck else 'SR-AdamW8bit'} "
+                    f"-> cur={'AdamW' if args.fused_adamw else 'SR-AdamW8bit'}); starting fresh optimizer state from loaded weights!"
+                )
+            else:
+                opt.load_state_dict(opt_sd)
+                if not args.fused_adamw and args.cpu_offload_opt:
+                    for st in opt.state.values():
+                        for k in ("m_q", "m_s", "v_q", "v_s"):
+                            if k in st and isinstance(st[k], torch.Tensor) and st[k].device.type != "cpu":
+                                st[k] = st[k].cpu().pin_memory() if device.type == "cuda" else st[k].cpu()
         except Exception as e:
             print(f"[Resume] Optimizer format changed ({e}) -> continuing with fresh optimizer state from loaded weights!")
         start_step = int(ck.get("step", 0))
