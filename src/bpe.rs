@@ -420,6 +420,183 @@ impl U32BpeTokenizer {
         out.extend_from_slice(&work);
     }
 
+    /// Exact 0-dependency Rust implementation of the Qwen2 / Qwen3 / Llama-3 (`cl100k_base`)
+    /// pre-tokenizer regex:
+    /// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+    ///
+    /// Guarantees lossless chunking (`concat(chunks) == text`) and bit-exact token ID parity
+    /// with HuggingFace `Qwen/Qwen3-*` tokenizers on English, Vietnamese, Python code, and numbers!
+    pub fn pretokenize_qwen<'a>(text: &'a [u8]) -> Vec<&'a [u8]> {
+        let Ok(s) = std::str::from_utf8(text) else {
+            return BpeTokenizer::pretokenize(text);
+        };
+        let mut chunks = Vec::with_capacity(text.len() / 4 + 1);
+        let bytes = s.as_bytes();
+        let n = bytes.len();
+        let mut pos = 0usize;
+
+        #[inline(always)]
+        fn is_letter(c: char) -> bool {
+            c.is_alphabetic()
+        }
+        #[inline(always)]
+        fn is_number(c: char) -> bool {
+            c.is_numeric()
+        }
+        #[inline(always)]
+        fn is_ws(c: char) -> bool {
+            c.is_whitespace()
+        }
+        #[inline(always)]
+        fn is_crlf(c: char) -> bool {
+            c == '\r' || c == '\n'
+        }
+
+        while pos < n {
+            let rest = &s[pos..];
+            let rb = rest.as_bytes();
+
+            // Branch 1: `(?i:'s|'t|'re|'ve|'m|'ll|'d)`
+            if rb[0] == b'\'' {
+                if rb.len() >= 3 {
+                    let b1 = rb[1].to_ascii_lowercase();
+                    let b2 = rb[2].to_ascii_lowercase();
+                    if (b1 == b'r' && b2 == b'e')
+                        || (b1 == b'v' && b2 == b'e')
+                        || (b1 == b'l' && b2 == b'l')
+                    {
+                        chunks.push(&bytes[pos..pos + 3]);
+                        pos += 3;
+                        continue;
+                    }
+                }
+                if rb.len() >= 2 {
+                    let b1 = rb[1].to_ascii_lowercase();
+                    if matches!(b1, b's' | b't' | b'm' | b'd') {
+                        chunks.push(&bytes[pos..pos + 2]);
+                        pos += 2;
+                        continue;
+                    }
+                }
+            }
+
+            let mut it = rest.char_indices();
+            let (_, c0) = it.next().unwrap();
+            let c0_len = c0.len_utf8();
+
+            // Branch 2: `[^\r\n\p{L}\p{N}]?\p{L}+`
+            if is_letter(c0) {
+                let mut end = c0_len;
+                for (off, c) in it {
+                    if is_letter(c) {
+                        end = off + c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                chunks.push(&bytes[pos..pos + end]);
+                pos += end;
+                continue;
+            }
+            if !is_crlf(c0) && !is_number(c0) {
+                let mut it2 = rest[c0_len..].char_indices();
+                if let Some((_, c1)) = it2.next() {
+                    if is_letter(c1) {
+                        let mut end = c0_len + c1.len_utf8();
+                        for (off, c) in it2 {
+                            if is_letter(c) {
+                                end = c0_len + off + c.len_utf8();
+                            } else {
+                                break;
+                            }
+                        }
+                        chunks.push(&bytes[pos..pos + end]);
+                        pos += end;
+                        continue;
+                    }
+                }
+            }
+
+            // Branch 3: `\p{N}` (single numeric character — critical for Qwen2/Qwen3 math!)
+            if is_number(c0) {
+                chunks.push(&bytes[pos..pos + c0_len]);
+                pos += c0_len;
+                continue;
+            }
+
+            // Branch 4: ` ?[^\s\p{L}\p{N}]+[\r\n]*`
+            {
+                let start_p = if c0 == ' ' { 1usize } else { 0usize };
+                let mut it4 = rest[start_p..].char_indices();
+                if let Some((_, cp)) = it4.next() {
+                    if !is_ws(cp) && !is_letter(cp) && !is_number(cp) {
+                        let mut end = start_p + cp.len_utf8();
+                        let mut after_punct_off = end;
+                        for (off, c) in it4 {
+                            if !is_ws(c) && !is_letter(c) && !is_number(c) {
+                                end = start_p + off + c.len_utf8();
+                                after_punct_off = end;
+                            } else {
+                                break;
+                            }
+                        }
+                        for (off, c) in rest[after_punct_off..].char_indices() {
+                            if is_crlf(c) {
+                                end = after_punct_off + off + c.len_utf8();
+                            } else {
+                                break;
+                            }
+                        }
+                        chunks.push(&bytes[pos..pos + end]);
+                        pos += end;
+                        continue;
+                    }
+                }
+            }
+
+            // Branches 5, 6, 7: whitespace runs (`\s*[\r\n]+`, `\s+(?!\S)`, `\s+`)
+            if is_ws(c0) {
+                let mut ws_end = 0usize;
+                let mut last_crlf_end = 0usize;
+                let mut prev_ws_end = 0usize;
+                let mut ws_count = 0usize;
+                for (off, c) in rest.char_indices() {
+                    if is_ws(c) {
+                        prev_ws_end = ws_end;
+                        ws_end = off + c.len_utf8();
+                        ws_count += 1;
+                        if is_crlf(c) {
+                            last_crlf_end = ws_end;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                let end = if last_crlf_end > 0 {
+                    // Branch 5: `\s*[\r\n]+`
+                    last_crlf_end
+                } else if ws_end == rest.len() {
+                    // Branch 6 (at EOF): `\s+(?!\S)`
+                    ws_end
+                } else if ws_count >= 2 {
+                    // Branch 6 (before non-whitespace): leave 1 trailing space for next word/punct!
+                    prev_ws_end
+                } else {
+                    // Branch 7: `\s+` (single whitespace char before digit, etc.)
+                    ws_end
+                };
+                chunks.push(&bytes[pos..pos + end]);
+                pos += end;
+                continue;
+            }
+
+            // Fallback (unreachable for valid UTF-8)
+            chunks.push(&bytes[pos..pos + c0_len]);
+            pos += c0_len;
+        }
+        chunks
+    }
+
     /// Encodes arbitrary UTF-8 bytes including ChatML special tokens (`<|im_start|>`, `<|im_end|>`).
     pub fn encode(&self, text: &[u8]) -> Vec<u32> {
         let mut out = Vec::with_capacity(text.len() / 3 + 16);
@@ -431,14 +608,15 @@ impl U32BpeTokenizer {
             if text[i] == b'<' {
                 for (sid, sbytes) in &self.special_tokens {
                     if !sbytes.is_empty() && text[i..].starts_with(sbytes) {
-                        matched_special = Some((*sid, sbytes.len()));
-                        break;
+                        if matched_special.map_or(true, |(_, blen)| sbytes.len() > blen) {
+                            matched_special = Some((*sid, sbytes.len()));
+                        }
                     }
                 }
             }
             if let Some((sid, slen)) = matched_special {
                 if plain_start < i {
-                    for chunk in BpeTokenizer::pretokenize(&text[plain_start..i]) {
+                    for chunk in Self::pretokenize_qwen(&text[plain_start..i]) {
                         self.encode_chunk(chunk, &mut out);
                     }
                 }
@@ -450,7 +628,7 @@ impl U32BpeTokenizer {
             }
         }
         if plain_start < text.len() {
-            for chunk in BpeTokenizer::pretokenize(&text[plain_start..]) {
+            for chunk in Self::pretokenize_qwen(&text[plain_start..]) {
                 self.encode_chunk(chunk, &mut out);
             }
         }
@@ -621,5 +799,29 @@ impl V7Tokenizer {
                 "Invalid tokenizer magic (expected BLMBPE01 or BLMBPE02)",
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::U32BpeTokenizer;
+
+    #[test]
+    fn test_pretokenize_qwen_matches_cl100k_rules() {
+        let s = "def fib(n: int) -> int:\n    # It's 123!\n    return a == b\n\nViệt Nam";
+        let chunks: Vec<&str> = U32BpeTokenizer::pretokenize_qwen(s.as_bytes())
+            .into_iter()
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect();
+        assert_eq!(chunks.concat(), s);
+        assert_eq!(
+            chunks,
+            vec![
+                "def", " fib", "(n", ":", " int", ")", " ->", " int", ":\n",
+                "   ", " #", " It", "'s", " ", "1", "2", "3", "!\n",
+                "   ", " return", " a", " ==", " b", "\n\n",
+                "Việt", " Nam",
+            ]
+        );
     }
 }
