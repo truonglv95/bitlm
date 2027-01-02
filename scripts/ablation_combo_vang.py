@@ -41,6 +41,7 @@ from bitlm_kl_qat import (
     SmoothBitLinear,
     StochasticBF16AdamW8bit,
     apply_full_smoothquant_calibration,
+    apply_gptq_hessian_init,
     build_lossless_en_vi_code_trim_bundle,
     chunked_kl_ce_loss,
     evaluate_val_ce_chunked,
@@ -255,13 +256,16 @@ def run_mini_qat(
     grad_accum: int,
     lr_base: float,
     lr_min: float,
+    gptq_calib_seqs: Optional[List[torch.Tensor]] = None,
+    gptq_damp: float = 0.01,
     export_path: Optional[Path] = None,
     tokenizer=None,
 ) -> Dict[str, object]:
     print(f"\n{'=' * 92}")
     print(
         f"[Stage 2 Mini-QAT] Mode: {mode_name} | steps={steps} (warmup_q={warmup_q}) | "
-        f"bs={batch_size}x{grad_accum} | kl={'ON' if teacher is not None else 'OFF'}"
+        f"bs={batch_size}x{grad_accum} | kl={'ON' if teacher is not None else 'OFF'} | "
+        f"gptq={'ON' if gptq_calib_seqs else 'OFF'}"
     )
     print(f"{'=' * 92}", flush=True)
 
@@ -271,6 +275,8 @@ def run_mini_qat(
     student.to(device)
     wrap_model_smooth_bitlinear(student, symm_2bit=symm_2bit, group128_lut=group128_lut, hadamard_128=hadamard_128)
     student.to(device)
+    if gptq_calib_seqs:
+        apply_gptq_hessian_init(student, gptq_calib_seqs, device, amp_dtype, damp_perc=gptq_damp, batch_size=2)
     student.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
     for p in student.parameters():
@@ -426,9 +432,12 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=2.0e-4)
     ap.add_argument("--min-lr", type=float, default=4.0e-5)
     ap.add_argument("--use-kl", action="store_true", help="Enable online BF16 Teacher KL+CE (recommended on 8GB+ CUDA)")
+    ap.add_argument("--gptq-seqs", type=int, default=32, help="Calibration seqs for GPTQ/LDLQ Hessian H = X^T X")
+    ap.add_argument("--gptq-damp", type=float, default=0.01, help="Hessian damping factor for GPTQ/LDLQ")
+    ap.add_argument("--stage1-only", action="store_true", help="Run Stage 1 SQNR + Zero-Shot PTQ (incl. GPTQ/LDLQ) only")
     ap.add_argument("--skip-stage1", action="store_true")
     ap.add_argument("--export-dir", type=str, default="checkpoints/ablation_06b")
-    ap.add_argument("--run-rust", action="store_true", help="Run ./target/release/bitlm v7-chat on exported 1.58 vs 2g")
+    ap.add_argument("--run-rust", action="store_true", help="Run ./target/release/bitlm v7-chat on exported models")
     args = ap.parse_args()
 
     device = pick_device(args.device)
@@ -456,7 +465,7 @@ def main() -> None:
         tokenizer,
         seq_len=seq_len,
         val_seq_len=args.val_seq_len,
-        calib_n=16,
+        calib_n=max(16, args.gptq_seqs),
         val_n=args.val_seqs,
         train_n=max(640, steps * args.batch * grad_accum + 16),
     )
@@ -480,29 +489,49 @@ def main() -> None:
         print(f"\n{'=' * 92}")
         print("[STAGE 1] Zero-Shot (Step 0) Layer Output SQNR (dB) / Cosine & Full-Model Val PPL")
         print(f"{'=' * 92}", flush=True)
-        for label, s2, g128, fwht in [
-            ("1.58-bit Ternary ({-1,0,+1})", False, False, False),
-            ("2.0-bit ParetoQ ({-3,-1,+1,+3})", True, False, False),
-            ("2g-noFWHT (Group-128+LUT only)", True, True, False),
-            ("Combo Vang 2g (FWHT+G128+LUT)", True, True, True),
+        for label, s2, g128, fwht, use_gptq in [
+            ("1.58-bit Ternary ({-1,0,+1})", False, False, False, False),
+            ("2.0-bit ParetoQ ({-3,-1,+1,+3})", True, False, False, False),
+            ("2g-noFWHT (Group-128+LUT only)", True, True, False, False),
+            ("Combo Vang 2g RTN (FWHT+G128+LUT)", True, True, True, False),
+            ("Combo Vang 2g + GPTQ/LDLQ", True, True, True, True),
         ]:
             mq = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=torch.bfloat16)
             mq.load_state_dict(base_state_cpu, strict=True)
             mq.to(device)
             wrap_model_smooth_bitlinear(mq, symm_2bit=s2, group128_lut=g128, hadamard_128=fwht)
             mq.to(device)
+            if use_gptq:
+                apply_gptq_hessian_init(
+                    mq, calib_seqs[: args.gptq_seqs], device, amp_dtype, damp_perc=args.gptq_damp, batch_size=2
+                )
             sqnr = measure_layer_sqnr(sq_model, mq, val_seqs, device, amp_dtype)
             nll_z, ppl_z = evaluate_val_ce_chunked(mq, val_seqs, device, amp_dtype, batch_size=2)
             avg_db, avg_cos = sqnr["ALL_AVG"]
             dn_db, _ = sqnr["down_proj"]
             o_db, _ = sqnr["o_proj"]
             print(
-                f"  {label:33s} | Avg={avg_db:5.2f}dB (cos={avg_cos:.4f}) | "
+                f"  {label:35s} | Avg={avg_db:5.2f}dB (cos={avg_cos:.4f}) | "
                 f"down={dn_db:5.2f}dB | o={o_db:5.2f}dB | ZeroShot PPL={ppl_z:10.2f} (NLL={nll_z:.4f})",
                 flush=True,
             )
+            if use_gptq and args.stage1_only:
+                exp_dir = REPO_ROOT / args.export_dir
+                exp_dir.mkdir(parents=True, exist_ok=True)
+                ptq_out = exp_dir / "qwen3_06b_2g_gptq_ptq.bitnet"
+                mq.to("cpu")
+                bundle = build_lossless_en_vi_code_trim_bundle(tokenizer)
+                apply_vocab_pruning_to_model(mq, bundle)
+                sz = export_smooth_bitnv704(
+                    mq, bundle, str(ptq_out), symm_2bit=True, group128_lut=True, hadamard_128=True, max_seq_len=1024
+                )
+                print(f"  [Export Zero-Shot GPTQ OK] {ptq_out} ({sz/1e6:.1f} MB | V={len(bundle.keep_old_ids)})", flush=True)
             del mq
             clear_mem(device)
+
+    if args.stage1_only:
+        print(f"\n[STAGE 1 DONE in {(time.time() - t_start)/60.0:.1f} min]", flush=True)
+        return
 
     teacher = None
     if args.use_kl:
@@ -517,12 +546,14 @@ def main() -> None:
     out_158 = export_dir / "qwen3_06b_158.bitnet"
     out_20 = export_dir / "qwen3_06b_paretoq2.bitnet"
     out_2g = export_dir / "qwen3_06b_2g_combovang.bitnet"
+    out_2g_gptq = export_dir / "qwen3_06b_2g_combovang_gptq.bitnet"
 
     s2_results = []
-    for label, s2, g128, fwht, exp_p in [
-        ("1.58-bit Ternary", False, False, False, out_158),
-        ("2.0-bit ParetoQ", True, False, False, out_20),
-        ("Combo Vang 2g", True, True, True, out_2g),
+    for label, s2, g128, fwht, use_gptq, exp_p in [
+        ("1.58-bit Ternary", False, False, False, False, out_158),
+        ("2.0-bit ParetoQ", True, False, False, False, out_20),
+        ("Combo Vang 2g (RTN)", True, True, True, False, out_2g),
+        ("Combo Vang 2g+GPTQ", True, True, True, True, out_2g_gptq),
     ]:
         res = run_mini_qat(
             args.model,
@@ -537,11 +568,13 @@ def main() -> None:
             device,
             amp_dtype,
             steps=steps,
-            warmup_q=warmup_q,
+            warmup_q=max(3, warmup_q // 2) if use_gptq else warmup_q,
             batch_size=args.batch,
             grad_accum=grad_accum,
             lr_base=args.lr,
             lr_min=args.min_lr,
+            gptq_calib_seqs=calib_seqs[: args.gptq_seqs] if use_gptq else None,
+            gptq_damp=args.gptq_damp,
             export_path=exp_p,
             tokenizer=tokenizer,
         )
@@ -567,10 +600,15 @@ def main() -> None:
             print("[STAGE 3] Live Rust Inference Comparison (`1.58-bit` vs `2.0-bit` vs `Combo Vang 2g`)")
             print(f"{'=' * 92}", flush=True)
             rust_dev = "cuda" if device.type == "cuda" else ("gpu" if device.type == "mps" else "cpu")
-            for label, p in [("1.58-bit", out_158), ("ParetoQ 2.0-bit", out_20), ("Combo Vang 2g", out_2g)]:
+            for label, p in [
+                ("1.58-bit", out_158),
+                ("ParetoQ 2.0-bit", out_20),
+                ("Combo Vang 2g (RTN)", out_2g),
+                ("Combo Vang 2g + GPTQ", out_2g_gptq),
+            ]:
                 print(f"\n--- {label} ({p.name}) ---")
                 for pr in ["Việt Nam là một quốc gia", "def fibonacci(n):", "Thủ đô của Việt Nam là"]:
-                    cmd = [str(bin_path), "v7-chat", str(p), "--device", rust_dev, "--prompt", pr, "--tokens", "48", "--temp", "0.0"]
+                    cmd = [str(bin_path), "v7-chat", "--load", str(p), "--device", rust_dev, "--prompt", pr, "--len", "48", "--temp", "0.0"]
                     r = subprocess.run(cmd, capture_output=True, text=True)
                     print(f"  Prompt: {pr!r}\n  {r.stdout.strip()}", flush=True)
         else:
